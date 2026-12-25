@@ -1,0 +1,315 @@
+"""Multi-channel emergency alert dispatcher + mandatory validation_log writer.
+
+Dispatches alerts to Discord Webhook, Resend Email, and Web Push while deduplicating
+and recording EVERY fired event in PostgreSQL `validation_log`.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from config import WorkerSettings
+from db import SupabaseWorkerDB
+
+logger = logging.getLogger(__name__)
+ET_TZ = ZoneInfo("America/New_York")
+
+REGULAR_DROP_THRESHOLD_PCT = -5.0
+EXTENDED_DROP_THRESHOLD_PCT = -3.0
+
+
+def classify_market_session(now: datetime | None = None) -> str:
+    """Classify US equity market session in America/New_York."""
+    current = (now or datetime.now(timezone.utc)).astimezone(ET_TZ)
+    if current.weekday() >= 5:
+        return "closed"
+
+    minutes = current.hour * 60 + current.minute
+    if 4 * 60 <= minutes < 9 * 60 + 30:
+        return "pre_market"
+    if 9 * 60 + 30 <= minutes < 16 * 60:
+        return "regular"
+    if 16 * 60 <= minutes < 20 * 60:
+        return "after_hours"
+    return "closed"
+
+
+class AlertDispatcher:
+    """Deduplicating alert dispatcher across Discord, Resend, Web Push, and validation_log."""
+
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        db: SupabaseWorkerDB,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self._http = http_client
+        self._sent_keys: set[str] = set()
+
+    def has_sent(self, dedupe_key: str) -> bool:
+        return dedupe_key in self._sent_keys
+
+    def reset_dedupe_cache(self) -> None:
+        self._sent_keys.clear()
+
+    async def _post_json(
+        self,
+        url: str,
+        payload: dict[str, Any],
+        headers: dict[str, str] | None = None,
+    ) -> bool:
+        try:
+            if self._http is not None:
+                resp = await self._http.post(url, json=payload, headers=headers, timeout=15.0)
+                resp.raise_for_status()
+                return True
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(url, json=payload, headers=headers)
+                resp.raise_for_status()
+                return True
+        except Exception as exc:
+            logger.warning("Alert HTTP delivery failed (%s): %s", url, exc)
+            return False
+
+    async def _send_discord(self, title: str, body: str) -> bool:
+        if not self.settings.discord_webhook_url:
+            return False
+        payload = {
+            "content": f"**{title}**\n{body}",
+        }
+        return await self._post_json(self.settings.discord_webhook_url, payload)
+
+    async def _send_resend_email(self, subject: str, body: str) -> bool:
+        if not (self.settings.resend_api_key and self.settings.alert_email_to):
+            return False
+        payload = {
+            "from": self.settings.alert_email_from,
+            "to": [self.settings.alert_email_to],
+            "subject": subject,
+            "text": body,
+        }
+        headers = {
+            "Authorization": f"Bearer {self.settings.resend_api_key}",
+            "Content-Type": "application/json",
+        }
+        return await self._post_json("https://api.resend.com/emails", payload, headers=headers)
+
+    async def _send_web_push(self, title: str, body: str) -> int:
+        if not self.settings.vapid_private_key:
+            return 0
+        try:
+            from pywebpush import webpush  # type: ignore
+        except Exception:
+            return 0
+
+        subs = await self.db.select("web_push_subscriptions", params={"select": "*"})
+        delivered = 0
+        for sub in subs:
+            try:
+                webpush(
+                    subscription_info={
+                        "endpoint": sub["endpoint"],
+                        "keys": {"p256dh": sub["p256dh"], "auth": sub["auth"]},
+                    },
+                    data=json.dumps({"title": title, "body": body}),
+                    vapid_private_key=self.settings.vapid_private_key,
+                    vapid_claims={"sub": self.settings.vapid_claims_sub},
+                )
+                delivered += 1
+            except Exception as exc:
+                logger.warning("Web Push delivery failed: %s", exc)
+        return delivered
+
+    async def dispatch_alert(
+        self,
+        *,
+        dedupe_key: str,
+        symbol: str | None,
+        event_type: str,
+        trigger_source: str,
+        market_session: str,
+        title: str,
+        body: str,
+        details: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Deliver alert across configured channels and insert into validation_log once per dedupe_key."""
+        if dedupe_key in self._sent_keys:
+            return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
+
+        self._sent_keys.add(dedupe_key)
+
+        discord_ok = await self._send_discord(title, body)
+        resend_ok = await self._send_resend_email(title, body)
+        push_count = await self._send_web_push(title, body)
+
+        log_row = {
+            "event_time": datetime.now(timezone.utc).isoformat(),
+            "market_session": market_session,
+            "symbol": symbol,
+            "event_type": event_type,
+            "trigger_source": trigger_source,
+            "details": {
+                **details,
+                "dedupe_key": dedupe_key,
+                "channels": {
+                    "discord": discord_ok,
+                    "resend": resend_ok,
+                    "web_push_count": push_count,
+                },
+            },
+            "expected_vs_actual": None,
+            "accuracy_verified": False,
+        }
+        await self.db.insert("validation_log", log_row)
+
+        return {
+            "dispatched": True,
+            "deduplicated": False,
+            "dedupe_key": dedupe_key,
+            "channels": {
+                "discord": discord_ok,
+                "resend": resend_ok,
+                "web_push_count": push_count,
+            },
+            "validation_log": log_row,
+        }
+
+    async def evaluate_urgent_risk_news(
+        self,
+        *,
+        symbol: str,
+        external_id: str,
+        headline: str,
+        category: str,
+        severity_score: int,
+        ai_summary: str,
+        market_session: str | None = None,
+    ) -> dict[str, Any]:
+        """Trigger #1: category == 'urgent_risk' and severity_score >= 7."""
+        if category != "urgent_risk" or severity_score < 7:
+            return {"dispatched": False, "reason": "below_urgent_risk_threshold"}
+
+        session = market_session or classify_market_session()
+        return await self.dispatch_alert(
+            dedupe_key=f"news:{symbol.upper()}:{external_id}",
+            symbol=symbol.upper(),
+            event_type="urgent_risk_news",
+            trigger_source="news_watcher_gemini",
+            market_session=session,
+            title=f"URGENT RISK [{symbol.upper()}] Severity {severity_score}/10",
+            body=f"{headline}\nSummary: {ai_summary}",
+            details={
+                "external_id": external_id,
+                "headline": headline,
+                "category": category,
+                "severity_score": severity_score,
+                "ai_summary": ai_summary,
+            },
+        )
+
+    async def evaluate_price_drop(
+        self,
+        *,
+        symbol: str,
+        current_price: float,
+        prev_close: float,
+        market_session: str | None = None,
+        event_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Trigger #2: Regular-hours drop <= -5% OR pre/after-hours drop <= -3%."""
+        if prev_close <= 0:
+            return {"dispatched": False, "reason": "invalid_prev_close"}
+
+        session = market_session or classify_market_session()
+        pct_change = round(((current_price - prev_close) / prev_close) * 100.0, 2)
+
+        if session == "regular":
+            threshold = REGULAR_DROP_THRESHOLD_PCT
+        elif session in ("pre_market", "after_hours"):
+            threshold = EXTENDED_DROP_THRESHOLD_PCT
+        else:
+            return {"dispatched": False, "reason": "market_closed", "pct_change": pct_change}
+
+        if pct_change > threshold:
+            return {
+                "dispatched": False,
+                "reason": "above_threshold",
+                "pct_change": pct_change,
+                "threshold": threshold,
+            }
+
+        day_key = event_date or datetime.now(ET_TZ).date().isoformat()
+        return await self.dispatch_alert(
+            dedupe_key=f"drop:{symbol.upper()}:{session}:{day_key}",
+            symbol=symbol.upper(),
+            event_type="price_drop",
+            trigger_source="finnhub_ws",
+            market_session=session,
+            title=f"PRICE DROP [{symbol.upper()}] {pct_change:.2f}% ({session})",
+            body=(
+                f"{symbol.upper()} fell {pct_change:.2f}% to ${current_price:.2f} "
+                f"(prev close ${prev_close:.2f}, threshold {threshold:.1f}%)."
+            ),
+            details={
+                "current_price": current_price,
+                "prev_close": prev_close,
+                "pct_change": pct_change,
+                "threshold": threshold,
+            },
+        )
+
+    async def dispatch_earnings_48h_alert(
+        self,
+        *,
+        symbol: str,
+        earnings_date: str,
+        source_scope: str,
+    ) -> dict[str, Any]:
+        """Trigger #3: Earnings within 48 hours on held or sandbox tickers."""
+        return await self.dispatch_alert(
+            dedupe_key=f"earnings:{symbol.upper()}:{earnings_date}",
+            symbol=symbol.upper(),
+            event_type="earnings_48h",
+            trigger_source="earnings_calendar_check",
+            market_session=classify_market_session(),
+            title=f"UPCOMING EARNINGS [{symbol.upper()}] on {earnings_date}",
+            body=(
+                f"{symbol.upper()} reports earnings within 48 hours ({earnings_date}). "
+                f"Active in: {source_scope}."
+            ),
+            details={"earnings_date": earnings_date, "source_scope": source_scope},
+        )
+
+    async def dispatch_daily_health_check(
+        self,
+        *,
+        active_ticker_count: int,
+        ws_connected: bool,
+        day_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Trigger #4: Daily 9:00 AM ET worker health-check ping."""
+        today = day_key or datetime.now(ET_TZ).date().isoformat()
+        return await self.dispatch_alert(
+            dedupe_key=f"health:{today}",
+            symbol=None,
+            event_type="daily_health_check",
+            trigger_source="apscheduler_0900_et",
+            market_session="system",
+            title="Stocker Worker Health Check (9:00 AM ET)",
+            body=(
+                f"Worker online. Tracking {active_ticker_count}/50 tickers. "
+                f"Finnhub WebSocket connected: {ws_connected}."
+            ),
+            details={
+                "active_ticker_count": active_ticker_count,
+                "ws_connected": ws_connected,
+            },
+        )

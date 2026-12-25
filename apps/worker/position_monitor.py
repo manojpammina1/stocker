@@ -1,0 +1,177 @@
+"""Position monitor checking open virtual_trades and portfolio_lots against live prices.
+
+Fires profit-target and stop-loss alerts via AlertDispatcher and logs to validation_log.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any
+
+from alert_dispatcher import AlertDispatcher, classify_market_session
+from db import SupabaseWorkerDB
+from scoring_engine import compute_risk_reward
+
+
+class PositionMonitor:
+    """Monitors open virtual sandbox trades and owner portfolio lots against live prices."""
+
+    def __init__(self, db: SupabaseWorkerDB, alert_dispatcher: AlertDispatcher) -> None:
+        self.db = db
+        self.alert_dispatcher = alert_dispatcher
+
+    async def check_positions(
+        self,
+        price_overrides: dict[str, float] | None = None,
+        *,
+        market_session: str | None = None,
+    ) -> dict[str, Any]:
+        """Evaluate open virtual_trades and portfolio_lots against latest shared_tickers prices."""
+        session = market_session or classify_market_session()
+        tickers = await self.db.select(
+            "shared_tickers",
+            params={"select": "symbol,last_price,extended_price"},
+        )
+        prices: dict[str, float] = {}
+        for row in tickers:
+            sym = str(row["symbol"]).upper()
+            p = row.get("last_price") if session == "regular" else (row.get("extended_price") or row.get("last_price"))
+            if p is not None:
+                prices[sym] = float(p)
+        if price_overrides:
+            for sym, p in price_overrides.items():
+                prices[sym.upper()] = float(p)
+
+        sandbox_alerts = await self._check_virtual_trades(prices, session)
+        lot_alerts = await self._check_portfolio_lots(prices, session)
+        return {
+            "sandbox_alerts": sandbox_alerts,
+            "portfolio_lot_alerts": lot_alerts,
+        }
+
+    async def _check_virtual_trades(
+        self,
+        prices: dict[str, float],
+        session: str,
+    ) -> list[dict[str, Any]]:
+        open_trades = await self.db.select(
+            "virtual_trades",
+            params={"select": "*", "status": "eq.open"},
+        )
+        results: list[dict[str, Any]] = []
+        for trade in open_trades:
+            sym = str(trade["symbol"]).upper()
+            live = prices.get(sym)
+            if live is None:
+                continue
+
+            entry = float(trade["entry_price"])
+            tp_pct = float(trade.get("profit_target_pct") or 15.0)
+            sl_pct = float(trade.get("stop_loss_pct") or 8.0)
+            levels = compute_risk_reward(entry, tp_pct, sl_pct)
+
+            hit_status: str | None = None
+            trigger_kind: str | None = None
+            if live >= levels["target_price"]:
+                hit_status = "closed_target"
+                trigger_kind = "sandbox_profit_target"
+            elif live <= levels["stop_price"]:
+                hit_status = "closed_stop"
+                trigger_kind = "sandbox_stop_loss"
+
+            if not hit_status or not trigger_kind:
+                continue
+
+            trade_id = str(trade["id"])
+            pct = round(((live - entry) / entry) * 100.0, 2)
+            res = await self.alert_dispatcher.dispatch_alert(
+                dedupe_key=f"vt:{trade_id}:{hit_status}",
+                symbol=sym,
+                event_type=trigger_kind,
+                trigger_source="position_monitor",
+                market_session=session,
+                title=f"SANDBOX {hit_status.upper()} [{sym}] {pct:+.2f}%",
+                body=(
+                    f"Virtual trade on {sym} hit {hit_status} at ${live:.2f} "
+                    f"(entry ${entry:.2f}, target ${levels['target_price']:.2f}, stop ${levels['stop_price']:.2f})."
+                ),
+                details={
+                    "virtual_trade_id": trade_id,
+                    "entry_price": entry,
+                    "live_price": live,
+                    "pnl_pct": pct,
+                    **levels,
+                },
+            )
+            await self.db.update(
+                "virtual_trades",
+                {"id": f"eq.{trade_id}"},
+                {
+                    "status": hit_status,
+                    "exit_price": round(live, 4),
+                    "closed_at": datetime.now(timezone.utc).isoformat(),
+                },
+            )
+            results.append(res)
+        return results
+
+    async def _check_portfolio_lots(
+        self,
+        prices: dict[str, float],
+        session: str,
+    ) -> list[dict[str, Any]]:
+        open_lots = await self.db.select(
+            "portfolio_lots",
+            params={"select": "*", "status": "eq.open"},
+        )
+        results: list[dict[str, Any]] = []
+        for lot in open_lots:
+            sym = str(lot["symbol"]).upper()
+            live = prices.get(sym)
+            if live is None:
+                continue
+
+            entry = float(lot["entry_price"])
+            tp_pct = lot.get("profit_target_pct")
+            sl_pct = lot.get("stop_loss_pct")
+            if tp_pct is None and sl_pct is None:
+                continue
+
+            levels = compute_risk_reward(
+                entry,
+                float(tp_pct) if tp_pct is not None else 1000.0,
+                float(sl_pct) if sl_pct is not None else 99.0,
+            )
+
+            event_type: str | None = None
+            if tp_pct is not None and live >= levels["target_price"]:
+                event_type = "portfolio_profit_target"
+            elif sl_pct is not None and live <= levels["stop_price"]:
+                event_type = "portfolio_stop_loss"
+
+            if not event_type:
+                continue
+
+            lot_id = str(lot["id"])
+            pct = round(((live - entry) / entry) * 100.0, 2)
+            res = await self.alert_dispatcher.dispatch_alert(
+                dedupe_key=f"lot:{lot_id}:{event_type}",
+                symbol=sym,
+                event_type=event_type,
+                trigger_source="position_monitor",
+                market_session=session,
+                title=f"PORTFOLIO LOT ALERT [{sym}] {event_type} ({pct:+.2f}%)",
+                body=(
+                    f"Owner {lot.get('sleeve', 'core')} lot on {sym} triggered {event_type} at ${live:.2f} "
+                    f"(entry ${entry:.2f}). Prepare a manual Staged Order Ticket to review."
+                ),
+                details={
+                    "portfolio_lot_id": lot_id,
+                    "sleeve": lot.get("sleeve"),
+                    "entry_price": entry,
+                    "live_price": live,
+                    "pnl_pct": pct,
+                },
+            )
+            results.append(res)
+        return results

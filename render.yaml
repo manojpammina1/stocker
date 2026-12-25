@@ -1,0 +1,31 @@
+# Render Blueprint for Stocker 24/7 Worker (Free Tier)
+# Connect this GitHub repo in Render -> New -> Blueprint (or New Web Service, Root Directory: apps/worker).
+
+services:
+  - type: web
+    name: stocker-worker
+    runtime: docker
+    plan: free
+    region: oregon
+    rootDir: apps/worker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: NEXT_PUBLIC_SUPABASE_URL
+        value: https://xymovupfzcihgidnhnqg.supabase.co
+      - key: GEMINI_MODEL
+        value: gemini-flash-lite-latest
+      - key: WORKER_INTERNAL_SECRET
+        sync: false
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: FINNHUB_API_KEY
+        sync: false
+      - key: TWELVE_DATA_API_KEY
+        sync: false
+      - key: FMP_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: DISCORD_WEBHOOK_URL
+        sync: false

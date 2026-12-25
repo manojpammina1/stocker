@@ -1,0 +1,40 @@
+import { requireOwnerProfile } from "@/lib/supabase/auth";
+import { createServerSupabaseClient } from "@/lib/supabase/server";
+import { PREVIEW_VALIDATION_LOGS } from "@/lib/sample-data";
+import type { ValidationLogRow } from "@/lib/types";
+import { ValidationLogClient } from "@/components/validation-log-client";
+
+export const dynamic = "force-dynamic";
+
+export default async function ValidationPage() {
+  const { previewMode } = await requireOwnerProfile();
+
+  let logs: ValidationLogRow[] = [];
+  if (previewMode) {
+    logs = PREVIEW_VALIDATION_LOGS;
+  } else {
+    const supabase = await createServerSupabaseClient();
+    if (supabase) {
+      const { data } = await supabase
+        .from("validation_log")
+        .select("*")
+        .order("event_time", { ascending: false })
+        .limit(200);
+      logs = (data as ValidationLogRow[] | null) ?? [];
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-slate-100">
+          Validation Log (Owner Only)
+        </h1>
+        <p className="text-sm text-slate-400">
+          Audit 90 days of automated risk alerts, extended-hours triggers, and daily worker uptime pings.
+        </p>
+      </div>
+      <ValidationLogClient initialLogs={logs} previewMode={previewMode} />
+    </div>
+  );
+}

@@ -1,0 +1,225 @@
+"""15-minute Finnhub company news watcher + Gemini Flash-Lite triage + 48h earnings monitor.
+
+Hard Constraint #3: Gemini Flash-Lite runs strictly in this background job, never on page load.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, timedelta, timezone
+from typing import Any
+
+from ai_cache import GeminiFlashLiteClient
+from alert_dispatcher import AlertDispatcher
+from db import SupabaseWorkerDB
+from market_data import MarketDataClient
+from scoring_engine import calculate_conviction_score
+
+logger = logging.getLogger(__name__)
+
+
+class NewsWatcher:
+    """Polls Finnhub company news, deduplicates by external_id, triages via Gemini, and alerts."""
+
+    def __init__(
+        self,
+        db: SupabaseWorkerDB,
+        market_data: MarketDataClient,
+        ai_cache: GeminiFlashLiteClient,
+        alert_dispatcher: AlertDispatcher,
+    ) -> None:
+        self.db = db
+        self.market_data = market_data
+        self.ai_cache = ai_cache
+        self.alert_dispatcher = alert_dispatcher
+
+    async def process_news_item(
+        self,
+        symbol: str,
+        item: dict[str, Any],
+        *,
+        existing_external_ids: set[str] | None = None,
+        market_session: str | None = None,
+    ) -> dict[str, Any]:
+        """Deduplicate a single Finnhub news item, triage with Gemini Flash-Lite, persist, and alert."""
+        clean = symbol.strip().upper()
+        external_id = str(item.get("id") or item.get("external_id") or "").strip()
+        if not external_id:
+            return {"processed": False, "reason": "missing_external_id"}
+
+        if existing_external_ids is not None and external_id in existing_external_ids:
+            return {"processed": False, "deduplicated": True, "external_id": external_id}
+
+        if existing_external_ids is None:
+            existing = await self.db.select(
+                "news_events",
+                params={"select": "external_id", "external_id": f"eq.{external_id}"},
+            )
+            if existing:
+                return {"processed": False, "deduplicated": True, "external_id": external_id}
+
+        headline = str(item.get("headline") or "").strip()
+        summary = str(item.get("summary") or "").strip()
+        triage = await self.ai_cache.triage_news_headline(clean, headline, summary)
+
+        raw_ts = item.get("datetime")
+        if isinstance(raw_ts, (int, float)):
+            published_at = datetime.fromtimestamp(raw_ts, tz=timezone.utc).isoformat()
+        elif isinstance(raw_ts, str) and raw_ts:
+            published_at = raw_ts
+        else:
+            published_at = datetime.now(timezone.utc).isoformat()
+
+        category = triage["category"]
+        severity_score = int(triage["severity_score"])
+        ai_summary = str(triage["ai_summary"])
+
+        alert_result = await self.alert_dispatcher.evaluate_urgent_risk_news(
+            symbol=clean,
+            external_id=external_id,
+            headline=headline,
+            category=category,
+            severity_score=severity_score,
+            ai_summary=ai_summary,
+            market_session=market_session,
+        )
+
+        news_row = {
+            "symbol": clean,
+            "external_id": external_id,
+            "headline": headline,
+            "source": item.get("source"),
+            "url": item.get("url"),
+            "published_at": published_at,
+            "category": category,
+            "severity_score": severity_score,
+            "ai_summary": ai_summary,
+            "alert_sent": bool(alert_result.get("dispatched")),
+        }
+        await self.db.insert("news_events", news_row, upsert=True, on_conflict="external_id")
+        if existing_external_ids is not None:
+            existing_external_ids.add(external_id)
+
+        if category == "urgent_risk":
+            await self.recompute_ticker_score_after_risk(clean)
+
+        return {
+            "processed": True,
+            "deduplicated": False,
+            "external_id": external_id,
+            "triage": triage,
+            "alert": alert_result,
+        }
+
+    async def recompute_ticker_score_after_risk(self, symbol: str) -> None:
+        """Deterministically update conviction_score after a new urgent_risk news event."""
+        clean = symbol.strip().upper()
+        tickers = await self.db.select(
+            "shared_tickers",
+            params={"select": "symbol,score_breakdown", "symbol": f"eq.{clean}"},
+        )
+        if not tickers:
+            return
+        breakdown = tickers[0].get("score_breakdown") or {}
+        sub = breakdown.get("sub_scores") or {}
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+        recent_risks = await self.db.select(
+            "news_events",
+            params={
+                "select": "id",
+                "symbol": f"eq.{clean}",
+                "category": "eq.urgent_risk",
+                "published_at": f"gte.{cutoff}",
+            },
+        )
+
+        updated = calculate_conviction_score(
+            fundamentals_score=float(sub.get("fundamentals", 60.0)),
+            technicals_score=float(sub.get("technicals", 60.0)),
+            valuation_score=float(sub.get("valuation", 60.0)),
+            news_score=70.0,
+            urgent_risks_14d=len(recent_risks),
+        )
+        await self.db.update(
+            "shared_tickers",
+            {"symbol": f"eq.{clean}"},
+            {
+                "conviction_score": updated["total_score"],
+                "score_breakdown": updated,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+
+    async def poll_all_tickers(self) -> dict[str, int]:
+        """15-minute scheduled job: poll Finnhub news for all active shared tickers."""
+        tickers = await self.db.select(
+            "shared_tickers",
+            params={"select": "symbol", "status": "eq.active"},
+        )
+        existing_rows = await self.db.select("news_events", params={"select": "external_id"})
+        seen_ids = {str(r["external_id"]) for r in existing_rows if r.get("external_id")}
+
+        processed = 0
+        alerts_fired = 0
+        for row in tickers:
+            sym = str(row["symbol"]).upper()
+            try:
+                items = await self.market_data.fetch_company_news(sym, days_back=7)
+                for item in items[:6]:
+                    res = await self.process_news_item(sym, item, existing_external_ids=seen_ids)
+                    if res.get("processed"):
+                        processed += 1
+                    if (res.get("alert") or {}).get("dispatched"):
+                        alerts_fired += 1
+            except Exception as exc:
+                logger.warning("News poll failed for %s: %s", sym, exc)
+
+        return {"tickers_polled": len(tickers), "processed": processed, "alerts_fired": alerts_fired}
+
+    async def check_upcoming_earnings_48h(self, today: date | None = None) -> list[dict[str, Any]]:
+        """Trigger #3: Alert when earnings fall within 48h on held portfolio_lots or open virtual_trades."""
+        ref_date = today or date.today()
+        horizon = ref_date + timedelta(days=2)
+
+        lots = await self.db.select(
+            "portfolio_lots",
+            params={"select": "symbol", "status": "eq.open"},
+        )
+        sandbox = await self.db.select(
+            "virtual_trades",
+            params={"select": "symbol", "status": "eq.open"},
+        )
+        held_symbols = {str(r["symbol"]).upper() for r in lots}
+        sandbox_symbols = {str(r["symbol"]).upper() for r in sandbox}
+        watched = held_symbols | sandbox_symbols
+        if not watched:
+            return []
+
+        tickers = await self.db.select(
+            "shared_tickers",
+            params={"select": "symbol,next_earnings_date"},
+        )
+        results: list[dict[str, Any]] = []
+        for row in tickers:
+            sym = str(row["symbol"]).upper()
+            earn_str = row.get("next_earnings_date")
+            if sym not in watched or not earn_str:
+                continue
+            try:
+                earn_date = date.fromisoformat(str(earn_str)[:10])
+            except ValueError:
+                continue
+            if ref_date <= earn_date <= horizon:
+                scopes = []
+                if sym in held_symbols:
+                    scopes.append("2027 Portfolio")
+                if sym in sandbox_symbols:
+                    scopes.append("Swing Sandbox")
+                res = await self.alert_dispatcher.dispatch_earnings_48h_alert(
+                    symbol=sym,
+                    earnings_date=earn_date.isoformat(),
+                    source_scope=" & ".join(scopes),
+                )
+                results.append(res)
+        return results

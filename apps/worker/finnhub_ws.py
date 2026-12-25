@@ -1,0 +1,188 @@
+"""Single-stream Finnhub WebSocket client with exponential backoff and Supabase Realtime fan-out.
+
+Hard Constraint #2:
+- Exactly ONE WebSocket connection from apps/worker.
+- Hard cap of 50 unique subscribed symbols.
+- Price ticks persist to `shared_tickers` and fan out to browsers via Supabase Realtime.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import random
+import time
+from datetime import datetime, timezone
+from typing import Any
+
+import websockets
+
+from alert_dispatcher import AlertDispatcher, classify_market_session
+from config import MAX_ACTIVE_TICKERS, WorkerSettings
+from db import SupabaseWorkerDB
+
+logger = logging.getLogger(__name__)
+
+
+class FinnhubWebSocketClient:
+    """Single Finnhub WebSocket stream with exponential backoff reconnect."""
+
+    WS_BASE_URL = "wss://ws.finnhub.io"
+
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        db: SupabaseWorkerDB,
+        alert_dispatcher: AlertDispatcher,
+        *,
+        write_throttle_seconds: float = 2.0,
+        base_backoff_seconds: float = 1.0,
+        max_backoff_seconds: float = 60.0,
+    ) -> None:
+        self.settings = settings
+        self.db = db
+        self.alert_dispatcher = alert_dispatcher
+        self.write_throttle_seconds = write_throttle_seconds
+        self.base_backoff_seconds = base_backoff_seconds
+        self.max_backoff_seconds = max_backoff_seconds
+
+        self.connected = False
+        self._stop_event = asyncio.Event()
+        self._subscribed: set[str] = set()
+        self._prev_close_cache: dict[str, float] = {}
+        self._last_write_ts: dict[str, float] = {}
+        self._ws: Any = None
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    async def refresh_symbols_from_db(self) -> list[str]:
+        rows = await self.db.select(
+            "shared_tickers",
+            params={"select": "symbol,prev_close", "status": "in.(active,hydrating)"},
+        )
+        symbols: list[str] = []
+        for row in rows[:MAX_ACTIVE_TICKERS]:
+            sym = str(row["symbol"]).strip().upper()
+            symbols.append(sym)
+            if row.get("prev_close") is not None:
+                self._prev_close_cache[sym] = float(row["prev_close"])
+        return symbols
+
+    async def sync_subscriptions(self, ws: Any, target_symbols: list[str]) -> None:
+        capped = set(target_symbols[:MAX_ACTIVE_TICKERS])
+        to_add = capped - self._subscribed
+        to_remove = self._subscribed - capped
+
+        for sym in sorted(to_remove):
+            await ws.send(json.dumps({"type": "unsubscribe", "symbol": sym}))
+            self._subscribed.discard(sym)
+
+        for sym in sorted(to_add):
+            await ws.send(json.dumps({"type": "subscribe", "symbol": sym}))
+            self._subscribed.add(sym)
+
+    async def handle_trade_tick(
+        self,
+        symbol: str,
+        price: float,
+        *,
+        market_session: str | None = None,
+        force_write: bool = False,
+    ) -> dict[str, Any]:
+        """Process a single Finnhub trade tick: update Supabase Realtime & check drop alerts."""
+        clean = symbol.strip().upper()
+        session = market_session or classify_market_session()
+        now_mono = time.monotonic()
+
+        wrote = False
+        if force_write or (now_mono - self._last_write_ts.get(clean, 0.0)) >= self.write_throttle_seconds:
+            self._last_write_ts[clean] = now_mono
+            payload: dict[str, Any] = {
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            if session == "regular":
+                payload["last_price"] = round(price, 4)
+            else:
+                payload["extended_price"] = round(price, 4)
+            await self.db.update("shared_tickers", {"symbol": f"eq.{clean}"}, payload)
+            wrote = True
+
+        alert_result: dict[str, Any] = {"dispatched": False}
+        prev_close = self._prev_close_cache.get(clean)
+        if prev_close and prev_close > 0:
+            alert_result = await self.alert_dispatcher.evaluate_price_drop(
+                symbol=clean,
+                current_price=price,
+                prev_close=prev_close,
+                market_session=session,
+            )
+
+        return {"symbol": clean, "price": price, "session": session, "wrote": wrote, "alert": alert_result}
+
+    async def _consume_message(self, raw_message: str) -> None:
+        try:
+            payload = json.loads(raw_message)
+        except json.JSONDecodeError:
+            return
+        if payload.get("type") != "trade":
+            return
+
+        # Keep latest trade per symbol within each WS batch frame.
+        latest_by_symbol: dict[str, float] = {}
+        for item in payload.get("data") or []:
+            sym = item.get("s")
+            price = item.get("p")
+            if sym and price is not None:
+                latest_by_symbol[str(sym).upper()] = float(price)
+
+        for sym, price in latest_by_symbol.items():
+            await self.handle_trade_tick(sym, price)
+
+    async def run_forever(self) -> None:
+        """Connect to Finnhub WS with exponential-backoff reconnect until stopped."""
+        if not self.settings.finnhub_api_key:
+            logger.info("FINNHUB_API_KEY not configured; Finnhub WebSocket disabled.")
+            return
+
+        attempt = 0
+        ws_url = f"{self.WS_BASE_URL}?token={self.settings.finnhub_api_key}"
+
+        while not self._stop_event.is_set():
+            try:
+                async with websockets.connect(ws_url, ping_interval=20, ping_timeout=20) as ws:
+                    self._ws = ws
+                    self.connected = True
+                    attempt = 0
+                    self._subscribed.clear()
+
+                    symbols = await self.refresh_symbols_from_db()
+                    await self.sync_subscriptions(ws, symbols)
+                    logger.info("Finnhub WS connected; subscribed to %d symbols.", len(self._subscribed))
+
+                    last_sync = time.monotonic()
+                    while not self._stop_event.is_set():
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
+                            if isinstance(raw, str):
+                                await self._consume_message(raw)
+                        except asyncio.TimeoutError:
+                            pass
+
+                        if time.monotonic() - last_sync >= 60.0:
+                            symbols = await self.refresh_symbols_from_db()
+                            await self.sync_subscriptions(ws, symbols)
+                            last_sync = time.monotonic()
+            except Exception as exc:
+                self.connected = False
+                self._ws = None
+                attempt += 1
+                backoff = min(self.max_backoff_seconds, self.base_backoff_seconds * (2 ** (attempt - 1)))
+                jitter = random.uniform(0.0, min(1.5, backoff * 0.25))
+                delay = backoff + jitter
+                logger.warning("Finnhub WS disconnected (%s); reconnecting in %.2fs", exc, delay)
+                try:
+                    await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    continue

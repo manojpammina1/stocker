@@ -1,0 +1,183 @@
+export type UserRole = "owner" | "friend";
+
+export interface Profile {
+  id: string;
+  email: string;
+  display_name: string | null;
+  role: UserRole;
+}
+
+export interface ThesisPoint {
+  point: string;
+  source_url: string;
+}
+
+/** Exact cached JSON format for Beginner Company Card ("Explain Like I'm 18"). */
+export interface BeginnerCard {
+  how_they_make_money: string;
+  top_competitors: string[];
+  biggest_risk: string;
+  bull_case: ThesisPoint[];
+  bear_case: ThesisPoint[];
+}
+
+export interface TrafficLightItem {
+  status: "green" | "yellow" | "red";
+  summary: string;
+}
+
+export interface TrafficLights {
+  growing?: TrafficLightItem;
+  profitable?: TrafficLightItem;
+  safe_debt?: TrafficLightItem;
+  fair_price?: TrafficLightItem;
+}
+
+export interface TimeMachinePoint {
+  date: string;
+  stock_value: number;
+  spy_value: number;
+}
+
+export interface PeerMetric {
+  symbol: string;
+  name: string;
+  pe_ratio: number | null;
+  revenue_growth_pct: number | null;
+  operating_margin_pct: number | null;
+  debt_to_equity: number | null;
+}
+
+export interface TickerFundamentals {
+  company_name?: string;
+  sector?: string;
+  pe_ratio?: number | null;
+  sector_pe?: number | null;
+  revenue_growth_pct?: number | null;
+  operating_margin_pct?: number | null;
+  debt_to_equity?: number | null;
+  free_cash_flow?: number | null;
+  sec_edgar_url?: string;
+  peers?: PeerMetric[];
+  time_machine?: {
+    "1Y"?: TimeMachinePoint[];
+    "3Y"?: TimeMachinePoint[];
+    "5Y"?: TimeMachinePoint[];
+  };
+}
+
+export interface ScoreBreakdown {
+  total_score?: number;
+  action_label?: string;
+  weights?: {
+    fundamentals: number;
+    technicals: number;
+    valuation: number;
+    news: number;
+  };
+  sub_scores?: {
+    fundamentals: number;
+    technicals: number;
+    valuation: number;
+    news: number;
+  };
+  urgent_risks_14d?: number;
+}
+
+export interface SharedTicker {
+  symbol: string;
+  added_by: string | null;
+  status: "hydrating" | "active" | "archived" | "error";
+  tag: string | null;
+  initial_thesis: string | null;
+  last_price: number | null;
+  prev_close: number | null;
+  extended_price: number | null;
+  rsi_14: number | null;
+  ma_50: number | null;
+  ma_200: number | null;
+  high_52w: number | null;
+  low_52w: number | null;
+  next_earnings_date: string | null;
+  conviction_score: number | null;
+  score_breakdown: ScoreBreakdown;
+  beginner_card: Partial<BeginnerCard>;
+  traffic_lights: TrafficLights;
+  fundamentals: TickerFundamentals;
+  updated_at: string;
+}
+
+export interface TickerVote {
+  symbol: string;
+  user_id: string;
+  vote: "add" | "watch" | "pass";
+  updated_at?: string;
+}
+
+export interface TickerComment {
+  id: string;
+  symbol: string;
+  user_id: string;
+  stance: "bull" | "bear" | "question";
+  body: string;
+  created_at: string;
+  profiles?: { display_name: string | null; email: string } | null;
+}
+
+export interface NewsEvent {
+  id: string;
+  symbol: string;
+  external_id: string;
+  headline: string;
+  source: string | null;
+  url: string | null;
+  published_at: string;
+  category: "noise" | "catalyst" | "urgent_risk";
+  severity_score: number;
+  ai_summary: string | null;
+  alert_sent: boolean;
+}
+
+export interface VirtualTrade {
+  id: string;
+  user_id: string;
+  symbol: string;
+  entry_price: number;
+  stake_amount: number;
+  profit_target_pct: number;
+  stop_loss_pct: number;
+  target_hold_days: number;
+  spy_entry_price: number | null;
+  status: "open" | "closed_target" | "closed_stop" | "closed_manual" | "expired";
+  exit_price: number | null;
+  opened_at: string;
+  closed_at: string | null;
+  profiles?: { display_name: string | null; email: string } | null;
+}
+
+export interface PortfolioLot {
+  id: string;
+  user_id: string;
+  symbol: string;
+  sleeve: "core" | "satellite";
+  shares: number;
+  entry_price: number;
+  purchase_date: string;
+  target_weight_pct: number | null;
+  profit_target_pct: number | null;
+  stop_loss_pct: number | null;
+  status: "open" | "closed" | "partial";
+  notes: string | null;
+}
+
+export interface ValidationLogRow {
+  id: string;
+  event_time: string;
+  market_session: "pre_market" | "regular" | "after_hours" | "closed" | "system";
+  symbol: string | null;
+  event_type: string;
+  trigger_source: string;
+  details: Record<string, unknown>;
+  expected_vs_actual: string | null;
+  accuracy_verified: boolean;
+}

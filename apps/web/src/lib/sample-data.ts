@@ -1,0 +1,366 @@
+import type { SharedTicker, PortfolioLot, ValidationLogRow, VirtualTrade } from "./types";
+
+/**
+ * Local preview dataset used ONLY when Supabase env vars are not configured yet.
+ * Never calls Finnhub or Gemini.
+ */
+export const PREVIEW_TICKERS: SharedTicker[] = [
+  {
+    symbol: "MSFT",
+    added_by: "preview-owner",
+    status: "active",
+    tag: "Core AI Cloud",
+    initial_thesis: "Durable enterprise cloud & productivity cash engine for 2027 Core sleeve.",
+    last_price: 428.5,
+    prev_close: 424.1,
+    extended_price: 429.2,
+    rsi_14: 54.2,
+    ma_50: 418.3,
+    ma_200: 405.1,
+    high_52w: 468.35,
+    low_52w: 366.5,
+    next_earnings_date: "2027-01-28",
+    conviction_score: 84.5,
+    score_breakdown: {
+      total_score: 84.5,
+      action_label: "Strong Add",
+      weights: { fundamentals: 0.4, technicals: 0.25, valuation: 0.2, news: 0.15 },
+      sub_scores: { fundamentals: 91, technicals: 82, valuation: 74, news: 85 },
+      urgent_risks_14d: 0,
+    },
+    beginner_card: {
+      how_they_make_money:
+        "Microsoft rents cloud computers (Azure) to businesses and sells subscriptions like Office 365, Windows, and Xbox. Most customers pay every month, making revenue steady and predictable.",
+      top_competitors: ["Amazon (AWS)", "Alphabet (Google Cloud)", "Apple"],
+      biggest_risk:
+        "Massive AI data-center spending could compress profit margins if enterprise AI adoption slows down.",
+      bull_case: [
+        {
+          point: "Azure cloud and Copilot seats keep expanding recurring enterprise cash flow.",
+          source_url: "https://www.sec.gov/edgar/browse/?CIK=0000789019",
+        },
+        {
+          point: "Fortress balance sheet with AAA credit rating and strong free cash flow.",
+          source_url: "https://www.microsoft.com/en-us/Investor",
+        },
+      ],
+      bear_case: [
+        {
+          point: "High capital expenditures for GPUs and data centers weigh on near-term free cash flow.",
+          source_url: "https://www.sec.gov/edgar/browse/?CIK=0000789019",
+        },
+      ],
+    },
+    traffic_lights: {
+      growing: { status: "green", summary: "Sales grew 15.2% YoY (healthy expansion)." },
+      profitable: { status: "green", summary: "Strong 44.1% operating margin." },
+      safe_debt: { status: "green", summary: "Conservative debt-to-equity (0.35x)." },
+      fair_price: { status: "yellow", summary: "P/E 31.8x trades at a moderate premium to peers (26.0x)." },
+    },
+    fundamentals: {
+      company_name: "Microsoft Corporation",
+      sector: "Technology",
+      pe_ratio: 31.8,
+      sector_pe: 26.0,
+      revenue_growth_pct: 15.2,
+      operating_margin_pct: 44.1,
+      debt_to_equity: 0.35,
+      free_cash_flow: 74200000000,
+      sec_edgar_url: "https://www.sec.gov/edgar/browse/?CIK=0000789019",
+      peers: [
+        { symbol: "MSFT", name: "Microsoft", pe_ratio: 31.8, revenue_growth_pct: 15.2, operating_margin_pct: 44.1, debt_to_equity: 0.35 },
+        { symbol: "GOOGL", name: "Alphabet", pe_ratio: 22.4, revenue_growth_pct: 13.8, operating_margin_pct: 32.1, debt_to_equity: 0.11 },
+        { symbol: "AMZN", name: "Amazon", pe_ratio: 38.5, revenue_growth_pct: 11.4, operating_margin_pct: 10.6, debt_to_equity: 0.59 },
+        { symbol: "AAPL", name: "Apple", pe_ratio: 33.1, revenue_growth_pct: 6.1, operating_margin_pct: 31.2, debt_to_equity: 1.45 },
+      ],
+      time_machine: {
+        "1Y": [
+          { date: "2026-01", stock_value: 100, spy_value: 100 },
+          { date: "2026-04", stock_value: 106.4, spy_value: 103.1 },
+          { date: "2026-07", stock_value: 112.9, spy_value: 107.8 },
+          { date: "2026-10", stock_value: 109.5, spy_value: 106.4 },
+          { date: "2026-12", stock_value: 118.2, spy_value: 112.5 },
+        ],
+        "3Y": [
+          { date: "2024-01", stock_value: 100, spy_value: 100 },
+          { date: "2024-09", stock_value: 119.5, spy_value: 114.2 },
+          { date: "2025-06", stock_value: 136.8, spy_value: 124.7 },
+          { date: "2026-03", stock_value: 151.0, spy_value: 134.1 },
+          { date: "2026-12", stock_value: 164.3, spy_value: 143.9 },
+        ],
+        "5Y": [
+          { date: "2022-01", stock_value: 100, spy_value: 100 },
+          { date: "2023-01", stock_value: 84.0, spy_value: 89.2 },
+          { date: "2024-01", stock_value: 128.4, spy_value: 110.5 },
+          { date: "2025-01", stock_value: 156.2, spy_value: 131.8 },
+          { date: "2026-01", stock_value: 179.6, spy_value: 147.2 },
+          { date: "2026-12", stock_value: 204.5, spy_value: 162.4 },
+        ],
+      },
+    },
+    updated_at: "2026-12-24T19:00:00Z",
+  },
+  {
+    symbol: "NVDA",
+    added_by: "preview-owner",
+    status: "active",
+    tag: "Satellite AI Chips",
+    initial_thesis: "Category-defining AI accelerator moat with higher volatility.",
+    last_price: 138.2,
+    prev_close: 141.0,
+    extended_price: 137.4,
+    rsi_14: 47.6,
+    ma_50: 134.8,
+    ma_200: 118.9,
+    high_52w: 152.89,
+    low_52w: 75.6,
+    next_earnings_date: "2027-02-24",
+    conviction_score: 74.0,
+    score_breakdown: {
+      total_score: 74.0,
+      action_label: "Accumulate on Dip",
+      weights: { fundamentals: 0.4, technicals: 0.25, valuation: 0.2, news: 0.15 },
+      sub_scores: { fundamentals: 94, technicals: 76, valuation: 48, news: 65 },
+      urgent_risks_14d: 0,
+    },
+    beginner_card: {
+      how_they_make_money:
+        "NVIDIA designs the specialized GPU chips and CUDA software that power AI training and data centers around the world, plus gaming graphics cards.",
+      top_competitors: ["AMD", "Broadcom (Custom ASICs)", "Intel"],
+      biggest_risk:
+        "Export controls or hyperscalers building their own custom AI chips could cool data-center orders.",
+      bull_case: [
+        {
+          point: "CUDA software ecosystem makes switching away from NVIDIA expensive for AI labs.",
+          source_url: "https://www.sec.gov/edgar/browse/?CIK=0001045810",
+        },
+      ],
+      bear_case: [
+        {
+          point: "Customer concentration among top 4 cloud hyperscalers creates cyclical order risk.",
+          source_url: "https://www.sec.gov/edgar/browse/?CIK=0001045810",
+        },
+      ],
+    },
+    traffic_lights: {
+      growing: { status: "green", summary: "Sales grew 58.4% YoY (healthy expansion)." },
+      profitable: { status: "green", summary: "Strong 61.5% operating margin." },
+      safe_debt: { status: "green", summary: "Conservative debt-to-equity (0.19x)." },
+      fair_price: { status: "red", summary: "P/E 44.2x is stretched vs peers (26.0x)." },
+    },
+    fundamentals: {
+      company_name: "NVIDIA Corporation",
+      sector: "Semiconductors",
+      pe_ratio: 44.2,
+      sector_pe: 26.0,
+      revenue_growth_pct: 58.4,
+      operating_margin_pct: 61.5,
+      debt_to_equity: 0.19,
+      free_cash_flow: 56000000000,
+      sec_edgar_url: "https://www.sec.gov/edgar/browse/?CIK=0001045810",
+      peers: [
+        { symbol: "NVDA", name: "NVIDIA", pe_ratio: 44.2, revenue_growth_pct: 58.4, operating_margin_pct: 61.5, debt_to_equity: 0.19 },
+        { symbol: "AMD", name: "AMD", pe_ratio: 36.1, revenue_growth_pct: 18.2, operating_margin_pct: 14.3, debt_to_equity: 0.05 },
+        { symbol: "AVGO", name: "Broadcom", pe_ratio: 39.4, revenue_growth_pct: 29.0, operating_margin_pct: 34.8, debt_to_equity: 1.04 },
+      ],
+      time_machine: {
+        "1Y": [
+          { date: "2026-01", stock_value: 100, spy_value: 100 },
+          { date: "2026-04", stock_value: 114.2, spy_value: 103.1 },
+          { date: "2026-07", stock_value: 129.0, spy_value: 107.8 },
+          { date: "2026-10", stock_value: 121.3, spy_value: 106.4 },
+          { date: "2026-12", stock_value: 135.4, spy_value: 112.5 },
+        ],
+        "3Y": [
+          { date: "2024-01", stock_value: 100, spy_value: 100 },
+          { date: "2024-12", stock_value: 210.4, spy_value: 121.0 },
+          { date: "2025-12", stock_value: 265.8, spy_value: 133.5 },
+          { date: "2026-12", stock_value: 312.5, spy_value: 143.9 },
+        ],
+        "5Y": [
+          { date: "2022-01", stock_value: 100, spy_value: 100 },
+          { date: "2023-01", stock_value: 68.5, spy_value: 89.2 },
+          { date: "2024-01", stock_value: 195.0, spy_value: 110.5 },
+          { date: "2025-01", stock_value: 410.0, spy_value: 131.8 },
+          { date: "2026-12", stock_value: 525.0, spy_value: 162.4 },
+        ],
+      },
+    },
+    updated_at: "2026-12-24T19:00:00Z",
+  },
+  {
+    symbol: "VOO",
+    added_by: "preview-owner",
+    status: "active",
+    tag: "Core Index ETF",
+    initial_thesis: "Low-cost S&P 500 anchor holding for 2027 Core sleeve.",
+    last_price: 548.4,
+    prev_close: 546.2,
+    extended_price: 548.6,
+    rsi_14: 58.1,
+    ma_50: 539.5,
+    ma_200: 511.2,
+    high_52w: 556.0,
+    low_52w: 452.1,
+    next_earnings_date: null,
+    conviction_score: 81.0,
+    score_breakdown: {
+      total_score: 81.0,
+      action_label: "Strong Add",
+      weights: { fundamentals: 0.4, technicals: 0.25, valuation: 0.2, news: 0.15 },
+      sub_scores: { fundamentals: 85, technicals: 80, valuation: 75, news: 80 },
+      urgent_risks_14d: 0,
+    },
+    beginner_card: {
+      how_they_make_money:
+        "VOO is an exchange-traded fund that owns tiny slices of the 500 largest profitable U.S. companies, charging just 0.03% per year.",
+      top_competitors: ["SPY (SPDR S&P 500)", "IVV (iShares Core S&P 500)", "VTI (Total Market)"],
+      biggest_risk:
+        "Broad U.S. stock market recessions or heavy concentration in mega-cap tech companies.",
+      bull_case: [
+        {
+          point: "Instant diversification across 500 leading U.S. businesses at ultra-low 0.03% fee.",
+          source_url: "https://investor.vanguard.com/investment-products/etfs/profile/voo",
+        },
+      ],
+      bear_case: [
+        {
+          point: "Top 10 holdings represent over 30% of the index weight.",
+          source_url: "https://investor.vanguard.com/investment-products/etfs/profile/voo",
+        },
+      ],
+    },
+    traffic_lights: {
+      growing: { status: "green", summary: "S&P 500 aggregate earnings expanding ~10% YoY." },
+      profitable: { status: "green", summary: "Index constituents maintain strong aggregate margins." },
+      safe_debt: { status: "green", summary: "Diversified across 500 balance sheets." },
+      fair_price: { status: "yellow", summary: "Forward P/E 21.8x sits moderately above 10-yr average." },
+    },
+    fundamentals: {
+      company_name: "Vanguard S&P 500 ETF",
+      sector: "Broad Index ETF",
+      pe_ratio: 21.8,
+      sector_pe: 21.8,
+      revenue_growth_pct: 10.2,
+      operating_margin_pct: 18.5,
+      debt_to_equity: 0.85,
+      sec_edgar_url: "https://investor.vanguard.com/investment-products/etfs/profile/voo",
+      peers: [
+        { symbol: "VOO", name: "Vanguard S&P 500", pe_ratio: 21.8, revenue_growth_pct: 10.2, operating_margin_pct: 18.5, debt_to_equity: 0.85 },
+        { symbol: "SPY", name: "SPDR S&P 500", pe_ratio: 21.8, revenue_growth_pct: 10.2, operating_margin_pct: 18.5, debt_to_equity: 0.85 },
+      ],
+      time_machine: {
+        "1Y": [
+          { date: "2026-01", stock_value: 100, spy_value: 100 },
+          { date: "2026-06", stock_value: 106.8, spy_value: 106.7 },
+          { date: "2026-12", stock_value: 112.6, spy_value: 112.5 },
+        ],
+        "3Y": [
+          { date: "2024-01", stock_value: 100, spy_value: 100 },
+          { date: "2025-06", stock_value: 124.8, spy_value: 124.7 },
+          { date: "2026-12", stock_value: 144.2, spy_value: 143.9 },
+        ],
+        "5Y": [
+          { date: "2022-01", stock_value: 100, spy_value: 100 },
+          { date: "2024-01", stock_value: 110.7, spy_value: 110.5 },
+          { date: "2026-12", stock_value: 162.9, spy_value: 162.4 },
+        ],
+      },
+    },
+    updated_at: "2026-12-24T19:00:00Z",
+  },
+];
+
+export const PREVIEW_VIRTUAL_TRADES: VirtualTrade[] = [
+  {
+    id: "vt-preview-1",
+    user_id: "preview-owner",
+    symbol: "MSFT",
+    entry_price: 410.0,
+    stake_amount: 1000,
+    profit_target_pct: 15,
+    stop_loss_pct: 8,
+    target_hold_days: 60,
+    spy_entry_price: 535.0,
+    status: "open",
+    exit_price: null,
+    opened_at: "2026-11-20T15:00:00Z",
+    closed_at: null,
+    profiles: { display_name: "Preview Owner", email: "preview@local.dev" },
+  },
+  {
+    id: "vt-preview-2",
+    user_id: "preview-friend",
+    symbol: "NVDA",
+    entry_price: 132.0,
+    stake_amount: 1000,
+    profit_target_pct: 15,
+    stop_loss_pct: 8,
+    target_hold_days: 45,
+    spy_entry_price: 538.0,
+    status: "open",
+    exit_price: null,
+    opened_at: "2026-12-01T15:00:00Z",
+    closed_at: null,
+    profiles: { display_name: "Alex (Friend)", email: "alex@example.com" },
+  },
+];
+
+export const PREVIEW_PORTFOLIO_LOTS: PortfolioLot[] = [
+  {
+    id: "lot-preview-1",
+    user_id: "preview-owner",
+    symbol: "VOO",
+    sleeve: "core",
+    shares: 2.0,
+    entry_price: 520.0,
+    purchase_date: "2026-04-15",
+    target_weight_pct: 50,
+    profit_target_pct: 25,
+    stop_loss_pct: 12,
+    status: "open",
+    notes: "Initial 2027 Core anchor lot",
+  },
+  {
+    id: "lot-preview-2",
+    user_id: "preview-owner",
+    symbol: "MSFT",
+    sleeve: "core",
+    shares: 1.2,
+    entry_price: 412.0,
+    purchase_date: "2025-11-10",
+    target_weight_pct: 25,
+    profit_target_pct: 25,
+    stop_loss_pct: 10,
+    status: "open",
+    notes: "Long-term Core cloud compounder",
+  },
+  {
+    id: "lot-preview-3",
+    user_id: "preview-owner",
+    symbol: "NVDA",
+    sleeve: "satellite",
+    shares: 3.4,
+    entry_price: 135.0,
+    purchase_date: "2026-09-01",
+    target_weight_pct: 25,
+    profit_target_pct: 30,
+    stop_loss_pct: 12,
+    status: "open",
+    notes: "Satellite AI growth sleeve",
+  },
+];
+
+export const PREVIEW_VALIDATION_LOGS: ValidationLogRow[] = [
+  {
+    id: "val-preview-1",
+    event_time: "2026-12-24T14:00:00Z",
+    market_session: "system",
+    symbol: null,
+    event_type: "daily_health_check",
+    trigger_source: "apscheduler_0900_et",
+    details: { active_tickers: 3, finnhub_ws_connected: true },
+    expected_vs_actual: "9:00 AM ET ping received on Discord within 2s",
+    accuracy_verified: true,
+  },
+];
