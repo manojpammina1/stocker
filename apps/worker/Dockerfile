@@ -6,16 +6,16 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# Create a dedicated virtual environment inside the container as well.
+# Create a dedicated virtual environment inside the container.
 RUN python3.12 -m venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
 COPY requirements.txt /app/requirements.txt
 RUN pip install --upgrade pip && pip install -r /app/requirements.txt
 
-COPY . /app
+RUN useradd --create-home --shell /bin/bash worker
+COPY --chown=worker:worker . /app
 
-RUN useradd --create-home --shell /bin/bash worker && chown -R worker:worker /app
 USER worker
 
 EXPOSE 8000
