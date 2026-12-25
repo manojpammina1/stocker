@@ -11,7 +11,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+_FILE_PARENTS = Path(__file__).resolve().parents
+REPO_ROOT = _FILE_PARENTS[2] if len(_FILE_PARENTS) > 2 else _FILE_PARENTS[-1]
 for _env_file in (REPO_ROOT / ".env", Path(__file__).resolve().parent / ".env"):
     if _env_file.is_file():
         load_dotenv(_env_file, override=False)
