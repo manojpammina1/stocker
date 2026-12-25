@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# One-time setup script for Stocker 24/7 Worker on a Google Cloud Always-Free e2-micro VM.
+# Sets up Docker + auto-restarting stocker-worker container + free automatic HTTPS via Caddy & sslip.io.
+#
+# Prerequisites on the VM:
+#   1. Copy your .env values into ~/stocker/.env
+#   2. Run: bash ~/stocker/scripts/setup_gcp_vm.sh
+
+set -euo pipefail
+
+REPO_DIR="${HOME}/stocker"
+ENV_FILE="${REPO_DIR}/.env"
+
+if [ ! -f "${ENV_FILE}" ]; then
+  echo "ERROR: ${ENV_FILE} not found."
+  echo "Create it first with: nano ${ENV_FILE}"
+  exit 1
+fi
+
+echo "==> [1/5] Installing Docker & Caddy (if needed)..."
+sudo apt-get update -y
+if ! command -v docker >/dev/null 2>&1; then
+  sudo apt-get install -y docker.io
+  sudo systemctl enable --now docker
+fi
+
+if ! command -v caddy >/dev/null 2>&1; then
+  sudo apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg --yes
+  curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
+  sudo apt-get update -y
+  sudo apt-get install -y caddy
+fi
+
+echo "==> [2/5] Building stocker-worker Docker image..."
+sudo docker build -t stocker-worker:latest "${REPO_DIR}/apps/worker"
+
+echo "==> [3/5] Starting 24/7 stocker-worker container (auto-restart enabled)..."
+sudo docker rm -f stocker-worker >/dev/null 2>&1 || true
+sudo docker run -d \
+  --name stocker-worker \
+  --restart unless-stopped \
+  --env-file "${ENV_FILE}" \
+  -p 127.0.0.1:8000:8000 \
+  stocker-worker:latest
+
+echo "==> [4/5] Configuring automatic HTTPS via Caddy + sslip.io..."
+PUBLIC_IP="$(curl -s -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip || curl -s https://api.ipify.org)"
+DOMAIN="${PUBLIC_IP//./-}.sslip.io"
+
+sudo tee /etc/caddy/Caddyfile >/dev/null <<EOF
+${DOMAIN} {
+    reverse_proxy 127.0.0.1:8000
+}
+EOF
+
+sudo systemctl enable --now caddy
+sudo systemctl reload caddy
+
+echo "==> [5/5] Waiting 5s and verifying health endpoint..."
+sleep 5
+curl -fsS "http://127.0.0.1:8000/health" && echo ""
+echo ""
+echo "================================================================"
+echo "SUCCESS! Stocker 24/7 Worker is LIVE!"
+echo "Copy this HTTPS URL and paste it to connect Vercel:"
+echo "  https://${DOMAIN}"
+echo "================================================================"
