@@ -8,6 +8,7 @@ import {
   FlaskConical,
   LayoutDashboard,
   LogOut,
+  Newspaper,
   ShieldCheck,
 } from "lucide-react";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
@@ -28,6 +29,7 @@ export function Navbar({ profile, previewMode }: NavbarProps) {
 
   const links = [
     { href: "/dashboard", label: "Watchlist", icon: LayoutDashboard, ownerOnly: false },
+    { href: "/news", label: "News & Alerts", icon: Newspaper, ownerOnly: false },
     { href: "/sandbox", label: "Sandbox", icon: FlaskConical, ownerOnly: false },
     { href: "/portfolio", label: "2027 Portfolio", icon: Briefcase, ownerOnly: true },
     { href: "/validation", label: "Validation", icon: ShieldCheck, ownerOnly: true },
