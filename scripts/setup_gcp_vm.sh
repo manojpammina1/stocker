@@ -57,12 +57,44 @@ EOF
 sudo systemctl enable --now caddy
 sudo systemctl reload caddy
 
-echo "==> [5/5] Waiting 5s and verifying health endpoint..."
+echo "==> [5/6] Installing 5-minute hands-free GitHub auto-updater..."
+chmod +x "${REPO_DIR}/scripts/auto_update_gcp_vm.sh"
+
+sudo tee /etc/systemd/system/stocker-auto-update.service >/dev/null <<EOF
+[Unit]
+Description=Stocker 24/7 Worker Auto-Updater from GitHub main
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=${USER}
+Environment=HOME=${HOME}
+ExecStart=/usr/bin/env bash ${REPO_DIR}/scripts/auto_update_gcp_vm.sh
+EOF
+
+sudo tee /etc/systemd/system/stocker-auto-update.timer >/dev/null <<EOF
+[Unit]
+Description=Check GitHub every 5 minutes for Stocker worker updates
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=stocker-auto-update.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable --now stocker-auto-update.timer
+
+echo "==> [6/6] Waiting 5s and verifying health endpoint..."
 sleep 5
 curl -fsS "http://127.0.0.1:8000/health" && echo ""
 echo ""
 echo "================================================================"
-echo "SUCCESS! Stocker 24/7 Worker is LIVE!"
+echo "SUCCESS! Stocker 24/7 Worker is LIVE (with 5-min auto-updates)!"
 echo "Copy this HTTPS URL and paste it to connect Vercel:"
 echo "  https://${DOMAIN}"
 echo "================================================================"
