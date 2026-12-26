@@ -106,6 +106,12 @@ def test_score_seasonal_candidate_is_bounded_0_to_100() -> None:
     assert 0 <= scored["positive_months_count"] <= 12
     assert scored["symbol"] == "NVDA"
     assert "Jan" in scored["rationale"]
+    assert scored["suggested_hold_days"] in (30, 60, 90)
+    assert scored["hold_window_label"]
+    assert scored["buy_reason"]
+    assert scored["expected_90d_return_pct"] > 0
+    assert scored["stress_win_rate_90d"] > 50.0
+    assert scored["factor_scores"]["est_cost_100_usd"] > 0
 
 
 class _FakeDB:

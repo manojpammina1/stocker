@@ -155,7 +155,7 @@ export function DiscoverClient({
     setBanner(null);
     if (previewMode) {
       setSandboxSet((prev) => new Set(prev).add(clean));
-      setBanner(`Preview mode: 90-day virtual trade opened for ${clean}.`);
+      setBanner(`Preview mode: $100 90-day stress test opened for ${clean}.`);
       setBusySym(null);
       return;
     }
@@ -170,11 +170,14 @@ export function DiscoverClient({
       user_id: profile.id,
       symbol: clean,
       entry_price: pick.last_price,
-      stake_amount: 1000,
+      stake_amount: 100,
       profit_target_pct: 15,
       stop_loss_pct: 8,
-      target_hold_days: 90,
+      target_hold_days: pick.suggested_hold_days || 90,
       spy_entry_price: spyPrice,
+      predicted_return_pct: pick.expected_90d_return_pct ?? null,
+      buy_reason: pick.buy_reason || pick.rationale || null,
+      factor_snapshot: pick.factor_scores || {},
       status: "open",
     });
 
@@ -184,23 +187,27 @@ export function DiscoverClient({
       return;
     }
     setSandboxSet((prev) => new Set(prev).add(clean));
-    setBanner(`Opened 90-day $1,000 paper trade on ${clean} (+15% target / -8% stop). View live P&L in Sandbox!`);
+    setBanner(
+      `Opened $100 stress-test trade on ${clean} (${pick.hold_window_label || "90d"}, expected ${formatPercent(
+        pick.expected_90d_return_pct
+      )}). Track prediction accuracy in 90d Sandbox Lab!`
+    );
   }
 
-  async function start90DaySandboxBatch(count: number) {
+  async function start90DaySandboxBatch(count: number, stakeUsd: number = 100) {
     const candidates = filteredTop50
       .filter((p) => p.last_price && p.last_price > 0 && !sandboxSet.has(p.symbol.toUpperCase()))
       .slice(0, count);
 
     if (candidates.length === 0) {
-      setBanner("All top filtered picks are already open in your Sandbox!");
+      setBanner("All selected picks are already open in your 90-Day Sandbox Lab!");
       return;
     }
 
     setBatchBusy(true);
     setBanner(null);
     if (previewMode) {
-      setBanner(`Preview mode: Simulated 90-day batch for ${candidates.length} stocks.`);
+      setBanner(`Preview mode: Simulated $${stakeUsd} × ${candidates.length} stress test.`);
       setBatchBusy(false);
       return;
     }
@@ -215,11 +222,14 @@ export function DiscoverClient({
       user_id: profile.id,
       symbol: p.symbol.toUpperCase(),
       entry_price: p.last_price,
-      stake_amount: 1000,
+      stake_amount: stakeUsd,
       profit_target_pct: 15,
       stop_loss_pct: 8,
       target_hold_days: 90,
       spy_entry_price: spyPrice,
+      predicted_return_pct: p.expected_90d_return_pct ?? null,
+      buy_reason: p.buy_reason || p.rationale || null,
+      factor_snapshot: p.factor_scores || {},
       status: "open",
     }));
 
@@ -235,8 +245,9 @@ export function DiscoverClient({
       candidates.forEach((c) => next.add(c.symbol.toUpperCase()));
       return next;
     });
+    const totalCost = candidates.length * stakeUsd;
     setBanner(
-      `Started 90-day Sandbox validation batch for ${candidates.length} picks ($1,000 each, +15%/-8% vs SPY)!`
+      `Started 90-day Stress Test: $${stakeUsd} each × ${candidates.length} stocks ($${totalCost.toLocaleString()} total) with exact buy reasons & prediction factors saved!`
     );
     router.refresh();
   }
@@ -285,18 +296,29 @@ export function DiscoverClient({
         </div>
 
         {activeTab === "top50" && top50.length > 0 && (
-          <Button
-            onClick={() => start90DaySandboxBatch(10)}
-            disabled={batchBusy}
-            size="sm"
-          >
-            {batchBusy ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              onClick={() => start90DaySandboxBatch(10, 100)}
+              disabled={batchBusy}
+              size="sm"
+              variant="outline"
+            >
               <FlaskConical className="h-4 w-4" />
-            )}
-            Test Top 10 in 90-Day Sandbox
-          </Button>
+              $100 × Top 10 (90d)
+            </Button>
+            <Button
+              onClick={() => start90DaySandboxBatch(50, 100)}
+              disabled={batchBusy}
+              size="sm"
+            >
+              {batchBusy ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <FlaskConical className="h-4 w-4" />
+              )}
+              $100 × All {filteredTop50.length} (90d Stress Test)
+            </Button>
+          </div>
         )}
       </div>
 
@@ -376,15 +398,14 @@ export function DiscoverClient({
                   <thead>
                     <tr className="border-b border-slate-800 text-xs uppercase text-slate-400">
                       <th className="py-2.5 pr-3">#</th>
-                      <th className="py-2.5 px-3">Stock &amp; Season</th>
-                      <th className="py-2.5 px-3">Price</th>
-                      <th className="py-2.5 px-3">All-Year Score</th>
+                      <th className="py-2.5 px-3">Stock &amp; Hold Time</th>
+                      <th className="py-2.5 px-3">Why Buy (Data Reason)</th>
+                      <th className="py-2.5 px-3">Price &amp; Score</th>
                       <th className="py-2.5 px-3">
                         {selectedMonth > 0
                           ? `${MONTH_OPTIONS[selectedMonth].label} Edge`
-                          : "Best Months (12M)"}
+                          : "$100 → 90d Stress Test"}
                       </th>
-                      <th className="py-2.5 px-3">5Y / 1Y</th>
                       <th className="py-2.5 px-3">12-Month Strip</th>
                       <th className="py-2.5 pl-3 text-right">Actions</th>
                     </tr>
@@ -420,28 +441,31 @@ export function DiscoverClient({
                                 {BUCKET_LABELS[pick.season_bucket] || pick.season_bucket}
                               </Badge>
                             </div>
-                            <div className="text-xs text-slate-400 truncate max-w-[200px]">
-                              {pick.company_name} · {pick.sector}
+                            <div className="text-xs text-slate-400 truncate max-w-[190px]">
+                              {pick.company_name}
                             </div>
+                            <div className="mt-0.5 text-[11px] font-medium text-sky-300">
+                              Hold: {pick.hold_window_label || `${pick.suggested_hold_days || 60}d`}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 max-w-[260px]">
+                            <p className="text-xs leading-snug text-slate-300">
+                              {pick.buy_reason || pick.rationale || "Deterministic multi-factor pick."}
+                            </p>
                           </td>
                           <td className="py-3 px-3">
                             <div className="font-semibold text-slate-100">
-                              {formatCurrency(pick.last_price)}
-                            </div>
-                            <div
-                              className={`text-[11px] ${
-                                (pick.change_1d_pct ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
-                              }`}
-                            >
-                              {formatPercent(pick.change_1d_pct)}
-                            </div>
-                          </td>
-                          <td className="py-3 px-3">
-                            <div className="font-bold text-slate-100">
-                              {Math.round(pick.all_year_score)}
-                              <span className="text-xs font-normal text-slate-500"> / 100</span>
+                              {formatCurrency(pick.last_price)}{" "}
+                              <span
+                                className={`text-[11px] font-normal ${
+                                  (pick.change_1d_pct ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                                }`}
+                              >
+                                {formatPercent(pick.change_1d_pct)}
+                              </span>
                             </div>
                             <div className="text-[11px] text-slate-400">
+                              Score <strong className="text-slate-200">{Math.round(pick.all_year_score)}</strong>/100 ·{" "}
                               {pick.positive_months_count}/12 mos up
                             </div>
                           </td>
@@ -460,32 +484,29 @@ export function DiscoverClient({
                                 </div>
                               </div>
                             ) : (
-                              <div>
-                                <div className="text-xs font-semibold text-emerald-300">
-                                  {(pick.best_months ?? []).join(", ") || "—"}
+                              <div className="space-y-0.5">
+                                <div className="text-xs font-semibold">
+                                  <span
+                                    className={
+                                      (pick.expected_90d_return_pct ?? 0) >= 0
+                                        ? "text-emerald-400"
+                                        : "text-rose-400"
+                                    }
+                                  >
+                                    Est: ${(100 * (1 + (pick.expected_90d_return_pct ?? 0) / 100)).toFixed(0)} (
+                                    {formatPercent(pick.expected_90d_return_pct)})
+                                  </span>
                                 </div>
-                                <div className="text-[11px] text-slate-400">
-                                  Next mo: {formatPercent(pick.next_month_avg_pct)} (
-                                  {(pick.next_month_win_rate ?? 0).toFixed(0)}% up)
+                                <div className="text-[11px] text-rose-300/90">
+                                  Worst 90d: ${(100 * (1 + (pick.stress_worst_90d_pct ?? -15) / 100)).toFixed(0)} (
+                                  {formatPercent(pick.stress_worst_90d_pct)})
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  {(pick.stress_win_rate_90d ?? 50).toFixed(0)}% 90d win · Est cost $
+                                  {(pick.factor_scores?.est_cost_100_usd ?? 0.12).toFixed(2)}
                                 </div>
                               </div>
                             )}
-                          </td>
-                          <td className="py-3 px-3 text-xs">
-                            <div
-                              className={
-                                (pick.return_5y_pct ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
-                              }
-                            >
-                              5Y: {formatPercent(pick.return_5y_pct)}
-                            </div>
-                            <div
-                              className={
-                                (pick.return_1y_pct ?? 0) >= 0 ? "text-slate-300" : "text-rose-300"
-                              }
-                            >
-                              1Y: {formatPercent(pick.return_1y_pct)}
-                            </div>
                           </td>
                           <td className="py-3 px-3">
                             <div className="flex items-center gap-0.5" title="Jan through Dec historical monthly average">
@@ -523,7 +544,7 @@ export function DiscoverClient({
                                   <Loader2 className="h-3 w-3 animate-spin" />
                                 ) : (
                                   <>
-                                    <FlaskConical className="h-3 w-3" /> Test 90d
+                                    <FlaskConical className="h-3 w-3" /> $100 Test
                                   </>
                                 )}
                               </Button>

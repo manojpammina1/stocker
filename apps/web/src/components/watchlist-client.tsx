@@ -173,6 +173,36 @@ export function WatchlistClient({
     return `${adds} Add · ${watches} Watch`;
   }
 
+  function deriveSuggestionNote(ticker: SharedTicker): { hold: string; reason: string } {
+    const score = ticker.conviction_score ?? 50;
+    const rsi = ticker.rsi_14;
+    const above200 =
+      ticker.last_price !== null && ticker.ma_200 !== null && ticker.last_price > ticker.ma_200;
+    const seas = ticker.fundamentals?.monthly_seasonality;
+    const posMos = seas?.positive_months_count ?? 0;
+
+    let hold = "60–90d Hold";
+    if (score >= 80) hold = "60–90d Core Trend";
+    else if (score >= 65) hold = "30–60d Dip Accumulate";
+    else if (score < 45) hold = "Avoid / Trim";
+    else hold = "30d Watch / Wait";
+
+    const parts: string[] = [];
+    if (posMos >= 7) parts.push(`${posMos}/12 mos historically up`);
+    if (above200) parts.push("above 200 MA");
+    if (rsi !== null && rsi < 40) parts.push(`oversold RSI ${rsi.toFixed(0)}`);
+    else if (rsi !== null && rsi <= 64) parts.push(`healthy RSI ${rsi.toFixed(0)}`);
+    else if (rsi !== null && rsi > 68) parts.push(`hot RSI ${rsi.toFixed(0)}`);
+    if (seas && seas.next_month_avg_pct > 1.5) {
+      parts.push(`${seas.next_month_label} avg +${seas.next_month_avg_pct.toFixed(1)}%`);
+    }
+    const reason =
+      parts.length > 0
+        ? parts.slice(0, 3).join(" · ")
+        : ticker.initial_thesis || "Click ticker for full playbook & thesis";
+    return { hold, reason };
+  }
+
   return (
     <div className="space-y-6">
       <Card>
@@ -180,7 +210,7 @@ export function WatchlistClient({
           <div>
             <CardTitle className="flex items-center gap-2">
               <Plus className="h-4 w-4 text-emerald-400" />
-              Add Ticker to Shared Research Watchlist
+              Add Stock to Suggestion List
             </CardTitle>
             <CardDescription>
               Validated by the Python worker (Finnhub single-stream cap: {activeCount}/{MAX_TICKERS} active symbols).
@@ -240,10 +270,10 @@ export function WatchlistClient({
       <Card>
         <CardHeader className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <CardTitle>Shared Watchlist</CardTitle>
+            <CardTitle>Active Suggestion List</CardTitle>
             <CardDescription>
-              Live prices fan out via Supabase Realtime. Click any ticker for the Beginner Card,
-              Traffic Lights, and $100 Time Machine.
+              Live prices via Supabase Realtime, approximate hold time, and why-buy data signals.
+              Visit <Link href="/discover" className="text-emerald-400 hover:underline">Top 50 &amp; Radar</Link> to stress-test $100 across 50 stocks.
             </CardDescription>
           </div>
           <div className="relative w-full sm:w-64">
@@ -265,16 +295,17 @@ export function WatchlistClient({
                   <th className="py-3 px-3">Live Price</th>
                   <th className="py-3 px-3">Day Change</th>
                   <th className="py-3 px-3">Conviction</th>
+                  <th className="py-3 px-3">Approx Hold &amp; Why Buy</th>
                   <th className="py-3 px-3">14d RSI</th>
                   <th className="py-3 px-3">Traffic Lights</th>
-                  <th className="py-3 px-3">Friend Votes</th>
+                  <th className="py-3 px-3">Votes</th>
                   <th className="py-3 pl-3 text-right">Remove</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="py-10 text-center text-slate-400">
+                    <td colSpan={9} className="py-10 text-center text-slate-400">
                       No matching tickers yet. Add your first symbol above.
                     </td>
                   </tr>
@@ -365,6 +396,17 @@ export function WatchlistClient({
                               {label}
                             </span>
                           </div>
+                        </td>
+                        <td className="py-3.5 px-3 max-w-[230px]">
+                          {(() => {
+                            const note = deriveSuggestionNote(ticker);
+                            return (
+                              <div>
+                                <div className="text-xs font-semibold text-sky-300">{note.hold}</div>
+                                <div className="text-[11px] text-slate-400 leading-snug">{note.reason}</div>
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-3.5 px-3 text-slate-300">
                           {ticker.rsi_14 !== null ? ticker.rsi_14.toFixed(1) : "—"}

@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { Award, FlaskConical, TrendingUp } from "lucide-react";
+import { Award, BarChart3, FlaskConical, TrendingUp } from "lucide-react";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
 import type { Profile, VirtualTrade } from "@/lib/types";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -107,6 +107,103 @@ export function SandboxClient({
   const myTotalPnl = myTrades.reduce((acc, t) => acc + t.pnlUsd, 0);
   const myReturnPct = myTotalStake > 0 ? (myTotalPnl / myTotalStake) * 100 : 0;
 
+  // Scientific 90-Day Prediction vs Actual & Factor Validation Scorecard
+  const tradesWithPredictions = myTrades.filter(
+    (t) => t.predicted_return_pct !== null && t.predicted_return_pct !== undefined
+  );
+  const avgPredictedPct =
+    tradesWithPredictions.length > 0
+      ? tradesWithPredictions.reduce((acc, t) => acc + Number(t.predicted_return_pct || 0), 0) /
+        tradesWithPredictions.length
+      : null;
+  const avgActualOnPredicted =
+    tradesWithPredictions.length > 0
+      ? tradesWithPredictions.reduce((acc, t) => acc + t.returnPct, 0) /
+        tradesWithPredictions.length
+      : null;
+  const totalEstFrictionUsd = myTrades.reduce((acc, t) => {
+    const snap = (t.factor_snapshot || {}) as { est_cost_100_usd?: number };
+    const unitCost = snap.est_cost_100_usd ?? 0.12;
+    return acc + (t.stake_amount / 100) * unitCost;
+  }, 0);
+
+  const factorScorecard = useMemo(() => {
+    const rules: {
+      key: string;
+      label: string;
+      description: string;
+      test: (snap: Record<string, unknown>) => boolean;
+    }[] = [
+      {
+        key: "high_score",
+        label: "High All-Year Score (≥ 75)",
+        description: "Top composite consistency + seasonal + trend picks",
+        test: (s) => Number(s.all_year_score || 0) >= 75,
+      },
+      {
+        key: "strong_seasonal",
+        label: "Strong Next-Month Seasonality (≥ 65% win)",
+        description: "Entered right before a historically winning calendar month",
+        test: (s) => Number(s.next_month_win_rate || 0) >= 65,
+      },
+      {
+        key: "uptrend_ma",
+        label: "Confirmed Uptrend (Above 50 & 200 MA)",
+        description: "Price trading above both 50-day and 200-day moving averages",
+        test: (s) => Boolean(s.above_ma50) && Boolean(s.above_ma200),
+      },
+      {
+        key: "healthy_rsi",
+        label: "Healthy Entry RSI (38–64)",
+        description: "Bought in steady momentum without chasing overheated spikes",
+        test: (s) => {
+          const r = Number(s.rsi_14);
+          return !Number.isNaN(r) && r >= 38 && r <= 64;
+        },
+      },
+      {
+        key: "high_90d_win",
+        label: "90-Day Stress Win Rate ≥ 70%",
+        description: "Positive in at least 70% of rolling 90-day windows over 5 years",
+        test: (s) => Number(s.stress_win_rate_90d || 0) >= 70,
+      },
+      {
+        key: "all_year_core",
+        label: "All-Year Core Compounders (9+ mos up)",
+        description: "Stocks historically positive in 9 or more calendar months",
+        test: (s) => Number(s.positive_months_count || 0) >= 9,
+      },
+    ];
+
+    return rules
+      .map((rule) => {
+        const matched = myTrades.filter((t) =>
+          rule.test((t.factor_snapshot || {}) as Record<string, unknown>)
+        );
+        const count = matched.length;
+        if (count === 0) {
+          return {
+            ...rule,
+            count: 0,
+            avgPredicted: null as number | null,
+            avgActual: 0,
+            avgAlpha: 0,
+            winRate: 0,
+          };
+        }
+        const preds = matched.filter((t) => t.predicted_return_pct != null);
+        const avgPredicted =
+          preds.length > 0
+            ? preds.reduce((a, t) => a + Number(t.predicted_return_pct || 0), 0) / preds.length
+            : null;
+        const avgActual = matched.reduce((a, t) => a + t.returnPct, 0) / count;
+        const avgAlpha = matched.reduce((a, t) => a + t.alphaVsSpy, 0) / count;
+        const winRate = (matched.filter((t) => t.returnPct > 0).length / count) * 100;
+        return { ...rule, count, avgPredicted, avgActual, avgAlpha, winRate };
+      })
+      .sort((a, b) => b.avgAlpha - a.avgAlpha);
+  }, [myTrades]);
+
   // Friend Paper Portfolio Leaderboard vs SPY
   const leaderboard = useMemo(() => {
     const byUser = new Map<
@@ -148,19 +245,43 @@ export function SandboxClient({
 
   return (
     <div className="space-y-6">
-      <div className="grid gap-4 sm:grid-cols-3">
+      <div className="grid gap-4 sm:grid-cols-4">
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Your Virtual Capital Deployed</CardDescription>
+            <CardDescription>Virtual Stress-Test Deployed</CardDescription>
             <CardTitle className="text-2xl">{formatCurrency(myTotalStake, 0)}</CardTitle>
+            <p className="text-[11px] text-slate-500">
+              Est. broker spread/fee cost: {formatCurrency(totalEstFrictionUsd)}
+            </p>
           </CardHeader>
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Your Live Virtual P&amp;L</CardDescription>
+            <CardDescription>Live Virtual Value &amp; P&amp;L</CardDescription>
             <CardTitle className={`text-2xl ${myTotalPnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
               {formatCurrency(myTotalPnl)} ({formatPercent(myReturnPct)})
             </CardTitle>
+            <p className="text-[11px] text-slate-500">
+              Current value: {formatCurrency(myTotalStake + myTotalPnl)}
+            </p>
+          </CardHeader>
+        </Card>
+        <Card>
+          <CardHeader className="pb-2">
+            <CardDescription>Predicted vs Actual (90d Lab)</CardDescription>
+            <CardTitle className="text-xl text-slate-100">
+              {avgPredictedPct !== null ? formatPercent(avgPredictedPct) : "—"} →{" "}
+              <span
+                className={
+                  (avgActualOnPredicted ?? 0) >= 0 ? "text-emerald-400" : "text-rose-400"
+                }
+              >
+                {avgActualOnPredicted !== null ? formatPercent(avgActualOnPredicted) : "—"}
+              </span>
+            </CardTitle>
+            <p className="text-[11px] text-slate-500">
+              {tradesWithPredictions.length} tracked with saved factor snapshots
+            </p>
           </CardHeader>
         </Card>
         <Card>
@@ -169,9 +290,87 @@ export function SandboxClient({
             <CardTitle className="text-2xl">
               {myTrades.filter((t) => t.status === "open").length}
             </CardTitle>
+            <p className="text-[11px] text-slate-500">
+              <Link href="/discover" className="text-emerald-400 hover:underline">
+                Launch $100 × 50 test →
+              </Link>
+            </p>
           </CardHeader>
         </Card>
       </div>
+
+      {/* Scientific 90-Day Factor Validation Scorecard */}
+      <Card>
+        <CardHeader>
+          <CardTitle className="flex items-center gap-2">
+            <BarChart3 className="h-4 w-4 text-sky-400" />
+            90-Day Factor Prediction Scorecard (What Actually Predicts Winners?)
+          </CardTitle>
+          <CardDescription>
+            Every time you launch a $100 stress test from Top 50 &amp; Radar, Stocker snapshots the exact
+            factors behind that pick. Over 30–90 days, this table proves which factors truly beat SPY.
+          </CardDescription>
+        </CardHeader>
+        <CardContent>
+          {tradesWithPredictions.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-slate-800 p-6 text-center text-xs text-slate-400">
+              No factor-tracked stress tests yet. Go to{" "}
+              <Link href="/discover" className="font-semibold text-emerald-400 hover:underline">
+                Top 50 &amp; Radar
+              </Link>{" "}
+              and click <strong>$100 × All 50 (90d Stress Test)</strong> to start measuring prediction accuracy!
+            </div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs sm:text-sm">
+                <thead>
+                  <tr className="border-b border-slate-800 text-xs uppercase text-slate-400">
+                    <th className="py-2.5 pr-3">Prediction Factor</th>
+                    <th className="py-2.5 px-3">Stocks</th>
+                    <th className="py-2.5 px-3">Predicted 90d</th>
+                    <th className="py-2.5 px-3">Actual Live</th>
+                    <th className="py-2.5 px-3">Win Rate</th>
+                    <th className="py-2.5 pl-3">Alpha vs SPY</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/70">
+                  {factorScorecard.map((row) => (
+                    <tr key={row.key}>
+                      <td className="py-2.5 pr-3">
+                        <div className="font-semibold text-slate-100">{row.label}</div>
+                        <div className="text-[11px] text-slate-500">{row.description}</div>
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-300">{row.count}</td>
+                      <td className="py-2.5 px-3 text-sky-300 font-medium">
+                        {row.avgPredicted !== null ? formatPercent(row.avgPredicted) : "—"}
+                      </td>
+                      <td
+                        className={`py-2.5 px-3 font-semibold ${
+                          row.avgActual >= 0 ? "text-emerald-400" : "text-rose-400"
+                        }`}
+                      >
+                        {row.count > 0 ? formatPercent(row.avgActual) : "—"}
+                      </td>
+                      <td className="py-2.5 px-3 text-slate-300">
+                        {row.count > 0 ? `${row.winRate.toFixed(0)}%` : "—"}
+                      </td>
+                      <td className="py-2.5 pl-3">
+                        {row.count > 0 ? (
+                          <Badge variant={row.avgAlpha >= 0 ? "success" : "warning"}>
+                            {formatPercent(row.avgAlpha)}
+                          </Badge>
+                        ) : (
+                          <span className="text-slate-500">—</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
 
       {/* Live Paper Positions */}
       <Card>
@@ -239,6 +438,34 @@ export function SandboxClient({
                     )}
                   </div>
                 </div>
+
+                {/* Saved Buy Reason & Predicted vs Actual */}
+                {(t.buy_reason || t.predicted_return_pct != null) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/60 px-3 py-2 text-xs">
+                    <span className="text-slate-300">
+                      <strong className="text-sky-300">Why bought:</strong>{" "}
+                      {t.buy_reason || "Manual sandbox test"}
+                    </span>
+                    {t.predicted_return_pct != null && (
+                      <span className="shrink-0 text-[11px] text-slate-400">
+                        Predicted 90d:{" "}
+                        <strong className="text-sky-300">
+                          {formatPercent(Number(t.predicted_return_pct))}
+                        </strong>{" "}
+                        · Gap:{" "}
+                        <strong
+                          className={
+                            t.returnPct - Number(t.predicted_return_pct) >= 0
+                              ? "text-emerald-400"
+                              : "text-amber-300"
+                          }
+                        >
+                          {formatPercent(t.returnPct - Number(t.predicted_return_pct))}
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {/* Target vs Stop-Loss Progress Bar */}
                 <div className="space-y-1">

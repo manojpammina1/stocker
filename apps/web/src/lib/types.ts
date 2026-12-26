@@ -213,6 +213,9 @@ export interface VirtualTrade {
   exit_price: number | null;
   opened_at: string;
   closed_at: string | null;
+  predicted_return_pct?: number | null;
+  buy_reason?: string | null;
+  factor_snapshot?: Record<string, unknown> | null;
   profiles?: { display_name: string | null; email: string } | null;
 }
 
@@ -243,6 +246,23 @@ export interface ValidationLogRow {
   accuracy_verified: boolean;
 }
 
+export interface SeasonalFactorScores {
+  consistency_score?: number;
+  seasonal_score?: number;
+  trend_score?: number;
+  rsi_entry_score?: number;
+  above_ma50?: boolean;
+  above_ma200?: boolean;
+  est_cost_100_usd?: number;
+  samples_90d?: number;
+  rsi_14?: number | null;
+  positive_months_count?: number;
+  next_month_win_rate?: number;
+  stress_win_rate_90d?: number;
+  all_year_score?: number;
+  season_bucket?: string;
+}
+
 export interface SeasonalTop50Pick {
   symbol: string;
   rank: number;
@@ -267,6 +287,13 @@ export interface SeasonalTop50Pick {
   monthly_seasonality: MonthSeasonalityPoint[];
   earnings_playbook: Partial<EarningsPlaybook>;
   rationale: string | null;
+  suggested_hold_days?: number;
+  hold_window_label?: string | null;
+  buy_reason?: string | null;
+  expected_90d_return_pct?: number | null;
+  stress_worst_90d_pct?: number | null;
+  stress_win_rate_90d?: number | null;
+  factor_scores?: SeasonalFactorScores;
   updated_at: string;
 }
 

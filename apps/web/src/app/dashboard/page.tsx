@@ -42,11 +42,11 @@ export default async function DashboardPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-100">
-          Stocker Research Dashboard
+          Stocker Suggestion List &amp; Live Research
         </h1>
         <p className="text-sm text-slate-400">
-          Deterministic conviction scores, cached plain-English research, 24/7 triaged news alerts,
-          and real-time single-stream price tracking.
+          Data-backed stock suggestions with approximate hold times, buy reasons, deterministic
+          conviction scores, and 24/7 triaged news alerts.
         </p>
       </div>
 

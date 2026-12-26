@@ -29,10 +29,10 @@ export function Navbar({ profile, previewMode }: NavbarProps) {
   const router = useRouter();
 
   const links = [
-    { href: "/dashboard", label: "Watchlist", icon: LayoutDashboard, ownerOnly: false },
-    { href: "/discover", label: "Discover 50", icon: Compass, ownerOnly: false },
+    { href: "/dashboard", label: "Suggestion List", icon: LayoutDashboard, ownerOnly: false },
+    { href: "/discover", label: "Top 50 & Radar", icon: Compass, ownerOnly: false },
     { href: "/news", label: "News & Alerts", icon: Newspaper, ownerOnly: false },
-    { href: "/sandbox", label: "Sandbox", icon: FlaskConical, ownerOnly: false },
+    { href: "/sandbox", label: "90d Sandbox Lab", icon: FlaskConical, ownerOnly: false },
     { href: "/portfolio", label: "2027 Portfolio", icon: Briefcase, ownerOnly: true },
     { href: "/validation", label: "Validation", icon: ShieldCheck, ownerOnly: true },
   ];

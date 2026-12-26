@@ -374,6 +374,125 @@ def classify_season_bucket(
     return "all_year_core"
 
 
+def compute_90d_stress_test(
+    bars: list[dict[str, Any]],
+    typical_daily_move_pct: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic rolling 63-trading-day (~90 calendar day) historical stress test.
+
+    Computes median/expected 90d return, worst 5Y 90d drawdown, 90d win rate,
+    and realistic spread/slippage friction cost on a $100 round-trip trade.
+    """
+    ordered = sorted(bars, key=lambda b: str(b["date"]))
+    closes = [float(b["close"]) for b in ordered]
+    window = 63  # ~90 calendar days = ~63 US trading days
+
+    if len(closes) < window + 5:
+        return {
+            "expected_90d_return_pct": 0.0,
+            "stress_worst_90d_pct": -15.0,
+            "stress_win_rate_90d": 50.0,
+            "est_cost_100_usd": 0.15,
+            "samples_90d": 0,
+        }
+
+    # Sample every 5 trading days across full 5Y history for clean, fast stress distribution
+    returns_90d = [
+        _pct(closes[i], closes[i + window])
+        for i in range(0, len(closes) - window, 5)
+    ]
+    returns_sorted = sorted(returns_90d)
+    mid = len(returns_sorted) // 2
+    median_90d = (
+        returns_sorted[mid]
+        if len(returns_sorted) % 2 == 1
+        else (returns_sorted[mid - 1] + returns_sorted[mid]) / 2.0
+    )
+    avg_90d = sum(returns_90d) / len(returns_90d)
+    # Blend median & average so a single extreme year doesn't distort expectations
+    expected_90d = round(0.6 * median_90d + 0.4 * avg_90d, 2)
+    worst_90d = round(min(returns_90d), 2)
+    win_rate_90d = round((sum(1 for r in returns_90d if r > 0) / len(returns_90d)) * 100.0, 1)
+
+    # Realistic commission-free broker friction (bid-ask spread + SEC fee) on $100 round-trip
+    vol = typical_daily_move_pct if typical_daily_move_pct is not None else 1.5
+    est_cost_100 = round(min(0.45, max(0.06, 0.05 + vol * 0.04)), 2)
+
+    return {
+        "expected_90d_return_pct": expected_90d,
+        "stress_worst_90d_pct": worst_90d,
+        "stress_win_rate_90d": win_rate_90d,
+        "est_cost_100_usd": est_cost_100,
+        "samples_90d": len(returns_90d),
+    }
+
+
+def derive_hold_time_and_reason(
+    *,
+    bucket: str,
+    positive_months_count: int,
+    best_months: list[str],
+    next_month_label: str,
+    next_month_avg_pct: float,
+    next_month_win_rate: float,
+    above_ma50: bool,
+    above_ma200: bool,
+    rsi_14: float | None,
+    stress_win_rate_90d: float,
+    expected_90d_return_pct: float,
+    playbook: dict[str, Any],
+) -> tuple[int, str, str]:
+    """Deterministically assign approximate hold window and data-backed buy rationale."""
+    reasons: list[str] = []
+
+    if positive_months_count >= 9:
+        reasons.append(f"all-year compounder ({positive_months_count}/12 months positive)")
+    elif best_months:
+        reasons.append(f"strong seasonal windows ({', '.join(best_months[:2])})")
+
+    if next_month_avg_pct >= 2.0 and next_month_win_rate >= 60.0:
+        reasons.append(
+            f"{next_month_label} seasonal tailwind ({next_month_avg_pct:+.1f}% avg, {next_month_win_rate:.0f}% win rate)"
+        )
+
+    if above_ma50 and above_ma200:
+        reasons.append("uptrend confirmed above 50 & 200 MA")
+    elif above_ma200:
+        reasons.append("long-term trend intact above 200 MA")
+
+    if rsi_14 is not None:
+        if 35.0 <= rsi_14 <= 64.0:
+            reasons.append(f"healthy entry RSI ({rsi_14:.0f}, not overheated)")
+        elif rsi_14 < 35.0:
+            reasons.append(f"oversold dip setup (RSI {rsi_14:.0f})")
+
+    if stress_win_rate_90d >= 68.0:
+        reasons.append(f"{stress_win_rate_90d:.0f}% historical 90d win rate")
+
+    if playbook.get("quarters_analyzed", 0) >= 3 and (playbook.get("pre_5d_win_rate") or 0) >= 65.0:
+        reasons.append(f"pre-earnings drift up {playbook['pre_5d_win_rate']:.0f}% of quarters")
+
+    # Deterministic hold duration selection
+    if next_month_avg_pct >= 3.0 and next_month_win_rate >= 65.0 and positive_months_count < 9:
+        hold_days = 30
+        hold_label = f"30d · {next_month_label} Seasonal Window"
+    elif bucket == "all_year_core" or (positive_months_count >= 9 and stress_win_rate_90d >= 65.0):
+        hold_days = 90
+        hold_label = "60–90d · All-Year Core Trend"
+    elif bucket == "ai_momentum" or (rsi_14 is not None and rsi_14 < 40.0):
+        hold_days = 60
+        hold_label = "45–60d · Momentum / Dip Swing"
+    else:
+        hold_days = 60
+        hold_label = f"60–90d · Seasonal & Trend ({expected_90d_return_pct:+.1f}% est)"
+
+    if not reasons:
+        reasons.append(f"balanced risk/reward with {expected_90d_return_pct:+.1f}% historical 90d avg")
+
+    buy_reason = "; ".join(reasons[:4]).capitalize() + "."
+    return hold_days, hold_label, buy_reason
+
+
 def score_seasonal_candidate(
     symbol: str,
     company_name: str,
@@ -398,6 +517,7 @@ def score_seasonal_candidate(
     seasonality = compute_monthly_seasonality(ordered, reference_month=reference_month)
     next_day = compute_next_day_model(ordered, current_rsi=rsi_14)
     playbook = compute_earnings_playbook(ordered, earnings_events or [])
+    stress = compute_90d_stress_test(ordered, typical_daily_move_pct=next_day["typical_daily_move_pct"])
 
     # 35% All-Year Consistency (positive months + 5Y durability)
     pos_months = seasonality["positive_months_count"]
@@ -409,10 +529,12 @@ def score_seasonal_candidate(
     seasonal_sub = _clamp(40.0 + near_avg * 6.0 + (near_win - 50.0) * 0.6)
 
     # 20% Trend Strength (50/200 MA + 1Y return)
+    above_ma50 = bool(mas["ma_50"] and last_price > mas["ma_50"])
+    above_ma200 = bool(mas["ma_200"] and last_price > mas["ma_200"])
     trend_sub = 50.0
-    if mas["ma_50"] and last_price > mas["ma_50"]:
+    if above_ma50:
         trend_sub += 15.0
-    if mas["ma_200"] and last_price > mas["ma_200"]:
+    if above_ma200:
         trend_sub += 15.0
     trend_sub = _clamp(trend_sub + _clamp(return_1y_pct * 0.5, -20.0, 20.0))
 
@@ -449,6 +571,38 @@ def score_seasonal_candidate(
         f"{nxt_lbl} historical avg: {nxt_avg:+.1f}% ({nxt_win:.0f}% win rate); 5Y return: {return_5y_pct:+.0f}%."
     )
 
+    hold_days, hold_label, buy_reason = derive_hold_time_and_reason(
+        bucket=bucket,
+        positive_months_count=pos_months,
+        best_months=seasonality["best_months"],
+        next_month_label=nxt_lbl,
+        next_month_avg_pct=nxt_avg,
+        next_month_win_rate=nxt_win,
+        above_ma50=above_ma50,
+        above_ma200=above_ma200,
+        rsi_14=rsi_14,
+        stress_win_rate_90d=stress["stress_win_rate_90d"],
+        expected_90d_return_pct=stress["expected_90d_return_pct"],
+        playbook=playbook,
+    )
+
+    factor_scores = {
+        "consistency_score": round(consistency_sub, 1),
+        "seasonal_score": round(seasonal_sub, 1),
+        "trend_score": round(trend_sub, 1),
+        "rsi_entry_score": round(entry_sub, 1),
+        "above_ma50": above_ma50,
+        "above_ma200": above_ma200,
+        "est_cost_100_usd": stress["est_cost_100_usd"],
+        "samples_90d": stress["samples_90d"],
+        "rsi_14": rsi_14,
+        "positive_months_count": pos_months,
+        "next_month_win_rate": nxt_win,
+        "stress_win_rate_90d": stress["stress_win_rate_90d"],
+        "all_year_score": all_year_score,
+        "season_bucket": bucket,
+    }
+
     return {
         "symbol": symbol.upper(),
         "company_name": company_name,
@@ -472,4 +626,11 @@ def score_seasonal_candidate(
         "monthly_seasonality": seasonality["months"],
         "earnings_playbook": playbook,
         "rationale": rationale,
+        "suggested_hold_days": hold_days,
+        "hold_window_label": hold_label,
+        "buy_reason": buy_reason,
+        "expected_90d_return_pct": stress["expected_90d_return_pct"],
+        "stress_worst_90d_pct": stress["stress_worst_90d_pct"],
+        "stress_win_rate_90d": stress["stress_win_rate_90d"],
+        "factor_scores": factor_scores,
     }
