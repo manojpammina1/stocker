@@ -21,14 +21,20 @@ export default async function SandboxPage() {
   } else {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
-      const [tradesRes, tickersRes] = await Promise.all([
+      const [tradesRes, tickersRes, top50Res] = await Promise.all([
         supabase
           .from("virtual_trades")
           .select("*, profiles(display_name, email)")
           .order("opened_at", { ascending: false }),
         supabase.from("shared_tickers").select("symbol, last_price"),
+        supabase.from("seasonal_top50_picks").select("symbol, last_price"),
       ]);
       trades = (tradesRes.data as VirtualTrade[] | null) ?? [];
+      for (const row of top50Res.data ?? []) {
+        if (row.symbol && row.last_price != null) {
+          prices[row.symbol] = Number(row.last_price);
+        }
+      }
       for (const row of tickersRes.data ?? []) {
         if (row.symbol && row.last_price != null) {
           prices[row.symbol] = Number(row.last_price);

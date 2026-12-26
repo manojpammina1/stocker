@@ -48,6 +48,64 @@ export interface PeerMetric {
   debt_to_equity: number | null;
 }
 
+export interface EarningsQuarterRow {
+  date: string;
+  eps_actual: number | null;
+  eps_estimated: number | null;
+  surprise_pct: number | null;
+  pre_5d_pct: number;
+  next_day_pct: number;
+  window_2d_pct: number;
+}
+
+export interface EarningsPlaybook {
+  quarters_analyzed: number;
+  pre_5d_avg_pct: number | null;
+  pre_5d_win_rate: number | null;
+  next_day_avg_pct: number | null;
+  next_day_win_rate: number | null;
+  best_next_day_pct: number | null;
+  worst_next_day_pct: number | null;
+  window_2d_avg_pct: number | null;
+  window_2d_win_rate: number | null;
+  worst_window_2d_pct: number | null;
+  suggested_approach: string;
+  quarters: EarningsQuarterRow[];
+}
+
+export interface NextDayModel {
+  typical_daily_move_pct: number | null;
+  expected_low: number | null;
+  expected_high: number | null;
+  setup_label: string;
+  sample_count: number;
+  next_1d_avg_pct: number | null;
+  next_1d_win_rate: number | null;
+  next_5d_avg_pct: number | null;
+  next_5d_win_rate: number | null;
+}
+
+export interface MonthSeasonalityPoint {
+  month: number;
+  label: string;
+  avg_pct: number;
+  win_rate: number;
+  samples: number;
+}
+
+export interface MonthlySeasonality {
+  months: MonthSeasonalityPoint[];
+  positive_months_count: number;
+  best_months: string[];
+  weak_months: string[];
+  current_month_label: string;
+  current_month_avg_pct: number;
+  current_month_win_rate: number;
+  next_month_label: string;
+  next_month_avg_pct: number;
+  next_month_win_rate: number;
+}
+
 export interface TickerFundamentals {
   company_name?: string;
   sector?: string;
@@ -64,6 +122,9 @@ export interface TickerFundamentals {
     "3Y"?: TimeMachinePoint[];
     "5Y"?: TimeMachinePoint[];
   };
+  earnings_playbook?: EarningsPlaybook;
+  next_day_model?: NextDayModel;
+  monthly_seasonality?: MonthlySeasonality;
 }
 
 export interface ScoreBreakdown {
@@ -180,4 +241,60 @@ export interface ValidationLogRow {
   details: Record<string, unknown>;
   expected_vs_actual: string | null;
   accuracy_verified: boolean;
+}
+
+export interface SeasonalTop50Pick {
+  symbol: string;
+  rank: number;
+  company_name: string;
+  sector: string;
+  season_bucket: string;
+  last_price: number | null;
+  change_1d_pct: number | null;
+  return_1y_pct: number | null;
+  return_5y_pct: number | null;
+  rsi_14: number | null;
+  typical_daily_move_pct: number | null;
+  all_year_score: number;
+  positive_months_count: number;
+  best_months: string[];
+  weak_months: string[];
+  current_month_avg_pct: number | null;
+  current_month_win_rate: number | null;
+  next_month_avg_pct: number | null;
+  next_month_win_rate: number | null;
+  next_earnings_date: string | null;
+  monthly_seasonality: MonthSeasonalityPoint[];
+  earnings_playbook: Partial<EarningsPlaybook>;
+  rationale: string | null;
+  updated_at: string;
+}
+
+export interface MarketRadarEvent {
+  id: string;
+  external_id: string;
+  event_kind: "mover_jump" | "mover_drop" | "volume_surge" | "breaking_news" | "ipo_buzz";
+  symbol: string | null;
+  company_name: string | null;
+  headline: string;
+  source: string | null;
+  url: string | null;
+  change_pct: number | null;
+  price: number | null;
+  category: "noise" | "catalyst" | "urgent_risk";
+  severity_score: number;
+  ai_summary: string | null;
+  published_at: string;
+}
+
+export interface IpoCalendarItem {
+  id: string;
+  symbol: string | null;
+  company_name: string;
+  ipo_date: string | null;
+  exchange: string | null;
+  price_range: string | null;
+  shares: number | null;
+  status: string | null;
+  updated_at: string;
 }

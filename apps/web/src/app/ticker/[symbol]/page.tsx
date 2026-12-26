@@ -26,6 +26,7 @@ import { TimeMachineChart } from "@/components/time-machine-chart";
 import { TickerCollaboration } from "@/components/ticker-collaboration";
 import { TryStockModal } from "@/components/try-stock-modal";
 import { TickerNewsFeed } from "@/components/ticker-news-feed";
+import { EarningsPlaybookCard } from "@/components/earnings-playbook-card";
 
 export const dynamic = "force-dynamic";
 
@@ -339,6 +340,15 @@ export default async function TickerDetailPage({
 
       {/* $100 Time Machine */}
       <TimeMachineChart symbol={ticker.symbol} series={ticker.fundamentals?.time_machine} />
+
+      {/* Historical Earnings Playbook, Next-Day Range & 12-Month Seasonality */}
+      <EarningsPlaybookCard
+        symbol={ticker.symbol}
+        nextEarningsDate={ticker.next_earnings_date}
+        playbook={ticker.fundamentals?.earnings_playbook}
+        nextDay={ticker.fundamentals?.next_day_model}
+        seasonality={ticker.fundamentals?.monthly_seasonality}
+      />
 
       {/* Peer Comparison Table */}
       <Card>

@@ -28,11 +28,22 @@ class PositionMonitor:
     ) -> dict[str, Any]:
         """Evaluate open virtual_trades and portfolio_lots against latest shared_tickers prices."""
         session = market_session or classify_market_session()
+        prices: dict[str, float] = {}
+        try:
+            top50 = await self.db.select(
+                "seasonal_top50_picks",
+                params={"select": "symbol,last_price"},
+            )
+            for row in top50:
+                if row.get("symbol") and row.get("last_price") is not None:
+                    prices[str(row["symbol"]).upper()] = float(row["last_price"])
+        except Exception:
+            pass
+
         tickers = await self.db.select(
             "shared_tickers",
             params={"select": "symbol,last_price,extended_price"},
         )
-        prices: dict[str, float] = {}
         for row in tickers:
             sym = str(row["symbol"]).upper()
             p = row.get("last_price") if session == "regular" else (row.get("extended_price") or row.get("last_price"))

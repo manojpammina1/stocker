@@ -5,6 +5,7 @@ import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
   Briefcase,
+  Compass,
   FlaskConical,
   LayoutDashboard,
   LogOut,
@@ -29,6 +30,7 @@ export function Navbar({ profile, previewMode }: NavbarProps) {
 
   const links = [
     { href: "/dashboard", label: "Watchlist", icon: LayoutDashboard, ownerOnly: false },
+    { href: "/discover", label: "Discover 50", icon: Compass, ownerOnly: false },
     { href: "/news", label: "News & Alerts", icon: Newspaper, ownerOnly: false },
     { href: "/sandbox", label: "Sandbox", icon: FlaskConical, ownerOnly: false },
     { href: "/portfolio", label: "2027 Portfolio", icon: Briefcase, ownerOnly: true },

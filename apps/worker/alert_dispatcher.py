@@ -288,6 +288,28 @@ class AlertDispatcher:
             details={"earnings_date": earnings_date, "source_scope": source_scope},
         )
 
+    async def dispatch_earnings_7d_playbook_alert(
+        self,
+        *,
+        symbol: str,
+        earnings_date: str,
+        playbook_note: str,
+    ) -> dict[str, Any]:
+        """7-day pre-earnings playbook heads-up so investors can review historical drift before deciding."""
+        return await self.dispatch_alert(
+            dedupe_key=f"earnings_7d:{symbol.upper()}:{earnings_date}",
+            symbol=symbol.upper(),
+            event_type="earnings_7d_playbook",
+            trigger_source="earnings_playbook_monitor",
+            market_session=classify_market_session(),
+            title=f"7-DAY EARNINGS PLAYBOOK [{symbol.upper()}] ({earnings_date})",
+            body=(
+                f"{symbol.upper()} reports earnings in ~1 week ({earnings_date}). "
+                f"Historical Playbook: {playbook_note}. Review on /ticker/{symbol.upper()} before acting."
+            ),
+            details={"earnings_date": earnings_date, "playbook_note": playbook_note},
+        )
+
     async def dispatch_daily_health_check(
         self,
         *,

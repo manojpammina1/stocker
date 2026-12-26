@@ -122,6 +122,114 @@ class MarketDataClient:
         dates = sorted(e["date"] for e in entries if e.get("date"))
         return dates[0] if dates else None
 
+    async def fetch_historical_earnings(self, symbol: str, limit: int = 8) -> list[dict[str, Any]]:
+        """Fetch past earnings dates + EPS surprises via FMP /stable/earnings with Finnhub fallback."""
+        clean = symbol.upper()
+        events: list[dict[str, Any]] = []
+
+        if self.settings.fmp_api_key:
+            try:
+                raw = await self._get_json(
+                    "https://financialmodelingprep.com/stable/earnings",
+                    params={"symbol": clean, "apikey": self.settings.fmp_api_key},
+                )
+                if isinstance(raw, list):
+                    for item in raw:
+                        if not isinstance(item, dict) or not item.get("date"):
+                            continue
+                        eps_act = item.get("epsActual")
+                        eps_est = item.get("epsEstimated")
+                        if eps_act is None:
+                            continue  # future upcoming date, not a completed quarter
+                        events.append(
+                            {
+                                "date": str(item["date"])[:10],
+                                "eps_actual": float(eps_act),
+                                "eps_estimated": float(eps_est) if eps_est is not None else None,
+                            }
+                        )
+            except Exception as exc:
+                logger.warning("FMP earnings fetch failed for %s: %s", clean, _redact_exc(exc))
+
+        if not events and self.settings.finnhub_api_key:
+            try:
+                raw = await self._finnhub_get("/stock/earnings", {"symbol": clean, "limit": limit})
+                if isinstance(raw, list):
+                    for item in raw:
+                        if not isinstance(item, dict) or not item.get("period"):
+                            continue
+                        events.append(
+                            {
+                                "date": str(item["period"])[:10],
+                                "eps_actual": item.get("actual"),
+                                "eps_estimated": item.get("estimate"),
+                                "surprise_pct": item.get("surprisePercent"),
+                            }
+                        )
+            except Exception as exc:
+                logger.warning("Finnhub earnings fallback failed for %s: %s", clean, _redact_exc(exc))
+
+        return events[:limit]
+
+    async def fetch_fast_eod_closes(self, symbol: str) -> list[dict[str, Any]]:
+        """Fetch ~5Y daily closes fast via FMP EOD light first, falling back to Twelve Data/Tiingo."""
+        clean = symbol.upper()
+        if self.settings.fmp_api_key:
+            try:
+                raw = await self._get_json(
+                    "https://financialmodelingprep.com/stable/historical-price-eod/light",
+                    params={"symbol": clean, "apikey": self.settings.fmp_api_key},
+                )
+                if isinstance(raw, list) and len(raw) >= 40:
+                    bars = [
+                        {"date": str(row["date"])[:10], "close": float(row["price"])}
+                        for row in reversed(raw)
+                        if isinstance(row, dict) and row.get("date") and row.get("price") is not None
+                    ]
+                    if bars:
+                        return bars
+            except Exception as exc:
+                logger.debug("FMP EOD light fallback for %s: %s", clean, _redact_exc(exc))
+
+        return await self.fetch_historical_closes(clean)
+
+    async def fetch_general_market_news(self, limit: int = 40) -> list[dict[str, Any]]:
+        """Fetch market-wide breaking news (1 Finnhub REST call; covers all stocks & IPOs)."""
+        data = await self._finnhub_get("/news", {"category": "general"})
+        return data[:limit] if isinstance(data, list) else []
+
+    async def fetch_ipo_calendar(self, days_back: int = 14, days_ahead: int = 60) -> list[dict[str, Any]]:
+        """Fetch upcoming & recent IPOs from Finnhub (1 REST call)."""
+        today = date.today()
+        start = (today - timedelta(days=days_back)).isoformat()
+        end = (today + timedelta(days=days_ahead)).isoformat()
+        data = await self._finnhub_get("/calendar/ipo", {"from": start, "to": end})
+        if isinstance(data, dict) and isinstance(data.get("ipoCalendar"), list):
+            return data["ipoCalendar"]
+        return []
+
+    async def fetch_market_movers(self) -> dict[str, list[dict[str, Any]]]:
+        """Fetch market-wide biggest gainers, losers, and most actives via FMP /stable/."""
+        result: dict[str, list[dict[str, Any]]] = {"gainers": [], "losers": [], "actives": []}
+        if not self.settings.fmp_api_key:
+            return result
+        key = self.settings.fmp_api_key
+        for bucket, endpoint in (
+            ("gainers", "biggest-gainers"),
+            ("losers", "biggest-losers"),
+            ("actives", "most-actives"),
+        ):
+            try:
+                raw = await self._get_json(
+                    f"https://financialmodelingprep.com/stable/{endpoint}",
+                    params={"apikey": key},
+                )
+                if isinstance(raw, list):
+                    result[bucket] = raw
+            except Exception as exc:
+                logger.warning("FMP %s fetch failed: %s", endpoint, _redact_exc(exc))
+        return result
+
     async def fetch_historical_closes(self, symbol: str, outputsize: int = 1260) -> list[dict[str, Any]]:
         """Fetch daily closes (~5 years) from Twelve Data (rate-limited + SPY cached) with Tiingo fallback."""
         clean = symbol.upper()

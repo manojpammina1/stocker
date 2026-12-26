@@ -38,6 +38,15 @@ class NewsTriageResult(BaseModel):
     ai_summary: str
 
 
+class MarketRadarTriageResult(BaseModel):
+    event_kind: Literal["breaking_news", "ipo_buzz"]
+    symbol: str | None = None
+    company_name: str | None = None
+    category: Literal["noise", "catalyst", "urgent_risk"]
+    severity_score: int = Field(ge=1, le=10)
+    ai_summary: str
+
+
 class GeminiFlashLiteClient:
     """Strict structured JSON client for Gemini Flash-Lite background jobs."""
 
@@ -142,6 +151,61 @@ class GeminiFlashLiteClient:
         except Exception as exc:
             logger.warning("Gemini news triage fallback for %s: %s", symbol, exc)
             return self._deterministic_keyword_fallback(headline)
+
+    async def triage_market_radar_headline(
+        self,
+        headline: str,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Triage a market-wide headline (CEO cases, meme squeezes, Anthropic/AI IPOs) into strict JSON."""
+        prompt = (
+            "You are scanning market-wide financial news for retail investors looking for major stock events "
+            "outside their watchlist (e.g. viral squeezes like GameStop, CEO scandals/lawsuits, major IPOs like Anthropic/OpenAI/SpaceX, or big stock catalysts). "
+            "Return ONLY valid JSON matching this exact schema:\n"
+            '{"event_kind": "breaking_news" | "ipo_buzz", '
+            '"symbol": "TICKER or null if private company/macro", '
+            '"company_name": "Company Name or null", '
+            '"category": "noise" | "catalyst" | "urgent_risk", '
+            '"severity_score": 1-10 integer, '
+            '"ai_summary": "max 2 plain English sentences explaining why an investor should care"}\n'
+            "Use event_kind='ipo_buzz' for IPO filings, valuations, or upcoming public listings (e.g., Anthropic, SpaceX, Stripe). "
+            "Use category='noise' with severity 1-3 for unrelated geopolitics or mundane filler.\n"
+            f"Headline: {headline}\n"
+            f"Summary: {summary[:600]}"
+        )
+
+        if not self.settings.gemini_api_key:
+            return self._deterministic_radar_fallback(headline)
+
+        try:
+            raw = await self._call_gemini_json(prompt)
+            validated = MarketRadarTriageResult.model_validate(raw)
+            data = validated.model_dump()
+            if data.get("symbol"):
+                sym = str(data["symbol"]).strip().upper().replace("$", "")
+                data["symbol"] = sym if sym.replace(".", "").replace("-", "").isalnum() and len(sym) <= 8 else None
+            return data
+        except Exception as exc:
+            logger.warning("Gemini market radar fallback: %s", exc)
+            return self._deterministic_radar_fallback(headline)
+
+    @staticmethod
+    def _deterministic_radar_fallback(headline: str) -> dict[str, Any]:
+        lower = headline.lower()
+        is_ipo = any(k in lower for k in ("ipo", "public listing", "anthropic", "spacex", "stripe", "openai"))
+        base = GeminiFlashLiteClient._deterministic_keyword_fallback(headline)
+        if is_ipo and base["category"] == "noise":
+            base = {
+                "category": "catalyst",
+                "severity_score": 6,
+                "ai_summary": f"Notable IPO watch update: {headline[:180]}.",
+            }
+        return {
+            "event_kind": "ipo_buzz" if is_ipo else "breaking_news",
+            "symbol": None,
+            "company_name": None,
+            **base,
+        }
 
     @staticmethod
     def _fallback_beginner_card(symbol: str, company_name: str, sec_url: str) -> dict[str, Any]:

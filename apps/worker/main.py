@@ -17,9 +17,15 @@ from ai_cache import GeminiFlashLiteClient
 from alert_dispatcher import AlertDispatcher
 from config import MAX_ACTIVE_TICKERS, NEWS_POLL_INTERVAL_MINUTES, WorkerSettings
 from db import SupabaseWorkerDB
+from discovery_engine import DiscoveryEngine
 from finnhub_ws import FinnhubWebSocketClient
 from market_data import MarketDataClient
 from news_watcher import NewsWatcher
+from playbooks_engine import (
+    compute_earnings_playbook,
+    compute_monthly_seasonality,
+    compute_next_day_model,
+)
 from position_monitor import PositionMonitor
 from scoring_engine import (
     calculate_conviction_score,
@@ -39,6 +45,7 @@ alert_dispatcher = AlertDispatcher(settings, db)
 finnhub_ws = FinnhubWebSocketClient(settings, db, alert_dispatcher)
 news_watcher = NewsWatcher(db, market_data, ai_cache, alert_dispatcher)
 position_monitor = PositionMonitor(db, alert_dispatcher)
+discovery_engine = DiscoveryEngine(db, market_data, ai_cache)
 scheduler = AsyncIOScheduler(timezone="America/New_York")
 
 
@@ -99,13 +106,15 @@ async def refresh_all_fundamentals_job() -> dict[str, int]:
 
 
 async def startup_bootstrap_job() -> None:
-    """Run an immediate quote + news poll on worker startup when API keys are present."""
+    """Run an immediate quote + news + market radar poll on worker startup when API keys are present."""
     if not settings.finnhub_api_key:
         return
     try:
         await refresh_active_quotes_job()
         await news_watcher.poll_all_tickers()
         await news_watcher.check_upcoming_earnings_48h()
+        await news_watcher.check_upcoming_earnings_7d()
+        await discovery_engine.refresh_market_radar()
     except Exception as exc:
         logger.warning("Startup bootstrap encountered error: %s", exc)
 
@@ -137,6 +146,26 @@ async def lifespan(_app: FastAPI):
         "interval",
         hours=6,
         id="earnings_48h_check",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        news_watcher.check_upcoming_earnings_7d,
+        "interval",
+        hours=12,
+        id="earnings_7d_playbook_check",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        discovery_engine.refresh_market_radar,
+        "interval",
+        hours=2,
+        id="market_radar_2h",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        discovery_engine.refresh_top50_screener,
+        CronTrigger(hour=17, minute=0, timezone="America/New_York"),
+        id="seasonal_top50_daily_1700_et",
         replace_existing=True,
     )
     scheduler.add_job(
@@ -219,7 +248,11 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
 
     resolved_name = company_name or fundamentals.get("company_name") or clean
     beginner_card = await ai_cache.generate_beginner_card(clean, resolved_name, fundamentals)
+    historical_earnings = await market_data.fetch_historical_earnings(clean, limit=8)
     fundamentals["time_machine"] = market_data.build_time_machine_series(bars, spy_bars)
+    fundamentals["earnings_playbook"] = compute_earnings_playbook(bars, historical_earnings)
+    fundamentals["next_day_model"] = compute_next_day_model(bars, current_rsi=rsi_14)
+    fundamentals["monthly_seasonality"] = compute_monthly_seasonality(bars)
 
     row: dict[str, Any] = {
         "symbol": clean,
@@ -310,3 +343,21 @@ async def trigger_live_refresh(
     background_tasks.add_task(news_watcher.poll_all_tickers)
     background_tasks.add_task(refresh_all_fundamentals_job)
     return {"status": "refresh_queued", "timestamp": datetime.now(timezone.utc).isoformat()}
+
+
+@app.post("/api/discovery/refresh")
+async def trigger_discovery_refresh(
+    background_tasks: BackgroundTasks,
+    include_top50: bool = True,
+    x_worker_secret: str | None = Header(default=None),
+) -> dict[str, Any]:
+    if x_worker_secret != settings.worker_internal_secret:
+        raise HTTPException(status_code=401, detail="Unauthorized worker request.")
+    background_tasks.add_task(discovery_engine.refresh_market_radar)
+    if include_top50:
+        background_tasks.add_task(discovery_engine.refresh_top50_screener)
+    return {
+        "status": "discovery_refresh_queued",
+        "include_top50": include_top50,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }

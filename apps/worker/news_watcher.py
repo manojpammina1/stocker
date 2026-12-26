@@ -223,3 +223,37 @@ class NewsWatcher:
                 )
                 results.append(res)
         return results
+
+    async def check_upcoming_earnings_7d(self, today: date | None = None) -> list[dict[str, Any]]:
+        """7-day pre-earnings heads-up for active watchlist tickers with Earnings Playbook summary."""
+        ref_date = today or date.today()
+        window_start = ref_date + timedelta(days=3)
+        window_end = ref_date + timedelta(days=7)
+
+        tickers = await self.db.select(
+            "shared_tickers",
+            params={"select": "symbol,next_earnings_date,fundamentals", "status": "eq.active"},
+        )
+        results: list[dict[str, Any]] = []
+        for row in tickers:
+            sym = str(row["symbol"]).upper()
+            earn_str = row.get("next_earnings_date")
+            if not earn_str:
+                continue
+            try:
+                earn_date = date.fromisoformat(str(earn_str)[:10])
+            except ValueError:
+                continue
+            if window_start <= earn_date <= window_end:
+                playbook = (row.get("fundamentals") or {}).get("earnings_playbook") or {}
+                note = str(
+                    playbook.get("suggested_approach")
+                    or "Check historical pre-earnings drift and gap risk before deciding"
+                )
+                res = await self.alert_dispatcher.dispatch_earnings_7d_playbook_alert(
+                    symbol=sym,
+                    earnings_date=earn_date.isoformat(),
+                    playbook_note=note,
+                )
+                results.append(res)
+        return results
