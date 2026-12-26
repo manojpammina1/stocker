@@ -23,6 +23,7 @@ export default async function DashboardPage() {
         supabase
           .from("shared_tickers")
           .select("*")
+          .neq("status", "archived")
           .order("conviction_score", { ascending: false, nullsFirst: false }),
         supabase.from("ticker_votes").select("*"),
         supabase

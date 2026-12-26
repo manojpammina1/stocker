@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import Link from "next/link";
-import { Plus, Radio, Search, TrendingDown, TrendingUp } from "lucide-react";
+import { Loader2, Plus, Radio, Search, Trash2, TrendingDown, TrendingUp } from "lucide-react";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
 import type { SharedTicker, TickerVote } from "@/lib/types";
 import {
@@ -36,6 +36,7 @@ export function WatchlistClient({
   const [newTag, setNewTag] = useState("");
   const [newThesis, setNewThesis] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [removingSymbol, setRemovingSymbol] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{ type: "ok" | "err"; text: string } | null>(null);
 
   useEffect(() => {
@@ -55,6 +56,10 @@ export function WatchlistClient({
             return;
           }
           const updated = payload.new as SharedTicker;
+          if (updated.status === "archived") {
+            setTickers((prev) => prev.filter((t) => t.symbol !== updated.symbol));
+            return;
+          }
           setTickers((prev) => {
             const idx = prev.findIndex((t) => t.symbol === updated.symbol);
             if (idx === -1) return [updated, ...prev];
@@ -117,7 +122,41 @@ export function WatchlistClient({
     }
   }
 
+  async function handleRemoveTicker(symbol: string) {
+    const sym = symbol.toUpperCase();
+    if (sym === "SPY") return;
+    setFeedback(null);
+    setRemovingSymbol(sym);
+
+    if (previewMode) {
+      setTickers((prev) => prev.filter((t) => t.symbol !== sym));
+      setFeedback({ type: "ok", text: `Removed ${sym} from preview watchlist.` });
+      setRemovingSymbol(null);
+      return;
+    }
+
+    const supabase = createBrowserSupabaseClient();
+    if (!supabase) {
+      setRemovingSymbol(null);
+      return;
+    }
+
+    const { error } = await supabase.rpc("archive_shared_ticker", { p_symbol: sym });
+    setRemovingSymbol(null);
+    if (error) {
+      setFeedback({ type: "err", text: error.message || `Could not remove ${sym}.` });
+      return;
+    }
+
+    setTickers((prev) => prev.filter((t) => t.symbol !== sym));
+    setFeedback({
+      type: "ok",
+      text: `Removed ${sym} from Watchlist and freed 1 live stream slot. You can re-add it anytime.`,
+    });
+  }
+
   const filtered = tickers.filter((t) => {
+    if (t.status === "archived") return false;
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -228,13 +267,14 @@ export function WatchlistClient({
                   <th className="py-3 px-3">Conviction</th>
                   <th className="py-3 px-3">14d RSI</th>
                   <th className="py-3 px-3">Traffic Lights</th>
-                  <th className="py-3 pl-3">Friend Votes</th>
+                  <th className="py-3 px-3">Friend Votes</th>
+                  <th className="py-3 pl-3 text-right">Remove</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
                 {filtered.length === 0 ? (
                   <tr>
-                    <td colSpan={7} className="py-10 text-center text-slate-400">
+                    <td colSpan={8} className="py-10 text-center text-slate-400">
                       No matching tickers yet. Add your first symbol above.
                     </td>
                   </tr>
@@ -347,8 +387,35 @@ export function WatchlistClient({
                             ))}
                           </div>
                         </td>
-                        <td className="py-3.5 pl-3 text-xs text-slate-400">
+                        <td className="py-3.5 px-3 text-xs text-slate-400">
                           {voteSummary(ticker.symbol)}
+                        </td>
+                        <td className="py-3.5 pl-3 text-right">
+                          {ticker.symbol === "SPY" ? (
+                            <span
+                              className="text-[11px] text-slate-500"
+                              title="SPY stays active as the S&P 500 benchmark"
+                            >
+                              Benchmark
+                            </span>
+                          ) : (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              disabled={removingSymbol === ticker.symbol}
+                              onClick={() => handleRemoveTicker(ticker.symbol)}
+                              title={`Remove ${ticker.symbol} from Watchlist`}
+                              className="h-8 px-2 text-slate-400 hover:bg-rose-500/10 hover:text-rose-400"
+                            >
+                              {removingSymbol === ticker.symbol ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Trash2 className="h-3.5 w-3.5" />
+                              )}
+                              <span className="sr-only">Remove {ticker.symbol}</span>
+                            </Button>
+                          )}
                         </td>
                       </tr>
                     );
