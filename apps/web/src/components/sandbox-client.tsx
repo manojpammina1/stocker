@@ -106,6 +106,12 @@ export function SandboxClient({
   const myTotalStake = myTrades.reduce((acc, t) => acc + t.stake_amount, 0);
   const myTotalPnl = myTrades.reduce((acc, t) => acc + t.pnlUsd, 0);
   const myReturnPct = myTotalStake > 0 ? (myTotalPnl / myTotalStake) * 100 : 0;
+  const mySpyWeightedPnl = myTrades.reduce(
+    (acc, t) => acc + (t.stake_amount * t.spyReturnPct) / 100,
+    0
+  );
+  const mySpyReturnPct = myTotalStake > 0 ? (mySpyWeightedPnl / myTotalStake) * 100 : 0;
+  const myAlphaVsSpy = myReturnPct - mySpyReturnPct;
 
   // Scientific 90-Day Prediction vs Actual & Factor Validation Scorecard
   const tradesWithPredictions = myTrades.filter(
@@ -262,7 +268,10 @@ export function SandboxClient({
               {formatCurrency(myTotalPnl)} ({formatPercent(myReturnPct)})
             </CardTitle>
             <p className="text-[11px] text-slate-500">
-              Current value: {formatCurrency(myTotalStake + myTotalPnl)}
+              Value: {formatCurrency(myTotalStake + myTotalPnl)} · vs SPY:{" "}
+              <span className={myAlphaVsSpy >= 0 ? "text-emerald-400" : "text-amber-300"}>
+                {formatPercent(myAlphaVsSpy)} alpha
+              </span>
             </p>
           </CardHeader>
         </Card>
@@ -491,7 +500,8 @@ export function SandboxClient({
         </CardContent>
       </Card>
 
-      {/* Friend Paper Portfolio Leaderboard vs SPY */}
+      {/* Friend Paper Portfolio Leaderboard vs SPY (only shown when 2+ separate investors participate) */}
+      {leaderboard.length >= 2 && (
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
@@ -516,40 +526,33 @@ export function SandboxClient({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
-                {leaderboard.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-6 text-center text-xs text-slate-500">
-                      Leaderboard populates as friends open virtual swings.
+                {leaderboard.map((row, idx) => (
+                  <tr key={row.userId}>
+                    <td className="py-3 pr-4 font-bold text-slate-300">#{idx + 1}</td>
+                    <td className="py-3 px-3 font-medium text-slate-100">{row.name}</td>
+                    <td className="py-3 px-3 text-slate-300">{row.tradesCount}</td>
+                    <td
+                      className={`py-3 px-3 font-semibold ${
+                        row.returnPct >= 0 ? "text-emerald-400" : "text-rose-400"
+                      }`}
+                    >
+                      {formatPercent(row.returnPct)} ({formatCurrency(row.pnl)})
+                    </td>
+                    <td className="py-3 px-3 text-sky-300">{formatPercent(row.spyPct)}</td>
+                    <td className="py-3 pl-3">
+                      <Badge variant={row.vsSpy >= 0 ? "success" : "warning"}>
+                        <TrendingUp className="mr-1 h-3 w-3" />
+                        {formatPercent(row.vsSpy)}
+                      </Badge>
                     </td>
                   </tr>
-                ) : (
-                  leaderboard.map((row, idx) => (
-                    <tr key={row.userId}>
-                      <td className="py-3 pr-4 font-bold text-slate-300">#{idx + 1}</td>
-                      <td className="py-3 px-3 font-medium text-slate-100">{row.name}</td>
-                      <td className="py-3 px-3 text-slate-300">{row.tradesCount}</td>
-                      <td
-                        className={`py-3 px-3 font-semibold ${
-                          row.returnPct >= 0 ? "text-emerald-400" : "text-rose-400"
-                        }`}
-                      >
-                        {formatPercent(row.returnPct)} ({formatCurrency(row.pnl)})
-                      </td>
-                      <td className="py-3 px-3 text-sky-300">{formatPercent(row.spyPct)}</td>
-                      <td className="py-3 pl-3">
-                        <Badge variant={row.vsSpy >= 0 ? "success" : "warning"}>
-                          <TrendingUp className="mr-1 h-3 w-3" />
-                          {formatPercent(row.vsSpy)}
-                        </Badge>
-                      </td>
-                    </tr>
-                  ))
-                )}
+                ))}
               </tbody>
             </table>
           </div>
         </CardContent>
       </Card>
+      )}
     </div>
   );
 }
