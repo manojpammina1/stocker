@@ -134,6 +134,18 @@ async def test_position_monitor_fires_sandbox_target_and_lot_stop() -> None:
 
 
 @pytest.mark.asyncio
+async def test_position_monitor_skips_when_market_closed() -> None:
+    db = FakeDB()
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+
+    res = await monitor.check_positions(market_session="closed")
+    assert res["sandbox_alerts"] == []
+    assert res["portfolio_lot_alerts"] == []
+    assert db.tables["virtual_trades"][0]["status"] == "open"
+
+
+@pytest.mark.asyncio
 async def test_fetch_fundamentals_and_peers_populates_fcf_and_sector_pe() -> None:
     from market_data import MarketDataClient
 

@@ -28,6 +28,10 @@ class PositionMonitor:
     ) -> dict[str, Any]:
         """Evaluate open virtual_trades and portfolio_lots against latest shared_tickers prices."""
         session = market_session or classify_market_session()
+        if session == "closed" and not price_overrides:
+            # Never auto-close positions during weekend/overnight market closure
+            return {"sandbox_alerts": [], "portfolio_lot_alerts": []}
+
         prices: dict[str, float] = {}
         try:
             top50 = await self.db.select(
@@ -46,7 +50,10 @@ class PositionMonitor:
         )
         for row in tickers:
             sym = str(row["symbol"]).upper()
-            p = row.get("last_price") if session == "regular" else (row.get("extended_price") or row.get("last_price"))
+            if session in ("pre_market", "after_hours"):
+                p = row.get("extended_price") or row.get("last_price")
+            else:
+                p = row.get("last_price")
             if p is not None:
                 prices[sym] = float(p)
         if price_overrides:
