@@ -1,0 +1,524 @@
+import type { PortfolioLot, SeasonalTop50Pick } from "@/lib/types";
+import { computeTaxTimerDays } from "@/lib/utils";
+
+export const CORE_ETF_SET = new Set(["VOO", "VXUS", "SCHD", "QQQM", "SPY", "VTI", "QQQ"]);
+
+export interface ParsedRobinhoodRow {
+  externalRef: string;
+  activityDate: string; // YYYY-MM-DD
+  symbol: string;
+  action: "buy" | "sell" | "dividend";
+  sleeve: "core" | "satellite";
+  shares: number;
+  price: number;
+  amount: number;
+  description: string;
+  transCode: string;
+}
+
+export interface RobinhoodCsvParseResult {
+  rows: ParsedRobinhoodRow[];
+  skippedCount: number;
+  errors: string[];
+}
+
+export interface TransactionRecord {
+  id: string;
+  symbol: string | null;
+  action: "buy" | "sell" | "deposit" | "withdraw" | "dividend";
+  shares: number | null;
+  price: number | null;
+  total_amount: number;
+  executed_at: string;
+  notes?: string | null;
+}
+
+export interface PersonalizedCoreOrder {
+  symbol: string;
+  name: string;
+  role: string;
+  fee: string;
+  price: number;
+  targetPctOfCore: number;
+  currentValue: number;
+  currentPctOfCore: number;
+  baselineUsd: number;
+  recommendedUsd: number;
+  rebalanceNote: string | null;
+}
+
+export interface PersonalizedPlanSummary {
+  hasHoldings: boolean;
+  totalValue: number;
+  totalCost: number;
+  totalPnlUsd: number;
+  totalPnlPct: number;
+  coreValue: number;
+  satValue: number;
+  corePct: number;
+  satPct: number;
+  recommendedCoreUsd: number;
+  recommendedSatUsd: number;
+  coreOrders: PersonalizedCoreOrder[];
+  overweightSymbols: { symbol: string; pct: number; marketValue: number }[];
+  washSaleLocked: { symbol: string; clearDate: string }[];
+  trailingStopAlerts: { symbol: string; pnlPct: number; marketValue: number }[];
+  longTermReadyCount: number;
+  heldBySymbol: Record<
+    string,
+    { shares: number; marketValue: number; costBasis: number; pnlPct: number; sleeve: "core" | "satellite" }
+  >;
+}
+
+/** Parse a single RFC-4180 CSV line handling quoted commas and escaped quotes. */
+function splitCsvLine(line: string): string[] {
+  const cols: string[] = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        cur += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === "," && !inQuotes) {
+      cols.push(cur.trim());
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  cols.push(cur.trim());
+  return cols;
+}
+
+function parseMoney(raw: string): number {
+  if (!raw) return 0;
+  const trimmed = raw.trim();
+  const isNeg = trimmed.startsWith("(") && trimmed.endsWith(")");
+  const cleaned = trimmed.replace(/[$,()+\s]/g, "");
+  const num = Number(cleaned);
+  if (!Number.isFinite(num)) return 0;
+  return isNeg ? -Math.abs(num) : num;
+}
+
+function normalizeDate(raw: string): string | null {
+  const s = raw.trim();
+  if (!s) return null;
+  // YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  // MM/DD/YYYY or M/D/YYYY (Robinhood default)
+  const mdy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (mdy) {
+    const m = mdy[1].padStart(2, "0");
+    const d = mdy[2].padStart(2, "0");
+    const y = mdy[3].length === 2 ? `20${mdy[3]}` : mdy[3];
+    return `${y}-${m}-${d}`;
+  }
+  const parsed = Date.parse(s);
+  if (!Number.isNaN(parsed)) {
+    return new Date(parsed).toISOString().slice(0, 10);
+  }
+  return null;
+}
+
+/**
+ * Deterministic parser for official Robinhood Account Activity CSV exports.
+ * Columns: Activity Date, Process Date, Settle Date, Instrument, Description, Trans Code, Quantity, Price, Amount
+ * Zero credentials, zero scraping — 100% client-side parsing of user's own exported CSV.
+ */
+export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
+  const lines = csvText
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+
+  if (lines.length < 2) {
+    return { rows: [], skippedCount: 0, errors: ["CSV file appears empty or missing header row."] };
+  }
+
+  const header = splitCsvLine(lines[0]).map((h) => h.toLowerCase().replace(/^"|"$/g, ""));
+  const idx = {
+    date: header.findIndex((h) => h.includes("activity date") || h === "date"),
+    instrument: header.findIndex((h) => h === "instrument" || h === "symbol" || h === "ticker"),
+    description: header.findIndex((h) => h.includes("description")),
+    transCode: header.findIndex((h) => h.includes("trans code") || h === "action" || h === "type"),
+    quantity: header.findIndex((h) => h.includes("quantity") || h === "shares"),
+    price: header.findIndex((h) => h === "price"),
+    amount: header.findIndex((h) => h === "amount" || h.includes("total")),
+  };
+
+  if (idx.date === -1 || idx.instrument === -1 || idx.transCode === -1) {
+    return {
+      rows: [],
+      skippedCount: 0,
+      errors: [
+        "Could not recognize Robinhood Activity CSV columns. Expected headers like: Activity Date, Instrument, Trans Code, Quantity, Price, Amount.",
+      ],
+    };
+  }
+
+  const rows: ParsedRobinhoodRow[] = [];
+  const errors: string[] = [];
+  let skippedCount = 0;
+
+  // Track duplicate identical rows within the same CSV (e.g. 2 identical buys on same day)
+  const seenRefs = new Map<string, number>();
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = splitCsvLine(lines[i]);
+    if (cols.length < 3) {
+      skippedCount++;
+      continue;
+    }
+
+    const rawDate = cols[idx.date] || "";
+    const symbol = (cols[idx.instrument] || "").toUpperCase().replace(/[^A-Z0-9.-]/g, "");
+    const transCode = (cols[idx.transCode] || "").trim().toUpperCase();
+    const description = idx.description >= 0 ? cols[idx.description] || "" : "";
+
+    const activityDate = normalizeDate(rawDate);
+    if (!activityDate || !symbol) {
+      skippedCount++;
+      continue;
+    }
+
+    let action: "buy" | "sell" | "dividend" | null = null;
+    if (transCode === "BUY" || transCode === "BTO" || transCode === "REINVEST") {
+      action = "buy";
+    } else if (transCode === "SELL" || transCode === "STC") {
+      action = "sell";
+    } else if (transCode === "CDIV" || transCode === "DIV" || transCode === "DIVIDEND") {
+      action = "dividend";
+    } else {
+      // Skip ACH transfers, gold fees, interest, journals, etc.
+      skippedCount++;
+      continue;
+    }
+
+    const qty = Math.abs(parseMoney(idx.quantity >= 0 ? cols[idx.quantity] : "0"));
+    const price = Math.abs(parseMoney(idx.price >= 0 ? cols[idx.price] : "0"));
+    const rawAmount = parseMoney(idx.amount >= 0 ? cols[idx.amount] : "0");
+    const amount = Math.abs(rawAmount) > 0 ? Math.abs(rawAmount) : Number((qty * price).toFixed(2));
+
+    if ((action === "buy" || action === "sell") && (qty <= 0 || (price <= 0 && amount <= 0))) {
+      errors.push(`Row ${i + 1} (${symbol}): missing quantity or price.`);
+      continue;
+    }
+
+    const effectivePrice =
+      price > 0 ? price : qty > 0 && amount > 0 ? Number((amount / qty).toFixed(4)) : 0;
+
+    const baseRef = `rh:${activityDate}:${action}:${symbol}:${qty.toFixed(6)}:${effectivePrice.toFixed(4)}:${amount.toFixed(2)}`;
+    const dupIdx = seenRefs.get(baseRef) ?? 0;
+    seenRefs.set(baseRef, dupIdx + 1);
+    const externalRef = dupIdx === 0 ? baseRef : `${baseRef}#${dupIdx}`;
+
+    rows.push({
+      externalRef,
+      activityDate,
+      symbol,
+      action,
+      sleeve: CORE_ETF_SET.has(symbol) ? "core" : "satellite",
+      shares: Number(qty.toFixed(6)),
+      price: Number(effectivePrice.toFixed(4)),
+      amount: Number(amount.toFixed(2)),
+      description,
+      transCode,
+    });
+  }
+
+  return { rows, skippedCount, errors };
+}
+
+/**
+ * Deterministic Owner-Only Next-Month Personal Rebalance Calculator.
+ * Uses real logged Robinhood holdings to:
+ * 1) Steer next month's deposit toward 70% Core / 30% Satellite WITHOUT selling taxable shares.
+ * 2) Route next month's Core dollars toward underweight Core ETFs (55% VOO / 25% VXUS / 20% SCHD).
+ * 3) Detect >15% single-stock concentration, 30-day Wash-Sale locks, and -15% trailing stop reviews.
+ */
+export function computePersonalizedNextMonthPlan(params: {
+  openLots: PortfolioLot[];
+  recentTransactions: TransactionRecord[];
+  livePrices: Record<string, number>;
+  monthlyBudget: number;
+  coreTargetPct?: number;
+}): PersonalizedPlanSummary {
+  const { openLots, recentTransactions, livePrices, monthlyBudget, coreTargetPct = 70 } = params;
+  const safeBudget = Math.max(50, monthlyBudget);
+
+  let coreValue = 0;
+  let satValue = 0;
+  let totalCost = 0;
+  let longTermReadyCount = 0;
+
+  const heldBySymbol: PersonalizedPlanSummary["heldBySymbol"] = {};
+
+  for (const lot of openLots) {
+    if (lot.status === "closed") continue;
+    const sym = lot.symbol.toUpperCase();
+    const live = livePrices[sym] ?? Number(lot.entry_price);
+    const shares = Number(lot.shares);
+    const cost = shares * Number(lot.entry_price);
+    const val = shares * live;
+    totalCost += cost;
+
+    const sleeve: "core" | "satellite" =
+      lot.sleeve === "core" || CORE_ETF_SET.has(sym) ? "core" : "satellite";
+    if (sleeve === "core") coreValue += val;
+    else satValue += val;
+
+    if (computeTaxTimerDays(lot.purchase_date).isLongTerm) {
+      longTermReadyCount++;
+    }
+
+    const cur = heldBySymbol[sym] ?? {
+      shares: 0,
+      marketValue: 0,
+      costBasis: 0,
+      pnlPct: 0,
+      sleeve,
+    };
+    cur.shares += shares;
+    cur.marketValue += val;
+    cur.costBasis += cost;
+    cur.pnlPct = cur.costBasis > 0 ? ((cur.marketValue - cur.costBasis) / cur.costBasis) * 100 : 0;
+    heldBySymbol[sym] = cur;
+  }
+
+  const totalValue = coreValue + satValue;
+  const hasHoldings = totalValue > 0;
+  const corePct = hasHoldings ? (coreValue / totalValue) * 100 : coreTargetPct;
+  const satPct = hasHoldings ? 100 - corePct : 100 - coreTargetPct;
+  const totalPnlUsd = totalValue - totalCost;
+  const totalPnlPct = totalCost > 0 ? (totalPnlUsd / totalCost) * 100 : 0;
+
+  // Tax-free monthly steering toward 70/30 (clamped between 50% and 90% Core so both sleeves stay active)
+  const baselineCoreUsd = Math.round((safeBudget * coreTargetPct) / 100);
+  let recommendedCoreUsd = baselineCoreUsd;
+  if (hasHoldings) {
+    const projectedTotal = totalValue + safeBudget;
+    const idealCoreAfter = projectedTotal * (coreTargetPct / 100);
+    const rawCoreNeed = idealCoreAfter - coreValue;
+    const minCore = Math.round(safeBudget * 0.5);
+    const maxCore = Math.round(safeBudget * 0.9);
+    recommendedCoreUsd = Math.round(Math.max(minCore, Math.min(maxCore, rawCoreNeed)));
+  }
+  const recommendedSatUsd = safeBudget - recommendedCoreUsd;
+
+  // 3-ETF Global Core Rebalancing (55% VOO / 25% VXUS / 20% SCHD)
+  const coreSpecs = [
+    {
+      symbol: "VOO",
+      name: "Vanguard S&P 500 ETF",
+      role: "500 top U.S. companies (38.5% of total)",
+      fee: "0.03%",
+      targetPctOfCore: 55,
+    },
+    {
+      symbol: "VXUS",
+      name: "Vanguard Total International ETF",
+      role: "8,500+ Europe, Japan, India & Emerging stocks (17.5%)",
+      fee: "0.07%",
+      targetPctOfCore: 25,
+    },
+    {
+      symbol: "SCHD",
+      name: "Schwab U.S. Dividend Equity ETF",
+      role: "100 cash-rich dividend/value firms (14.0%)",
+      fee: "0.06%",
+      targetPctOfCore: 20,
+    },
+  ];
+
+  const trackedCoreSum = coreSpecs.reduce(
+    (sum, s) => sum + (heldBySymbol[s.symbol]?.marketValue ?? 0),
+    0
+  );
+  const projectedCoreTotal = trackedCoreSum + recommendedCoreUsd;
+
+  const rawDeficits = coreSpecs.map((s) => {
+    const curVal = heldBySymbol[s.symbol]?.marketValue ?? 0;
+    const desired = projectedCoreTotal * (s.targetPctOfCore / 100);
+    return Math.max(0, desired - curVal);
+  });
+  const totalDeficit = rawDeficits.reduce((a, b) => a + b, 0);
+
+  let allocatedCore = 0;
+  const coreOrders: PersonalizedCoreOrder[] = coreSpecs.map((s, i) => {
+    const isLast = i === coreSpecs.length - 1;
+    const curVal = heldBySymbol[s.symbol]?.marketValue ?? 0;
+    const curPctOfCore = trackedCoreSum > 0 ? (curVal / trackedCoreSum) * 100 : s.targetPctOfCore;
+    const baselineUsd = Math.round((baselineCoreUsd * s.targetPctOfCore) / 100);
+
+    let recUsd = isLast
+      ? Math.max(0, recommendedCoreUsd - allocatedCore)
+      : Math.round((recommendedCoreUsd * s.targetPctOfCore) / 100);
+
+    if (hasHoldings && trackedCoreSum > 0 && totalDeficit > 0) {
+      recUsd = isLast
+        ? Math.max(0, recommendedCoreUsd - allocatedCore)
+        : Math.round((recommendedCoreUsd * rawDeficits[i]) / totalDeficit);
+    }
+    allocatedCore += recUsd;
+
+    let rebalanceNote: string | null = null;
+    if (hasHoldings && trackedCoreSum > 0) {
+      const diffPct = curPctOfCore - s.targetPctOfCore;
+      if (diffPct <= -3) {
+        rebalanceNote = `Underweight (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%) → boosted buy`;
+      } else if (diffPct >= 3) {
+        rebalanceNote = `Overweight (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%) → trimmed buy`;
+      } else {
+        rebalanceNote = `On target (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%)`;
+      }
+    }
+
+    return {
+      ...s,
+      price: livePrices[s.symbol] ?? 100,
+      currentValue: curVal,
+      currentPctOfCore: curPctOfCore,
+      baselineUsd,
+      recommendedUsd: recUsd,
+      rebalanceNote,
+    };
+  });
+
+  // Guardrails on held satellites: >15% overweight & -15% trailing-stop review
+  const overweightSymbols: PersonalizedPlanSummary["overweightSymbols"] = [];
+  const trailingStopAlerts: PersonalizedPlanSummary["trailingStopAlerts"] = [];
+
+  if (hasHoldings) {
+    for (const [sym, info] of Object.entries(heldBySymbol)) {
+      if (info.sleeve !== "satellite") continue;
+      const pct = (info.marketValue / totalValue) * 100;
+      if (pct > 15 && totalValue >= 1500) {
+        overweightSymbols.push({ symbol: sym, pct, marketValue: info.marketValue });
+      }
+      if (info.pnlPct <= -15) {
+        trailingStopAlerts.push({ symbol: sym, pnlPct: info.pnlPct, marketValue: info.marketValue });
+      }
+    }
+  }
+
+  // 30-day Wash-Sale check from recent sell transactions
+  const washSaleLocked: PersonalizedPlanSummary["washSaleLocked"] = [];
+  const nowMs = Date.now();
+  const seenWash = new Set<string>();
+  for (const tx of recentTransactions) {
+    if (tx.action !== "sell" || !tx.symbol) continue;
+    const txMs = Date.parse(tx.executed_at);
+    if (Number.isNaN(txMs)) continue;
+    const daysSince = Math.floor((nowMs - txMs) / (1000 * 60 * 60 * 24));
+    if (daysSince >= 0 && daysSince < 30 && !seenWash.has(tx.symbol.toUpperCase())) {
+      seenWash.add(tx.symbol.toUpperCase());
+      const clearMs = txMs + 31 * 24 * 60 * 60 * 1000;
+      washSaleLocked.push({
+        symbol: tx.symbol.toUpperCase(),
+        clearDate: new Date(clearMs).toISOString().slice(0, 10),
+      });
+    }
+  }
+
+  return {
+    hasHoldings,
+    totalValue,
+    totalCost,
+    totalPnlUsd,
+    totalPnlPct,
+    coreValue,
+    satValue,
+    corePct,
+    satPct,
+    recommendedCoreUsd,
+    recommendedSatUsd,
+    coreOrders,
+    overweightSymbols,
+    washSaleLocked,
+    trailingStopAlerts,
+    longTermReadyCount,
+    heldBySymbol,
+  };
+}
+
+/** Pick top sector-diverse satellites respecting overweight (>15%) and 30-day wash-sale locks. */
+export function selectPersonalizedSatellites(params: {
+  top50: SeasonalTop50Pick[];
+  count: number;
+  satelliteUsd: number;
+  blockedSymbols: Set<string>;
+}) {
+  const { top50, count, satelliteUsd, blockedSymbols } = params;
+  const individuals = top50.filter((p) => !CORE_ETF_SET.has(p.symbol.toUpperCase()));
+  const ranked = [...individuals].sort((a, b) => {
+    const aq = a.quality_momentum_score ?? a.all_year_score;
+    const bq = b.quality_momentum_score ?? b.all_year_score;
+    return bq - aq;
+  });
+
+  const chosen: SeasonalTop50Pick[] = [];
+  const seenSectors = new Set<string>();
+  const waitPicks: { symbol: string; reason: string }[] = [];
+
+  for (const p of ranked) {
+    const sym = p.symbol.toUpperCase();
+    const rsi = p.rsi_14 ?? 50;
+    const mom = p.momentum_12_1_pct ?? 0;
+    const sectorKey = (p.sector || sym).toLowerCase().trim();
+
+    if (blockedSymbols.has(sym)) {
+      waitPicks.push({
+        symbol: sym,
+        reason: "Skipped automatically (>15% overweight or 30-day wash-sale lock)",
+      });
+      continue;
+    }
+
+    if (rsi > 68) {
+      if (waitPicks.length < 2) {
+        waitPicks.push({ symbol: sym, reason: `RSI ${rsi.toFixed(0)} (overheated — wait under 65)` });
+      }
+      continue;
+    }
+    if (mom < 0) {
+      if ((p.superinvestor_count ?? 0) >= 2 && waitPicks.length < 4) {
+        waitPicks.push({
+          symbol: sym,
+          reason: `${p.superinvestor_count}/6 Legends, 12–1 Mom ${mom.toFixed(1)}% (wait for uptrend flip)`,
+        });
+      }
+      continue;
+    }
+    if (seenSectors.has(sectorKey)) continue;
+
+    chosen.push(p);
+    seenSectors.add(sectorKey);
+    if (chosen.length >= count) break;
+  }
+
+  for (const sym of ["GOOGL", "NVDA"]) {
+    const match = ranked.find((r) => r.symbol === sym);
+    if (match && !chosen.some((c) => c.symbol === sym) && !waitPicks.some((w) => w.symbol === sym)) {
+      waitPicks.push({
+        symbol: sym,
+        reason:
+          sym === "GOOGL"
+            ? `${match.superinvestor_count ?? 4}/6 Legends, 12–1 Mom ${(match.momentum_12_1_pct ?? 0).toFixed(1)}% (wait for momentum flip)`
+            : `12–1 Mom ${(match.momentum_12_1_pct ?? 0).toFixed(1)}% (wait for trend recovery)`,
+      });
+    }
+  }
+
+  const perStock = chosen.length > 0 ? Math.round(satelliteUsd / chosen.length) : 0;
+  return {
+    satelliteOrders: chosen.map((p) => ({ ...p, usd: perStock })),
+    waitPicks: waitPicks.slice(0, 4),
+  };
+}

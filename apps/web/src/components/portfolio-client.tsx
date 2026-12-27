@@ -24,6 +24,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@/components/ui/dialog";
+import { RobinhoodCsvImporter } from "@/components/robinhood-csv-importer";
 
 interface PortfolioClientProps {
   profile: Profile;
@@ -254,6 +255,14 @@ export function PortfolioClient({
           </CardHeader>
         </Card>
       </div>
+
+      {/* Robinhood Official CSV Sync (Owner-Only, $0, Zero Credentials) */}
+      <RobinhoodCsvImporter
+        userId={profile.id}
+        previewMode={previewMode}
+        existingLots={lots}
+        onImported={(updatedLots) => setLots(updatedLots)}
+      />
 
       {/* Allocation Bar + Monthly Cash Allocator */}
       <div className="grid gap-6 lg:grid-cols-2">

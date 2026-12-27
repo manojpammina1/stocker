@@ -20,14 +20,20 @@ export default async function PortfolioPage() {
   } else {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
-      const [lotsRes, tickersRes] = await Promise.all([
+      const [lotsRes, tickersRes, top50Res] = await Promise.all([
         supabase
           .from("portfolio_lots")
           .select("*")
           .order("purchase_date", { ascending: false }),
         supabase.from("shared_tickers").select("symbol, last_price"),
+        supabase.from("seasonal_top50_picks").select("symbol, last_price"),
       ]);
       lots = (lotsRes.data as PortfolioLot[] | null) ?? [];
+      for (const row of top50Res.data ?? []) {
+        if (row.symbol && row.last_price != null) {
+          livePrices[row.symbol] = Number(row.last_price);
+        }
+      }
       for (const row of tickersRes.data ?? []) {
         if (row.symbol && row.last_price != null) {
           livePrices[row.symbol] = Number(row.last_price);
