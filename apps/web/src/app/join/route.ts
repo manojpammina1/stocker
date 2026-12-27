@@ -34,7 +34,7 @@ export async function GET(request: Request) {
 
   const supabase = await createServerSupabaseClient();
   if (!supabase) {
-    return NextResponse.redirect(`${origin}/dashboard`);
+    return NextResponse.redirect(`${origin}/strategy`);
   }
 
   const { error } = await supabase.auth.signInWithPassword({
@@ -46,5 +46,5 @@ export async function GET(request: Request) {
     return NextResponse.redirect(`${origin}/login?error=share_signin_failed`);
   }
 
-  return NextResponse.redirect(`${origin}/dashboard`);
+  return NextResponse.redirect(`${origin}/strategy`);
 }

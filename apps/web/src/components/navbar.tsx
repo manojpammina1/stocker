@@ -30,9 +30,9 @@ export function Navbar({ profile, previewMode }: NavbarProps) {
   const router = useRouter();
 
   const links = [
+    { href: "/strategy", label: "Monthly Plan", icon: Calculator, ownerOnly: false },
     { href: "/dashboard", label: "Suggestion List", icon: LayoutDashboard, ownerOnly: false },
     { href: "/discover", label: "Top 50 & Radar", icon: Compass, ownerOnly: false },
-    { href: "/strategy", label: "Monthly Plan", icon: Calculator, ownerOnly: false },
     { href: "/news", label: "News & Alerts", icon: Newspaper, ownerOnly: false },
     { href: "/sandbox", label: "90d Sandbox Lab", icon: FlaskConical, ownerOnly: false },
     { href: "/portfolio", label: "2027 Portfolio", icon: Briefcase, ownerOnly: true },
@@ -56,7 +56,7 @@ export function Navbar({ profile, previewMode }: NavbarProps) {
     <header className="sticky top-0 z-40 border-b border-slate-800 bg-slate-950/90 backdrop-blur-md">
       <div className="mx-auto flex h-16 max-w-7xl items-center justify-between px-4 sm:px-6">
         <div className="flex items-center gap-6">
-          <Link href="/dashboard" className="flex items-center gap-2 font-bold text-slate-100">
+          <Link href="/strategy" className="flex items-center gap-2 font-bold text-slate-100">
             <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
               <Activity className="h-4 w-4" />
             </span>

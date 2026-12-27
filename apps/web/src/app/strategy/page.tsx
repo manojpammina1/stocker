@@ -11,7 +11,12 @@ export default async function StrategyPage() {
   let top50: SeasonalTop50Pick[] = [];
   let holdings: SuperInvestorHolding[] = [];
   let watchlistSymbols: string[] = [];
-  let vooPrice = 680.68;
+  const corePrices: Record<string, number> = {
+    VOO: 680.68,
+    VXUS: 78.5,
+    SCHD: 34.82,
+    QQQM: 280.38,
+  };
   let spyPrice = 740.23;
 
   if (!previewMode) {
@@ -36,13 +41,20 @@ export default async function StrategyPage() {
 
       top50 = (top50Res.data as SeasonalTop50Pick[] | null) ?? [];
       holdings = (holdingsRes.data as SuperInvestorHolding[] | null) ?? [];
-      const watchRows = (watchRes.data as { symbol: string; last_price: number | null }[] | null) ?? [];
+      const watchRows =
+        (watchRes.data as { symbol: string; last_price: number | null }[] | null) ?? [];
       watchlistSymbols = watchRows.map((r) => r.symbol);
 
-      const voo = watchRows.find((r) => r.symbol === "VOO");
+      for (const sym of ["VOO", "VXUS", "SCHD", "QQQM"]) {
+        const match = watchRows.find((r) => r.symbol === sym);
+        if (match?.last_price && Number(match.last_price) > 0) {
+          corePrices[sym] = Number(match.last_price);
+        }
+      }
       const spy = watchRows.find((r) => r.symbol === "SPY");
-      if (voo?.last_price) vooPrice = Number(voo.last_price);
-      if (spy?.last_price) spyPrice = Number(spy.last_price);
+      if (spy?.last_price && Number(spy.last_price) > 0) {
+        spyPrice = Number(spy.last_price);
+      }
     }
   }
 
@@ -50,11 +62,12 @@ export default async function StrategyPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-100 sm:text-3xl">
-          Monthly Investing Plan &amp; SEC 13F Super-Investor Tracker
+          Monthly Investing Command Center
         </h1>
         <p className="mt-1 text-sm text-slate-400">
-          Turn $500 or $1,000/month into a disciplined Core-Satellite plan powered by peer-reviewed
-          Quality, 12–1 Momentum, and official SEC Form 13F super-investor holdings.
+          Your complete compounding playbook: Diversified Global Core ETFs + top Quality-Momentum
+          &amp; SEC 13F Super-Investor satellites, plus exact Daily, Weekly, Monthly, and Buy/Sell
+          timeline rules.
         </p>
       </div>
 
@@ -62,7 +75,7 @@ export default async function StrategyPage() {
         profile={profile}
         top50={top50}
         holdings={holdings}
-        vooPrice={vooPrice}
+        corePrices={corePrices}
         spyPrice={spyPrice}
         watchlistSymbols={watchlistSymbols}
         previewMode={previewMode}
