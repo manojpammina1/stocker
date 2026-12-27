@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
+  Building2,
   Calendar,
   Check,
   Compass,
@@ -177,7 +178,12 @@ export function DiscoverClient({
       spy_entry_price: spyPrice,
       predicted_return_pct: pick.expected_90d_return_pct ?? null,
       buy_reason: pick.buy_reason || pick.rationale || null,
-      factor_snapshot: pick.factor_scores || {},
+      factor_snapshot: {
+        ...(pick.factor_scores || {}),
+        momentum_12_1_pct: pick.momentum_12_1_pct ?? pick.factor_scores?.momentum_12_1_pct ?? null,
+        superinvestor_count: pick.superinvestor_count ?? pick.factor_scores?.superinvestor_count ?? 0,
+        quality_momentum_score: pick.quality_momentum_score ?? pick.factor_scores?.quality_momentum_score ?? null,
+      },
       status: "open",
     });
 
@@ -229,7 +235,12 @@ export function DiscoverClient({
       spy_entry_price: spyPrice,
       predicted_return_pct: p.expected_90d_return_pct ?? null,
       buy_reason: p.buy_reason || p.rationale || null,
-      factor_snapshot: p.factor_scores || {},
+      factor_snapshot: {
+        ...(p.factor_scores || {}),
+        momentum_12_1_pct: p.momentum_12_1_pct ?? p.factor_scores?.momentum_12_1_pct ?? null,
+        superinvestor_count: p.superinvestor_count ?? p.factor_scores?.superinvestor_count ?? 0,
+        quality_momentum_score: p.quality_momentum_score ?? p.factor_scores?.quality_momentum_score ?? null,
+      },
       status: "open",
     }));
 
@@ -426,7 +437,7 @@ export function DiscoverClient({
                             #{selectedMonth > 0 ? idx + 1 : pick.rank}
                           </td>
                           <td className="py-3 px-3">
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               {isWatched ? (
                                 <Link
                                   href={`/ticker/${sym}`}
@@ -440,6 +451,16 @@ export function DiscoverClient({
                               <Badge variant="secondary" className="text-[10px]">
                                 {BUCKET_LABELS[pick.season_bucket] || pick.season_bucket}
                               </Badge>
+                              {(pick.superinvestor_count ?? 0) > 0 && (
+                                <Badge
+                                  variant="warning"
+                                  className="text-[10px]"
+                                  title={(pick.superinvestor_names ?? []).join(", ")}
+                                >
+                                  <Building2 className="mr-0.5 h-2.5 w-2.5" />
+                                  {pick.superinvestor_count}/6 13F
+                                </Badge>
+                              )}
                             </div>
                             <div className="text-xs text-slate-400 truncate max-w-[190px]">
                               {pick.company_name}
@@ -468,6 +489,11 @@ export function DiscoverClient({
                               Score <strong className="text-slate-200">{Math.round(pick.all_year_score)}</strong>/100 ·{" "}
                               {pick.positive_months_count}/12 mos up
                             </div>
+                            {pick.momentum_12_1_pct != null && (
+                              <div className="text-[10px] text-sky-300">
+                                12–1 Mom: {formatPercent(pick.momentum_12_1_pct)}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-3">
                             {monthData ? (

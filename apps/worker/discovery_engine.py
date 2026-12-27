@@ -18,6 +18,7 @@ from ai_cache import GeminiFlashLiteClient
 from db import SupabaseWorkerDB
 from market_data import MarketDataClient
 from playbooks_engine import score_seasonal_candidate
+from sec_13f import SEC13FTracker
 
 logger = logging.getLogger(__name__)
 
@@ -144,13 +145,21 @@ class DiscoveryEngine:
         db: SupabaseWorkerDB,
         market_data: MarketDataClient,
         ai_cache: GeminiFlashLiteClient,
+        sec_13f: SEC13FTracker | None = None,
     ) -> None:
         self.db = db
         self.market_data = market_data
         self.ai_cache = ai_cache
+        self.sec_13f = sec_13f or SEC13FTracker(db)
 
     async def refresh_top50_screener(self, max_symbols: int = 60) -> dict[str, Any]:
         """Scan broad cross-sector universe deterministically and upsert ranked Top 50 into Postgres."""
+        overlap_map: dict[str, list[str]] = {}
+        try:
+            overlap_map = await self.sec_13f.get_symbol_overlap_map()
+        except Exception as exc:
+            logger.warning("Could not load 13F overlap map: %s", exc)
+
         candidates: list[dict[str, Any]] = []
         scanned = 0
         for sym, name, sector in SEASONAL_UNIVERSE[:max_symbols]:
@@ -167,6 +176,7 @@ class DiscoveryEngine:
                     bars=bars,
                     earnings_events=earnings,
                     next_earnings_date=next_earn,
+                    superinvestor_names=overlap_map.get(sym.upper(), []),
                 )
                 candidates.append(scored)
                 scanned += 1

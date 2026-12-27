@@ -141,6 +141,18 @@ export function SandboxClient({
       test: (snap: Record<string, unknown>) => boolean;
     }[] = [
       {
+        key: "momentum_12_1",
+        label: "Academic 12–1 Momentum (≥ +15%)",
+        description: "Jegadeesh & Titman 12-month winners skipping the last 1 month",
+        test: (s) => Number(s.momentum_12_1_pct ?? -999) >= 15,
+      },
+      {
+        key: "superinvestor_13f",
+        label: "Super-Investor 13F Overlap (1+ Legends)",
+        description: "Held in official SEC Form 13F filings by low-turnover compounders",
+        test: (s) => Number(s.superinvestor_count || 0) >= 1,
+      },
+      {
         key: "high_score",
         label: "High All-Year Score (≥ 75)",
         description: "Top composite consistency + seasonal + trend picks",

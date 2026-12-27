@@ -374,6 +374,23 @@ def classify_season_bucket(
     return "all_year_core"
 
 
+def compute_momentum_12_1(bars: list[dict[str, Any]]) -> float | None:
+    """Academic 12–1 Month Momentum (Jegadeesh & Titman, 1993).
+
+    Computes trailing 12-month return (~252 trading days) SKIPPING the most recent 1 month
+    (~21 trading days) to avoid short-term overheated pullbacks.
+    """
+    if len(bars) < 60:
+        return None
+    ordered = sorted(bars, key=lambda b: str(b["date"]))
+    closes = [float(b["close"]) for b in ordered]
+    skip_1m_idx = max(0, len(closes) - 22)
+    start_12m_idx = max(0, len(closes) - 252)
+    if skip_1m_idx <= start_12m_idx:
+        return None
+    return round(_pct(closes[start_12m_idx], closes[skip_1m_idx]), 2)
+
+
 def compute_90d_stress_test(
     bars: list[dict[str, Any]],
     typical_daily_move_pct: float | None = None,
@@ -501,6 +518,7 @@ def score_seasonal_candidate(
     earnings_events: list[dict[str, Any]] | None = None,
     next_earnings_date: str | None = None,
     reference_month: int | None = None,
+    superinvestor_names: list[str] | None = None,
 ) -> dict[str, Any]:
     """Deterministically score a stock for the Top 50 All-Year & Seasonal Discovery Screener."""
     ordered = sorted(bars, key=lambda b: str(b["date"]))
@@ -511,6 +529,9 @@ def score_seasonal_candidate(
         round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 2 else 0.0
     )
     return_5y_pct = round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 2 else 0.0
+    momentum_12_1 = compute_momentum_12_1(ordered)
+    si_names = list(superinvestor_names or [])
+    si_count = len(si_names)
 
     rsi_14 = compute_rsi_14(closes)
     mas = compute_moving_averages(closes)
@@ -586,6 +607,20 @@ def score_seasonal_candidate(
         playbook=playbook,
     )
 
+    # Academic Quality + 12-1 Momentum + Low-Turnover 13F Overlap composite (0-100)
+    mom_val = momentum_12_1 if momentum_12_1 is not None else return_1y_pct
+    mom_sub = _clamp(45.0 + mom_val * 1.1)
+    si_bonus = min(100.0, 40.0 + si_count * 25.0)
+    quality_momentum_score = round(
+        _clamp(
+            0.35 * consistency_sub
+            + 0.30 * mom_sub
+            + 0.25 * ((trend_sub + entry_sub) / 2.0)
+            + 0.10 * si_bonus
+        ),
+        2,
+    )
+
     factor_scores = {
         "consistency_score": round(consistency_sub, 1),
         "seasonal_score": round(seasonal_sub, 1),
@@ -601,6 +636,9 @@ def score_seasonal_candidate(
         "stress_win_rate_90d": stress["stress_win_rate_90d"],
         "all_year_score": all_year_score,
         "season_bucket": bucket,
+        "momentum_12_1_pct": momentum_12_1,
+        "superinvestor_count": si_count,
+        "quality_momentum_score": quality_momentum_score,
     }
 
     return {
@@ -632,5 +670,9 @@ def score_seasonal_candidate(
         "expected_90d_return_pct": stress["expected_90d_return_pct"],
         "stress_worst_90d_pct": stress["stress_worst_90d_pct"],
         "stress_win_rate_90d": stress["stress_win_rate_90d"],
+        "momentum_12_1_pct": momentum_12_1,
+        "superinvestor_count": si_count,
+        "superinvestor_names": si_names,
+        "quality_momentum_score": quality_momentum_score,
         "factor_scores": factor_scores,
     }

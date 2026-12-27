@@ -227,3 +227,53 @@ async def test_market_radar_filters_penny_stocks_and_captures_movers_and_ipos() 
     assert "PENNY" not in symbols_saved
     ipo_buzz = [r for r in db.tables["market_radar_events"] if r["event_kind"] == "ipo_buzz"]
     assert len(ipo_buzz) == 1
+
+
+def test_momentum_12_1_and_sec_13f_xml_parsing() -> None:
+    from playbooks_engine import compute_momentum_12_1
+    from sec_13f import parse_13f_infotable_xml
+
+    bars = _generate_synthetic_bars(days=300, start_price=100.0)
+    mom = compute_momentum_12_1(bars)
+    assert mom is not None and mom > 0
+
+    scored = score_seasonal_candidate(
+        symbol="AAPL",
+        company_name="Apple Inc.",
+        sector="Consumer Tech",
+        bars=bars,
+        superinvestor_names=["Warren Buffett (Berkshire Hathaway)", "Terry Smith (Fundsmith LLP)"],
+    )
+    assert scored["superinvestor_count"] == 2
+    assert scored["quality_momentum_score"] > 0
+    assert scored["factor_scores"]["superinvestor_count"] == 2
+
+    sample_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <informationTable xmlns="http://www.sec.gov/edgar/document/thirteenf/informationtable">
+      <infoTable>
+        <nameOfIssuer>APPLE INC</nameOfIssuer>
+        <cusip>037833100</cusip>
+        <value>60000000</value>
+        <shrsOrPrnAmt><sshPrnamt>300000</sshPrnamt></shrsOrPrnAmt>
+      </infoTable>
+      <infoTable>
+        <nameOfIssuer>APPLE INC</nameOfIssuer>
+        <cusip>037833100</cusip>
+        <value>20000000</value>
+        <shrsOrPrnAmt><sshPrnamt>100000</sshPrnamt></shrsOrPrnAmt>
+      </infoTable>
+      <infoTable>
+        <nameOfIssuer>MICROSOFT CORP</nameOfIssuer>
+        <cusip>594918104</cusip>
+        <value>20000000</value>
+        <shrsOrPrnAmt><sshPrnamt>50000</sshPrnamt></shrsOrPrnAmt>
+      </infoTable>
+    </informationTable>"""
+
+    parsed = parse_13f_infotable_xml(sample_xml)
+    assert len(parsed) == 2
+    assert parsed[0]["symbol"] == "AAPL"
+    assert parsed[0]["shares"] == 400000
+    assert parsed[0]["portfolio_weight_pct"] == pytest.approx(80.0, abs=0.1)
+    assert parsed[1]["symbol"] == "MSFT"
+    assert parsed[1]["portfolio_weight_pct"] == pytest.approx(20.0, abs=0.1)

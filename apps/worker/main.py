@@ -27,6 +27,7 @@ from playbooks_engine import (
     compute_next_day_model,
 )
 from position_monitor import PositionMonitor
+from sec_13f import SEC13FTracker
 from scoring_engine import (
     calculate_conviction_score,
     compute_moving_averages,
@@ -45,7 +46,8 @@ alert_dispatcher = AlertDispatcher(settings, db)
 finnhub_ws = FinnhubWebSocketClient(settings, db, alert_dispatcher)
 news_watcher = NewsWatcher(db, market_data, ai_cache, alert_dispatcher)
 position_monitor = PositionMonitor(db, alert_dispatcher)
-discovery_engine = DiscoveryEngine(db, market_data, ai_cache)
+sec_13f_tracker = SEC13FTracker(db)
+discovery_engine = DiscoveryEngine(db, market_data, ai_cache, sec_13f_tracker)
 scheduler = AsyncIOScheduler(timezone="America/New_York")
 
 
@@ -166,6 +168,12 @@ async def lifespan(_app: FastAPI):
         discovery_engine.refresh_top50_screener,
         CronTrigger(hour=17, minute=0, timezone="America/New_York"),
         id="seasonal_top50_daily_1700_et",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        sec_13f_tracker.sync_all_superinvestors,
+        CronTrigger(day_of_week="sun", hour=10, minute=0, timezone="America/New_York"),
+        id="sec_13f_weekly_sun_1000_et",
         replace_existing=True,
     )
     scheduler.add_job(

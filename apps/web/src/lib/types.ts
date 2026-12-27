@@ -261,6 +261,9 @@ export interface SeasonalFactorScores {
   stress_win_rate_90d?: number;
   all_year_score?: number;
   season_bucket?: string;
+  momentum_12_1_pct?: number | null;
+  superinvestor_count?: number;
+  quality_momentum_score?: number;
 }
 
 export interface SeasonalTop50Pick {
@@ -293,7 +296,28 @@ export interface SeasonalTop50Pick {
   expected_90d_return_pct?: number | null;
   stress_worst_90d_pct?: number | null;
   stress_win_rate_90d?: number | null;
+  momentum_12_1_pct?: number | null;
+  superinvestor_count?: number;
+  superinvestor_names?: string[];
+  quality_momentum_score?: number | null;
   factor_scores?: SeasonalFactorScores;
+  updated_at: string;
+}
+
+export interface SuperInvestorHolding {
+  id: string;
+  cik: string;
+  manager_name: string;
+  fund_name: string;
+  turnover_style: string;
+  filing_date: string | null;
+  report_period: string | null;
+  symbol: string;
+  issuer_name: string;
+  cusip: string | null;
+  value_usd: number;
+  shares: number;
+  portfolio_weight_pct: number;
   updated_at: string;
 }
 
