@@ -1,7 +1,10 @@
 import type { Metadata } from "next";
 import "./globals.css";
 import { Navbar } from "@/components/navbar";
+import { LiveNewsSidebar } from "@/components/live-news-sidebar";
 import { getCurrentProfile } from "@/lib/supabase/auth";
+import { createServerSupabaseClient } from "@/lib/supabase/server";
+import type { MarketRadarEvent, NewsEvent } from "@/lib/types";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
 export const metadata: Metadata = {
@@ -17,12 +20,46 @@ export default async function RootLayout({
 }>) {
   const { profile, previewMode } = await getCurrentProfile();
 
+  let initialNews: NewsEvent[] = [];
+  let initialRadar: MarketRadarEvent[] = [];
+
+  if (profile && !previewMode) {
+    const supabase = await createServerSupabaseClient();
+    if (supabase) {
+      const [newsRes, radarRes] = await Promise.all([
+        supabase
+          .from("news_events")
+          .select("*")
+          .order("published_at", { ascending: false })
+          .limit(30),
+        supabase
+          .from("market_radar_events")
+          .select("*")
+          .order("published_at", { ascending: false })
+          .limit(15),
+      ]);
+      initialNews = (newsRes.data as NewsEvent[] | null) ?? [];
+      initialRadar = (radarRes.data as MarketRadarEvent[] | null) ?? [];
+    }
+  }
+
   return (
     <html lang="en" className="dark">
       <body className="min-h-screen bg-slate-950 text-slate-100 antialiased">
         <TooltipProvider delayDuration={150}>
           <Navbar profile={profile} previewMode={previewMode} />
-          <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">{children}</main>
+          <div className="flex min-h-[calc(100vh-4rem)] w-full">
+            <main className="min-w-0 flex-1 px-4 py-6 sm:px-6">
+              <div className="mx-auto max-w-6xl">{children}</div>
+            </main>
+            {profile && (
+              <LiveNewsSidebar
+                initialNews={initialNews}
+                initialRadar={initialRadar}
+                previewMode={previewMode}
+              />
+            )}
+          </div>
         </TooltipProvider>
       </body>
     </html>

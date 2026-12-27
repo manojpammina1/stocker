@@ -1,9 +1,8 @@
 import { requireAuthenticatedProfile } from "@/lib/supabase/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import { PREVIEW_TICKERS } from "@/lib/sample-data";
-import type { NewsEvent, SharedTicker, TickerVote } from "@/lib/types";
+import type { SharedTicker, TickerVote } from "@/lib/types";
 import { WatchlistClient } from "@/components/watchlist-client";
-import { TickerNewsFeed } from "@/components/ticker-news-feed";
 
 export const dynamic = "force-dynamic";
 
@@ -12,29 +11,22 @@ export default async function DashboardPage() {
 
   let tickers: SharedTicker[] = [];
   let votes: TickerVote[] = [];
-  let recentNews: NewsEvent[] = [];
 
   if (previewMode) {
     tickers = PREVIEW_TICKERS;
   } else {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
-      const [tickersRes, votesRes, newsRes] = await Promise.all([
+      const [tickersRes, votesRes] = await Promise.all([
         supabase
           .from("shared_tickers")
           .select("*")
           .neq("status", "archived")
           .order("conviction_score", { ascending: false, nullsFirst: false }),
         supabase.from("ticker_votes").select("*"),
-        supabase
-          .from("news_events")
-          .select("*")
-          .order("published_at", { ascending: false })
-          .limit(20),
       ]);
       tickers = (tickersRes.data as SharedTicker[] | null) ?? [];
       votes = (votesRes.data as TickerVote[] | null) ?? [];
-      recentNews = (newsRes.data as NewsEvent[] | null) ?? [];
     }
   }
 
@@ -54,13 +46,6 @@ export default async function DashboardPage() {
         initialTickers={tickers}
         initialVotes={votes}
         previewMode={previewMode}
-      />
-
-      <TickerNewsFeed
-        initialNews={recentNews}
-        previewMode={previewMode}
-        title="Live Watchlist News & Risk Radar"
-        description="Real-time feed of Finnhub headlines across every tracked ticker, automatically triaged by Gemini Flash-Lite into Urgent Risk, Catalyst, or Noise."
       />
     </div>
   );
