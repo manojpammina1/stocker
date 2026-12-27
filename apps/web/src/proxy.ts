@@ -46,7 +46,7 @@ export async function proxy(request: NextRequest) {
 
   if (user && pathname.startsWith("/login")) {
     const dashUrl = request.nextUrl.clone();
-    dashUrl.pathname = "/dashboard";
+    dashUrl.pathname = "/playbook";
     return NextResponse.redirect(dashUrl);
   }
 

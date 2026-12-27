@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
   Activity,
+  BookmarkCheck,
   Briefcase,
   Calculator,
   Compass,
@@ -30,6 +31,7 @@ export function Navbar({ profile, previewMode }: NavbarProps) {
   const router = useRouter();
 
   const links = [
+    { href: "/playbook", label: "Quick View", icon: BookmarkCheck, ownerOnly: false },
     { href: "/strategy", label: "Monthly Plan", icon: Calculator, ownerOnly: false },
     { href: "/dashboard", label: "Suggestion List", icon: LayoutDashboard, ownerOnly: false },
     { href: "/discover", label: "Top 50 & Radar", icon: Compass, ownerOnly: false },
