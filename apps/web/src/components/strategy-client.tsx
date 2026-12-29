@@ -24,8 +24,13 @@ import {
   YAxis,
 } from "recharts";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
-import { selectPersonalizedSatellites } from "@/lib/robinhood-sync";
-import type { Profile, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
+import {
+  computePersonalizedNextMonthPlan,
+  computeSystemicMarketRegime,
+  selectPersonalizedSatellites,
+  type TransactionRecord,
+} from "@/lib/robinhood-sync";
+import type { PortfolioLot, Profile, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -34,10 +39,15 @@ import { formatCurrency, formatPercent } from "@/lib/utils";
 
 interface StrategyClientProps {
   profile: Profile;
+  isOwner?: boolean;
+  ownerLots?: PortfolioLot[];
+  recentTransactions?: TransactionRecord[];
   top50: SeasonalTop50Pick[];
   holdings: SuperInvestorHolding[];
   corePrices: Record<string, number>;
   spyPrice: number;
+  spyMa200?: number | null;
+  spyHigh52w?: number | null;
   watchlistSymbols: string[];
   previewMode: boolean;
 }
@@ -245,10 +255,15 @@ function simulateDcaSeries(monthlyBudget: number, corePct: number) {
 
 export function StrategyClient({
   profile,
+  isOwner = false,
+  ownerLots = [],
+  recentTransactions = [],
   top50,
   holdings,
   corePrices,
   spyPrice,
+  spyMa200 = null,
+  spyHigh52w = null,
   watchlistSymbols,
   previewMode,
 }: StrategyClientProps) {
@@ -265,38 +280,78 @@ export function StrategyClient({
   const [banner, setBanner] = useState<string | null>(null);
 
   const safeBudget = Math.max(50, Number(monthlyBudget) || 500);
-  const coreUsd = Math.round((safeBudget * corePct) / 100);
-  const satelliteUsd = safeBudget - coreUsd;
-
   const activeBasket = CORE_BASKETS[coreBasket];
+
+  // H4, H5, M2: Unified holdings-aware & regime-aware engine (100% identical to Quick View!)
+  const marketRegime = useMemo(
+    () =>
+      computeSystemicMarketRegime({
+        spyPrice,
+        spyMa200,
+        spyHigh52w,
+      }),
+    [spyPrice, spyMa200, spyHigh52w]
+  );
+
+  const personalPlan = useMemo(
+    () =>
+      computePersonalizedNextMonthPlan({
+        openLots: isOwner ? ownerLots : [],
+        recentTransactions: isOwner ? recentTransactions : [],
+        livePrices: corePrices,
+        monthlyBudget: safeBudget,
+        coreTargetPct: corePct,
+        coreSpecs: activeBasket.slices.map((s) => ({
+          symbol: s.symbol,
+          name: s.name,
+          role: s.role,
+          fee: s.fee,
+          targetPctOfCore: s.weightOfCore,
+        })),
+      }),
+    [isOwner, ownerLots, recentTransactions, corePrices, safeBudget, corePct, activeBasket]
+  );
+
+  const coreUsd = personalPlan.recommendedCoreUsd;
+  const satelliteUsd = personalPlan.recommendedSatUsd;
+
   const coreAllocations = useMemo(() => {
-    let allocated = 0;
-    return activeBasket.slices.map((slice, idx) => {
-      const isLast = idx === activeBasket.slices.length - 1;
-      const usd = isLast ? Math.max(0, coreUsd - allocated) : Math.round((coreUsd * slice.weightOfCore) / 100);
-      allocated += usd;
-      const price = corePrices[slice.symbol] || 100;
-      const totalPortfolioPct = Math.round((corePct * slice.weightOfCore) / 100);
+    return personalPlan.coreOrders.map((order) => {
+      const totalPortfolioPct = Math.round((corePct * order.targetPctOfCore) / 100);
       return {
-        ...slice,
-        usd,
-        price,
-        estShares: price > 0 ? usd / price : 0,
+        symbol: order.symbol,
+        name: order.name,
+        role: order.role,
+        fee: order.fee,
+        weightOfCore: order.targetPctOfCore,
+        usd: order.recommendedUsd,
+        price: order.price,
+        estShares: order.price > 0 ? order.recommendedUsd / order.price : 0,
         totalPortfolioPct,
+        rebalanceNote: order.rebalanceNote,
+        washSaleLocked: order.washSaleLocked,
       };
     });
-  }, [activeBasket, coreUsd, corePrices, corePct]);
+  }, [personalPlan.coreOrders, corePct]);
 
-  // Unified Balanced Boost Satellite Allocator (100% identical to Quick View — fixes H4/H5/H6):
-  const { topSatellites, waitList, unallocatedReserveUsd } = useMemo(() => {
+  const blockedSatelliteSymbols = useMemo(() => {
+    const s = new Set<string>();
+    for (const o of personalPlan.overweightSymbols) s.add(o.symbol);
+    for (const w of personalPlan.washSaleLocked) s.add(w.symbol);
+    return s;
+  }, [personalPlan.overweightSymbols, personalPlan.washSaleLocked]);
+
+  // Unified Balanced Boost Satellite Allocator (100% identical to Quick View — fixes H4/H5/H6/M2):
+  const { topSatellites, waitList, unallocatedReserveUsd, reserveRoutingNote } = useMemo(() => {
     const res = selectPersonalizedSatellites({
       top50,
       count: 2,
       satelliteUsd,
-      blockedSymbols: new Set<string>(),
-      currentInvestedTotal: 0,
+      blockedSymbols: blockedSatelliteSymbols,
+      heldBySymbol: isOwner ? personalPlan.heldBySymbol : undefined,
+      currentInvestedTotal: isOwner ? personalPlan.totalValue : 0,
       monthlyBudget: safeBudget,
-      marketRegime: "bull",
+      marketRegime: marketRegime.regime,
       maxSingleStockPct: 15,
     });
 
@@ -329,8 +384,18 @@ export function StrategyClient({
         waitReason: w.reason,
       })),
       unallocatedReserveUsd: res.unallocatedReserveUsd,
+      reserveRoutingNote: res.reserveRoutingNote,
     };
-  }, [top50, safeBudget, satelliteUsd]);
+  }, [
+    top50,
+    safeBudget,
+    satelliteUsd,
+    blockedSatelliteSymbols,
+    isOwner,
+    personalPlan.heldBySymbol,
+    personalPlan.totalValue,
+    marketRegime.regime,
+  ]);
 
   const dcaSeries = useMemo(() => simulateDcaSeries(safeBudget, corePct), [safeBudget, corePct]);
   const y1 = dcaSeries.find((p) => p.month === 12);
@@ -653,6 +718,12 @@ export function StrategyClient({
                 ))}
               </div>
 
+              {personalPlan.lockedCoreReserveUsd > 0 && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  All Core ETFs are under 30-day Wash-Sale Lock — {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in SGOV Reserve.
+                </div>
+              )}
+
               <p className="text-[11px] text-emerald-200/80">
                 Buy on the last trading day of each month (3:30–3:50 PM ET). Never panic-sell Core ETFs.
               </p>
@@ -674,7 +745,8 @@ export function StrategyClient({
 
               {unallocatedReserveUsd > 0 && (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                  {formatCurrency(unallocatedReserveUsd, 0)} routed to SGOV Reserve to enforce the 15% single-stock limit.
+                  {reserveRoutingNote ||
+                    `${formatCurrency(unallocatedReserveUsd, 0)} routed to SGOV Reserve to enforce the 15% single-stock limit.`}
                 </div>
               )}
 

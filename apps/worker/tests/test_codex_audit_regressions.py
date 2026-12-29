@@ -78,7 +78,35 @@ class _AuditFakeDB:
         return items
 
     async def update(self, table: str, match: dict[str, str], payload: dict[str, Any]) -> list[dict[str, Any]]:
-        return [payload]
+        rows = self.tables.get(table, [])
+        updated = []
+        for r in rows:
+            matched = True
+            for k, v in match.items():
+                if isinstance(v, str) and v.startswith("eq.") and str(r.get(k)) != v[3:]:
+                    matched = False
+                    break
+            if matched:
+                r.update(payload)
+                updated.append(r)
+        return updated
+
+    async def delete(self, table: str, match: dict[str, str]) -> list[dict[str, Any]]:
+        rows = self.tables.get(table, [])
+        kept = []
+        removed = []
+        for r in rows:
+            matched = True
+            for k, v in match.items():
+                if isinstance(v, str) and v.startswith("eq.") and str(r.get(k)) != v[3:]:
+                    matched = False
+                    break
+            if matched:
+                removed.append(r)
+            else:
+                kept.append(r)
+        self.tables[table] = kept
+        return removed
 
 
 def test_h2_redaction_scrubs_finnhub_token_and_discord_webhook() -> None:
@@ -282,5 +310,277 @@ async def test_m11_ws_consume_message_ignores_malformed_frames() -> None:
     ws = FinnhubWebSocketClient(WorkerSettings(), db, dispatcher)  # type: ignore[arg-type]
     await ws._consume_message("not-json")
     await ws._consume_message('{"type": "trade", "data": "bad"}')
-    await ws._consume_message('{"type": "trade", "data": [null, {"s": "NVDA", "p": "NaN"}, {"s": "NVDA", "p": -5}]}')
+    await ws._consume_message(
+        '{"type": "trade", "data": [null, {"s": "NVDA", "p": "NaN"}, {"s": "NVDA", "p": -5}, '
+        '{"s": "NVDA", "p": true}, {"s": "NVDA", "p": false}, {"s": "NVDA", "p": 1e500}]}'
+    )
     assert db.tables["validation_log"] == []
+    assert ws._last_write_ts == {}
+
+
+def test_h2_global_log_filter_and_versioned_discord_and_token_redaction() -> None:
+    import logging
+    from redaction import RedactingLogFilter
+
+    raw = (
+        "Failed https://discord.com/api/v10/webhooks/999888/SECRET_V10_HOOK "
+        "Authorization: Token TIINGO_SECRET_987654321 "
+        "sb_secret_LIVE_KEY_ABCDEF AIzaSySecretGeminiKey123456"
+    )
+    cleaned = redact_text(raw)
+    assert "SECRET_V10_HOOK" not in cleaned
+    assert "TIINGO_SECRET_987654321" not in cleaned
+    assert "LIVE_KEY_ABCDEF" not in cleaned
+    assert "AIzaSySecretGeminiKey123456" not in cleaned
+
+    rec = logging.LogRecord("test", logging.WARNING, "f.py", 1, "HTTP fail: %s", (raw,), None)
+    flt = RedactingLogFilter()
+    assert flt.filter(rec) is True
+    assert "SECRET_V10_HOOK" not in rec.getMessage()
+    assert "TIINGO_SECRET_987654321" not in rec.getMessage()
+
+
+def test_m1_feb29_leap_year_parity_with_postgres() -> None:
+    # Bought Feb 29, 2028 -> 1-year anniversary is Feb 28, 2029 -> Mar 1, 2029 is long-term!
+    feb28 = compute_tax_timer(date(2028, 2, 29), as_of=date(2029, 2, 28))
+    assert feb28["is_long_term"] is False
+    assert feb28["days_remaining"] == 1
+    assert feb28["eligible_date"] == "2029-03-01"
+
+    mar1 = compute_tax_timer(date(2028, 2, 29), as_of=date(2029, 3, 1))
+    assert mar1["is_long_term"] is True
+    assert mar1["days_remaining"] == 0
+
+
+@pytest.mark.asyncio
+async def test_h9_concurrent_dispatch_and_partial_channel_retry_without_duplicate() -> None:
+    import asyncio
+
+    class _PartialFlakyHttp:
+        def __init__(self) -> None:
+            self.discord_calls = 0
+            self.resend_calls = 0
+            self.fail_discord = True
+
+        async def post(self, url: str, json: dict[str, Any], headers: Any = None, timeout: float = 15.0) -> Any:
+            await asyncio.sleep(0.01)
+            if "discord" in url:
+                self.discord_calls += 1
+                if self.fail_discord:
+                    raise RuntimeError("HTTP 503 Discord down")
+            elif "resend" in url:
+                self.resend_calls += 1
+
+            class _Ok:
+                def raise_for_status(self) -> None:
+                    return None
+
+            return _Ok()
+
+    db = _AuditFakeDB()
+    http = _PartialFlakyHttp()
+    settings = WorkerSettings(
+        discord_webhook_url="https://discord.com/api/webhooks/111/secret_token",
+        resend_api_key="re_secret_123456789",
+        alert_email_to="owner@example.com",
+    )
+    dispatcher = AlertDispatcher(settings, db, http_client=http)  # type: ignore[arg-type]
+
+    # 1. Two concurrent sends with Discord down, Email up: serialized by per-key lock,
+    #    Email sends ONCE (not twice!), overall marked failed so Discord can retry later.
+    r1a, r1b = await asyncio.gather(
+        dispatcher.dispatch_alert(
+            dedupe_key="conc:NVDA:1",
+            symbol="NVDA",
+            event_type="urgent_risk_news",
+            trigger_source="test",
+            market_session="regular",
+            title="Test",
+            body="Body",
+            details={},
+        ),
+        dispatcher.dispatch_alert(
+            dedupe_key="conc:NVDA:1",
+            symbol="NVDA",
+            event_type="urgent_risk_news",
+            trigger_source="test",
+            market_session="regular",
+            title="Test",
+            body="Body",
+            details={},
+        ),
+    )
+    assert r1a["delivery_failed"] is True
+    assert r1b["delivery_failed"] is True
+    assert http.resend_calls == 1  # Email succeeded once and was NOT duplicated!
+
+    # 2. Discord recovers -> retry sends ONLY Discord (Email stays at 1!), marks sent!
+    http.fail_discord = False
+    r2 = await dispatcher.dispatch_alert(
+        dedupe_key="conc:NVDA:1",
+        symbol="NVDA",
+        event_type="urgent_risk_news",
+        trigger_source="test",
+        market_session="regular",
+        title="Test",
+        body="Body",
+        details={},
+    )
+    assert r2["dispatched"] is True
+    assert http.resend_calls == 1
+    assert len(db.tables["validation_log"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_n5_count_sent_today_strict_projection_and_et_timezone() -> None:
+    class _StrictProjectionDB(_AuditFakeDB):
+        async def select(self, table: str, params: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+            rows = await super().select(table, params)
+            if params and params.get("select") and params["select"] != "*":
+                cols = {c.strip() for c in str(params["select"]).split(",")}
+                return [{k: r.get(k) for k in cols} for r in rows]
+            return rows
+
+    db = _StrictProjectionDB()
+    db.tables["alert_outbox"] = [
+        {"dedupe_key": "w1", "event_type": "wildcard_mover", "trading_date_et": "2027-01-15", "status": "sent"},
+        {"dedupe_key": "w2", "event_type": "wildcard_mover", "trading_date_et": "2027-01-15", "status": "sent"},
+        {"dedupe_key": "w3", "event_type": "wildcard_mover", "trading_date_et": "2027-01-15", "status": "failed"},
+    ]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    # Strict PostgREST projection must return 2 (not 0!)
+    assert await dispatcher.count_sent_today("wildcard_mover", "2027-01-15") == 2
+
+    # Fallback validation_log converts late-evening ET timestamp (next day in UTC!) to ET date
+    db.tables["alert_outbox"] = []
+    db.tables["validation_log"] = [
+        {"event_type": "wildcard_mover", "event_time": "2027-01-16T02:30:00+00:00"},  # 9:30 PM ET on Jan 15!
+    ]
+    assert await dispatcher.count_sent_today("wildcard_mover", "2027-01-15") == 1
+    assert await dispatcher.count_sent_today("wildcard_mover", "2027-01-16") == 0
+
+
+@pytest.mark.asyncio
+async def test_n6_news_watcher_retries_failed_urgent_alert_without_re_calling_gemini() -> None:
+    from news_watcher import NewsWatcher
+
+    class _FlakyHttp:
+        def __init__(self) -> None:
+            self.fail = True
+
+        async def post(self, url: str, json: dict[str, Any], headers: Any = None, timeout: float = 15.0) -> Any:
+            if self.fail:
+                raise RuntimeError("Discord 429")
+
+            class _Ok:
+                def raise_for_status(self) -> None:
+                    return None
+
+            return _Ok()
+
+    class _CountingAI:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def triage_news_headline(self, symbol: str, headline: str, summary: str = "") -> dict[str, Any]:
+            self.calls += 1
+            return {
+                "category": "urgent_risk",
+                "severity_score": 9,
+                "ai_summary": "Major SEC fraud probe announced.",
+            }
+
+    db = _AuditFakeDB()
+    db.tables["news_events"] = []
+    http = _FlakyHttp()
+    ai = _CountingAI()
+    settings = WorkerSettings(discord_webhook_url="https://discord.com/api/webhooks/1/secret")
+    dispatcher = AlertDispatcher(settings, db, http_client=http)  # type: ignore[arg-type]
+    watcher = NewsWatcher(db, None, ai, dispatcher)  # type: ignore[arg-type]
+
+    item = {"id": "news-999", "headline": "SEC fraud probe", "summary": "Details", "datetime": 1800000000}
+    res1 = await watcher.process_news_item("NVDA", item, market_session="regular")
+    assert res1["alert"]["delivery_failed"] is True
+    assert db.tables["news_events"][0]["alert_sent"] is False
+    assert ai.calls == 1
+
+    # Next 5-min poll with Discord back up: retries alert & sets alert_sent=True with ZERO extra Gemini call!
+    http.fail = False
+    res2 = await watcher.process_news_item("NVDA", item, market_session="regular")
+    assert res2["retried_alert"] is True
+    assert res2["alert"]["dispatched"] is True
+    assert db.tables["news_events"][0]["alert_sent"] is True
+    assert ai.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_c2_and_h6_archived_top50_price_excluded_and_legacy_sgov_skipped() -> None:
+    db = _AuditFakeDB()
+    # ARCH is archived in shared_tickers, STILL present in seasonal_top50_picks -> MUST be excluded!
+    db.tables["seasonal_top50_picks"] = [
+        {"symbol": "ARCH", "last_price": 50.0},
+        {"symbol": "SGOV", "last_price": 80.0},
+    ]
+    db.tables["shared_tickers"] = [
+        {"symbol": "ARCH", "status": "archived", "last_price": 50.0},
+        {"symbol": "SGOV", "status": "active", "last_price": 80.0},
+    ]
+    db.tables["portfolio_lots"] = [
+        {"id": "l1", "symbol": "ARCH", "sleeve": "satellite", "entry_price": 100.0, "stop_loss_pct": 15.0, "status": "partial"},
+        # Legacy SGOV lot mistakenly labeled satellite -> MUST STILL be skipped by RESERVE_SYMBOLS!
+        {"id": "l2", "symbol": "SGOV", "sleeve": "satellite", "entry_price": 100.0, "stop_loss_pct": 5.0, "status": "open"},
+    ]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+
+    res = await monitor.check_positions(market_session="regular")
+    assert res["portfolio_lot_alerts"] == []
+    assert db.tables["validation_log"] == []
+
+
+def test_m4_short_history_returns_null_not_fabricated_5y_or_90d() -> None:
+    from playbooks_engine import score_seasonal_candidate
+
+    bars = [{"date": f"2026-10-{d:02d}", "close": 50.0 + d * 0.2} for d in range(1, 25)] + [
+        {"date": f"2026-11-{d:02d}", "close": 55.0 + d * 0.2} for d in range(1, 22)
+    ]
+    scored = score_seasonal_candidate("NEWI", "New IPO Inc", "Recent IPO", bars)
+    assert scored["return_1y_pct"] is None
+    assert scored["return_5y_pct"] is None
+    assert scored["expected_90d_return_pct"] is None
+    assert scored["stress_worst_90d_pct"] is None
+    assert scored["stress_win_rate_90d"] is None
+    assert scored["factor_scores"]["samples_90d"] == 0
+
+
+@pytest.mark.asyncio
+async def test_m3_future_bars_rejected_and_m5_stale_top50_pruned() -> None:
+    class _StaleTop50MarketData:
+        async def fetch_fast_eod_closes(self, symbol: str) -> list[dict[str, Any]]:
+            if symbol == "FUTBAR":
+                # 45 distinct dates, but all in year 2099 -> MUST be rejected!
+                return [{"date": f"2099-01-{(i % 28) + 1:02d}", "close": 30.0} for i in range(45)]
+            # Valid 45 past dates for MSFT
+            return [
+                {"date": date.fromordinal(date(2026, 1, 1).toordinal() + i).isoformat(), "close": 400.0 + i}
+                for i in range(45)
+            ]
+
+        async def fetch_historical_earnings(self, symbol: str, limit: int = 6) -> list[dict[str, Any]]:
+            return []
+
+        async def fetch_next_earnings_date(self, symbol: str) -> str | None:
+            return None
+
+    db = _AuditFakeDB()
+    db.tables["seasonal_top50_picks"] = [{"symbol": "STALE_OLD", "rank": 50, "last_price": 10.0}]
+    db.tables["ipo_calendar_cache"] = [
+        {"id": "fb", "symbol": "FUTBAR", "company_name": "Future Bar Co", "ipo_date": "2026-01-01", "status": "priced"}
+    ]
+    engine = DiscoveryEngine(db, _StaleTop50MarketData(), GeminiFlashLiteClient(WorkerSettings()))  # type: ignore[arg-type]
+    res = await engine.refresh_top50_screener(max_symbols=1)
+    assert res["graduated_scored"] == 0
+    assert res["pruned_stale"] == 1
+    syms = [r["symbol"] for r in db.tables["seasonal_top50_picks"]]
+    assert "STALE_OLD" not in syms
+    assert "MSFT" in syms

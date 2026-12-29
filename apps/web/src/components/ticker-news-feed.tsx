@@ -89,7 +89,7 @@ export function TickerNewsFeed({
             </CardTitle>
             <CardDescription>
               {description ||
-                "Every headline is polled from Finnhub every 15 minutes and triaged by Gemini Flash-Lite into Urgent Risk (7–10 triggers Discord/Email/Push), Catalyst, or Noise."}
+                "Every headline is polled from Finnhub every 5 minutes and triaged by Gemini Flash-Lite into Urgent Risk (7–10 triggers Discord/Email/Push), Catalyst, or Noise."}
             </CardDescription>
           </div>
           <div className="flex flex-wrap gap-1.5">

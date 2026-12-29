@@ -120,6 +120,32 @@ class SupabaseWorkerDB:
             resp.raise_for_status()
             return resp.json()
 
+    async def delete(
+        self,
+        table: str,
+        match: dict[str, str],
+    ) -> list[dict[str, Any]]:
+        if not self.configured:
+            return []
+        url = self._table_url(table)
+        if self._http is not None:
+            resp = await self._http.delete(
+                url,
+                params=match,
+                headers=self._headers(prefer="return=representation"),
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.delete(
+                url,
+                params=match,
+                headers=self._headers(prefer="return=representation"),
+            )
+            resp.raise_for_status()
+            return resp.json()
+
     async def rpc(self, fn_name: str, payload: dict[str, Any] | None = None) -> Any:
         if not self.configured:
             return None

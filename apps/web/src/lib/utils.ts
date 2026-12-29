@@ -75,8 +75,13 @@ export function computeTaxTimerDays(
   const nowRef = asOfDateStr ? new Date(`${asOfDateStr}T00:00:00Z`) : new Date();
   const todayUtc = Date.UTC(nowRef.getUTCFullYear(), nowRef.getUTCMonth(), nowRef.getUTCDate());
 
-  // 1-year calendar anniversary (Feb 29 rolls cleanly to Mar 1 via Date.UTC)
-  const anniversaryUtc = Date.UTC(py + 1, pm - 1, pd);
+  // 1-year calendar anniversary (Feb 29 -> Feb 28 in non-leap years so Mar 1 is long-term,
+  // matching PostgreSQL `(purchase_date + INTERVAL '1 year')::date` & Python scoring_engine.py)
+  const nextYear = py + 1;
+  const nextIsLeap = (nextYear % 4 === 0 && nextYear % 100 !== 0) || nextYear % 400 === 0;
+  const annMonth = pm;
+  const annDay = pm === 2 && pd === 29 && !nextIsLeap ? 28 : pd;
+  const anniversaryUtc = Date.UTC(nextYear, annMonth - 1, annDay);
   const eligibleUtc = anniversaryUtc + msPerDay; // Strictly MORE than 1 year
 
   const daysHeld = Math.max(0, Math.floor((todayUtc - purchaseUtc) / msPerDay));

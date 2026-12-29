@@ -230,7 +230,7 @@ class DiscoveryEngine:
         try:
             overlap_map = await self.sec_13f.get_symbol_overlap_map()
         except Exception as exc:
-            logger.warning("Could not load 13F overlap map: %s", exc)
+            logger.warning("Could not load 13F overlap map: %s", redact_exc(exc))
 
         scan_pool: list[tuple[str, str, str, bool]] = [
             (sym, name, sector, False) for sym, name, sector in SEASONAL_UNIVERSE[:max_symbols]
@@ -306,14 +306,24 @@ class DiscoveryEngine:
         graduated_scored = 0
         for sym, name, sector, is_dynamic in scan_pool:
             try:
-                bars = await self.market_data.fetch_fast_eod_closes(sym)
-                distinct_dates = {
-                    str(b.get("date") or "")[:10]
-                    for b in bars
-                    if isinstance(b, dict) and b.get("date")
-                }
+                raw_bars = await self.market_data.fetch_fast_eod_closes(sym)
+                # M3: Reject future-dated or malformed bar dates before counting distinct trading sessions
+                bars: list[dict[str, Any]] = []
+                distinct_dates: set[str] = set()
+                for b in raw_bars:
+                    if not isinstance(b, dict) or not b.get("date"):
+                        continue
+                    d_str = str(b.get("date"))[:10]
+                    try:
+                        b_date = date.fromisoformat(d_str)
+                    except ValueError:
+                        continue
+                    if b_date > today_et:
+                        continue
+                    bars.append(b)
+                    distinct_dates.add(d_str)
                 if len(bars) < 40 or len(distinct_dates) < 40:
-                    continue  # M3: Require >= 40 distinct trading sessions!
+                    continue  # M3: Require >= 40 distinct past/current trading sessions!
                 latest_close = _safe_float(bars[-1].get("close"))
                 if latest_close is None or latest_close <= 0:
                     continue
@@ -337,11 +347,15 @@ class DiscoveryEngine:
                 if is_dynamic:
                     graduated_scored += 1
             except Exception as exc:
-                logger.warning("Seasonal scan skipped %s: %s", sym, exc)
+                logger.warning("Seasonal scan skipped %s: %s", sym, redact_exc(exc))
 
         # Rank deterministically by all_year_score desc, then positive_months_count desc
         candidates.sort(
-            key=lambda c: (c["all_year_score"], c["positive_months_count"], c["return_5y_pct"]),
+            key=lambda c: (
+                c["all_year_score"],
+                c["positive_months_count"],
+                c["return_5y_pct"] if c.get("return_5y_pct") is not None else -999.0,
+            ),
             reverse=True,
         )
         # Ensure essential crisis hedges (Gold, Silver, Treasuries, Defense) stay mixed into Top 50
@@ -363,7 +377,11 @@ class DiscoveryEngine:
                 replace_idx = non_hedge_indices.pop()
                 top50[replace_idx] = hedge
             top50.sort(
-                key=lambda c: (c["all_year_score"], c["positive_months_count"], c["return_5y_pct"]),
+                key=lambda c: (
+                    c["all_year_score"],
+                    c["positive_months_count"],
+                    c["return_5y_pct"] if c.get("return_5y_pct") is not None else -999.0,
+                ),
                 reverse=True,
             )
 
@@ -373,6 +391,7 @@ class DiscoveryEngine:
             for idx, item in enumerate(top50)
         ]
 
+        pruned_stale = 0
         if rows_to_upsert:
             await self.db.insert(
                 "seasonal_top50_picks",
@@ -380,11 +399,23 @@ class DiscoveryEngine:
                 upsert=True,
                 on_conflict="symbol",
             )
+            # M5: Prune stale seasonal_top50_picks rows no longer in the active Top 50!
+            new_symbols = {str(r["symbol"]).upper() for r in rows_to_upsert}
+            try:
+                existing_top50 = await self.db.select("seasonal_top50_picks", params={"select": "symbol"})
+                for old_row in existing_top50:
+                    old_sym = str(old_row.get("symbol") or "").upper()
+                    if old_sym and old_sym not in new_symbols and hasattr(self.db, "delete"):
+                        await self.db.delete("seasonal_top50_picks", {"symbol": f"eq.{old_sym}"})
+                        pruned_stale += 1
+            except Exception as exc:
+                logger.warning("Could not prune stale Top 50 picks: %s", redact_exc(exc))
 
         return {
             "scanned": scanned,
             "graduated_scored": graduated_scored,
             "saved_top50": len(rows_to_upsert),
+            "pruned_stale": pruned_stale,
         }
 
     async def refresh_market_radar(self, today: date | None = None) -> dict[str, int]:
@@ -507,6 +538,7 @@ class DiscoveryEngine:
                                 "(sell half at +25%-50%, hard -10% stop). (Info alert only — not financial advice.)"
                             ),
                             trading_date_et=day_stamp,
+                            daily_limit=MAX_DAILY_WILDCARD_ALERTS,
                             details={"price": raw_px, "change_pct": raw_chg, "event_kind": mrow.get("event_kind")},
                         )
                         if res.get("dispatched"):
@@ -658,6 +690,7 @@ class DiscoveryEngine:
                                 "this stock to Top 50 screening once it has 40+ days of real trading above $10. (Info alert only.)"
                             ),
                             trading_date_et=day_stamp,
+                            daily_limit=MAX_DAILY_IPO_ALERTS,
                             details={
                                 "company_name": ipo_row["company_name"],
                                 "ipo_date": ipo_date_str,

@@ -259,7 +259,7 @@ export interface SeasonalFactorScores {
   rsi_14?: number | null;
   positive_months_count?: number;
   next_month_win_rate?: number;
-  stress_win_rate_90d?: number;
+  stress_win_rate_90d?: number | null;
   all_year_score?: number;
   season_bucket?: string;
   momentum_12_1_pct?: number | null;

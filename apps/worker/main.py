@@ -28,7 +28,7 @@ from playbooks_engine import (
     compute_next_day_model,
 )
 from position_monitor import PositionMonitor
-from redaction import redact_exc
+from redaction import install_global_log_redaction, redact_exc
 from sec_13f import SEC13FTracker
 from scoring_engine import (
     calculate_conviction_score,
@@ -39,6 +39,7 @@ from scoring_engine import (
     enforce_ticker_cap,
 )
 
+install_global_log_redaction()
 logger = logging.getLogger(__name__)
 settings = WorkerSettings.from_env()
 db = SupabaseWorkerDB(settings)
@@ -47,7 +48,7 @@ ai_cache = GeminiFlashLiteClient(settings)
 alert_dispatcher = AlertDispatcher(settings, db)
 finnhub_ws = FinnhubWebSocketClient(settings, db, alert_dispatcher)
 news_watcher = NewsWatcher(db, market_data, ai_cache, alert_dispatcher)
-position_monitor = PositionMonitor(db, alert_dispatcher)
+position_monitor = PositionMonitor(db, alert_dispatcher, market_data=market_data)
 sec_13f_tracker = SEC13FTracker(db)
 discovery_engine = DiscoveryEngine(db, market_data, ai_cache, sec_13f_tracker, alert_dispatcher)
 scheduler = AsyncIOScheduler(timezone="America/New_York")
@@ -129,7 +130,7 @@ async def startup_bootstrap_job() -> None:
         await news_watcher.check_upcoming_earnings_7d()
         await discovery_engine.refresh_market_radar()
     except Exception as exc:
-        logger.warning("Startup bootstrap encountered error: %s", exc)
+        logger.warning("Startup bootstrap encountered error: %s", redact_exc(exc))
 
 
 @asynccontextmanager
@@ -256,8 +257,23 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         pe_ratio=fundamentals.get("pe_ratio"),
         sector_pe=fundamentals.get("sector_pe"),
     )
-    # M6: Preserve active trailing 14-day urgent_risk count during every hydration refresh
-    urgent_risks_14d = 0
+    # M6: Preserve prior 14-day urgent_risk count if news query fails transiently
+    prior_urgent_risks = 0
+    try:
+        prior_rows = await db.select(
+            "shared_tickers",
+            params={"select": "status,score_breakdown", "symbol": f"eq.{clean}"},
+        )
+        if prior_rows:
+            if str(prior_rows[0].get("status") or "").lower() == "archived":
+                return {"symbol": clean, "status": "archived", "skipped_archived": True}
+            sb = prior_rows[0].get("score_breakdown") or {}
+            if isinstance(sb, dict) and sb.get("urgent_risks_14d") is not None:
+                prior_urgent_risks = int(sb["urgent_risks_14d"])
+    except Exception as exc:
+        logger.warning("Could not inspect prior ticker state for %s: %s", clean, redact_exc(exc))
+
+    urgent_risks_14d = prior_urgent_risks
     try:
         since_14d = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
         recent_risks = await db.select(
@@ -270,8 +286,8 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
             },
         )
         urgent_risks_14d = len(recent_risks)
-    except Exception:
-        urgent_risks_14d = 0
+    except Exception as exc:
+        logger.warning("Could not refresh 14d urgent_risks for %s; preserving prior count (%d): %s", clean, prior_urgent_risks, redact_exc(exc))
 
     score_breakdown = calculate_conviction_score(**sub_scores, urgent_risks_14d=urgent_risks_14d)
     traffic_lights = compute_traffic_lights(
@@ -309,7 +325,7 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    # H11: Do not resurrect a ticker that was archived while hydration was running
+    # H11: Do not resurrect a ticker that was archived while hydration was running (fail closed in prod!)
     try:
         cur_rows = await db.select(
             "shared_tickers",
@@ -317,8 +333,10 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         )
         if cur_rows and str(cur_rows[0].get("status") or "").lower() == "archived":
             return {"symbol": clean, "status": "archived", "skipped_archived": True}
-    except Exception:
-        pass
+    except Exception as exc:
+        if db.configured:
+            logger.warning("Archive status recheck failed for %s; aborting hydration upsert: %s", clean, redact_exc(exc))
+            return {"symbol": clean, "status": "unknown", "skipped_error": True}
 
     await db.insert("shared_tickers", row, upsert=True, on_conflict="symbol")
     return row
@@ -349,27 +367,29 @@ async def add_ticker(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    # H10: Serialize admission & atomically enforce the 50-ticker cap via lock + PostgreSQL RPC
+    # H10: Serialize admission & atomically enforce the 50-ticker cap via lock + PostgreSQL RPC (fail closed in prod!)
     async with _ticker_admission_lock:
-        admitted_via_rpc = False
-        try:
-            rpc_res = await db.rpc(
-                "reserve_shared_ticker_slot",
-                {
-                    "p_symbol": clean,
-                    "p_added_by": body.added_by,
-                    "p_tag": body.tag,
-                    "p_initial_thesis": body.initial_thesis,
-                },
-            )
-            if isinstance(rpc_res, dict) and rpc_res.get("admitted"):
-                admitted_via_rpc = True
-        except Exception as exc:
-            err_msg = str(exc)
-            if "Hard cap of 50" in err_msg:
-                raise HTTPException(status_code=400, detail="Hard cap of 50 active shared tickers reached.") from exc
+        if db.configured:
+            try:
+                rpc_res = await db.rpc(
+                    "reserve_shared_ticker_slot",
+                    {
+                        "p_symbol": clean,
+                        "p_added_by": body.added_by,
+                        "p_tag": body.tag,
+                        "p_initial_thesis": body.initial_thesis,
+                    },
+                )
+            except Exception as exc:
+                err_msg = str(exc)
+                if "Hard cap of 50" in err_msg:
+                    raise HTTPException(status_code=400, detail="Hard cap of 50 active shared tickers reached.") from exc
+                logger.warning("Atomic ticker admission RPC failed for %s: %s", clean, redact_exc(exc))
+                raise HTTPException(status_code=503, detail="Database admission service temporarily unavailable.") from exc
 
-        if not admitted_via_rpc:
+            if not (isinstance(rpc_res, dict) and rpc_res.get("admitted")):
+                raise HTTPException(status_code=503, detail="Atomic ticker admission did not confirm slot reservation.")
+        else:
             existing_rows = await db.select(
                 "shared_tickers",
                 params={"select": "symbol", "status": "in.(active,hydrating)"},

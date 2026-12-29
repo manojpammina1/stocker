@@ -42,8 +42,7 @@ export default async function PlaybookPage() {
           .limit(50),
         supabase
           .from("shared_tickers")
-          .select("symbol,last_price,ma_200,high_52w")
-          .eq("status", "active"),
+          .select("symbol,status,last_price,ma_200,high_52w"),
         supabase
           .from("news_events")
           .select("symbol,headline,severity_score,published_at")
@@ -59,26 +58,41 @@ export default async function PlaybookPage() {
         (urgentRes.data as
           | { symbol: string; headline: string; severity_score: number; published_at: string }[]
           | null) ?? [];
+      const watchRows =
+        (watchRes.data as
+          | {
+              symbol: string;
+              status: string;
+              last_price: number | null;
+              ma_200: number | null;
+              high_52w: number | null;
+            }[]
+          | null) ?? [];
+      const archivedSymbols = new Set(
+        watchRows
+          .filter((r) => String(r.status || "").toLowerCase() === "archived")
+          .map((r) => r.symbol.toUpperCase())
+      );
+
       for (const row of top50) {
-        if (row.symbol && row.last_price != null) {
-          livePrices[row.symbol.toUpperCase()] = Number(row.last_price);
+        const sym = row.symbol?.toUpperCase();
+        if (sym && !archivedSymbols.has(sym) && row.last_price != null) {
+          livePrices[sym] = Number(row.last_price);
         }
       }
-      for (const row of (watchRes.data as
-        | {
-            symbol: string;
-            last_price: number | null;
-            ma_200: number | null;
-            high_52w: number | null;
-          }[]
-        | null) ?? []) {
-        if (row.symbol && row.last_price != null && Number(row.last_price) > 0) {
-          livePrices[row.symbol.toUpperCase()] = Number(row.last_price);
+      for (const row of watchRows) {
+        const sym = row.symbol?.toUpperCase();
+        if (!sym || String(row.status || "").toLowerCase() !== "active") continue;
+        if (row.last_price != null && Number(row.last_price) > 0) {
+          livePrices[sym] = Number(row.last_price);
         }
-        if (row.symbol?.toUpperCase() === "SPY") {
+        if (sym === "SPY") {
           if (row.ma_200 != null) spyMa200 = Number(row.ma_200);
           if (row.high_52w != null) spyHigh52w = Number(row.high_52w);
         }
+      }
+      for (const archSym of archivedSymbols) {
+        delete livePrices[archSym];
       }
 
       // Hard Constraint #5: Only query owner-only Robinhood tables when authenticated as owner
@@ -93,7 +107,7 @@ export default async function PlaybookPage() {
             .order("purchase_date", { ascending: false }),
           supabase
             .from("transactions")
-            .select("id,symbol,action,shares,price,total_amount,executed_at,notes")
+            .select("id,symbol,action,shares,price,total_amount,realized_pnl,executed_at,notes")
             .gte("executed_at", fortyFiveDaysAgo)
             .order("executed_at", { ascending: false })
             .limit(100),

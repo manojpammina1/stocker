@@ -10,6 +10,12 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import {
+  classifySleeve,
+  computePersonalizedNextMonthPlan,
+  type SleeveType,
+  type TransactionRecord,
+} from "@/lib/robinhood-sync";
 import type { PortfolioLot, Profile } from "@/lib/types";
 import { computeTaxTimerDays, formatCurrency, formatPercent } from "@/lib/utils";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -29,6 +35,7 @@ import { RobinhoodCsvImporter } from "@/components/robinhood-csv-importer";
 interface PortfolioClientProps {
   profile: Profile;
   initialLots: PortfolioLot[];
+  recentTransactions?: TransactionRecord[];
   livePrices: Record<string, number>;
   previewMode: boolean;
 }
@@ -40,7 +47,7 @@ const CORE_IDEAL = 70;
 
 const BEFORE_YOU_BUY_QUESTIONS = [
   "Can I explain how this company makes money in 2 plain sentences?",
-  "Does this buy keep my 2027 portfolio inside Core (70–80%) / Satellite (20–30%)?",
+  "Does this buy keep my 2027 portfolio aligned with 70% Core / 30% Satellite Balanced Boost?",
   "Am I comfortable holding this lot for 366+ days for long-term tax treatment?",
   "Have I reviewed the Traffic Lights and Biggest Risk without chasing green candles?",
 ];
@@ -48,6 +55,7 @@ const BEFORE_YOU_BUY_QUESTIONS = [
 export function PortfolioClient({
   profile,
   initialLots,
+  recentTransactions = [],
   livePrices: initialLivePrices,
   previewMode,
 }: PortfolioClientProps) {
@@ -83,12 +91,15 @@ export function PortfolioClient({
   const [buyModalOpen, setBuyModalOpen] = useState(false);
   const [checks, setChecks] = useState<boolean[]>([false, false, false, false]);
   const [ticketSymbol, setTicketSymbol] = useState("VOO");
-  const [ticketSleeve, setTicketSleeve] = useState<"core" | "satellite">("core");
+  const [ticketSleeve, setTicketSleeve] = useState<SleeveType>("core");
+  const [ticketDate, setTicketDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [ticketShares, setTicketShares] = useState("1");
   const [ticketPrice, setTicketPrice] = useState("548.40");
+  const [ticketFees, setTicketFees] = useState("0.00");
   const [ticketStopPct, setTicketStopPct] = useState("10");
   const [ticketTargetPct, setTicketTargetPct] = useState("25");
   const [ticketSaved, setTicketSaved] = useState<string | null>(null);
+  const [ticketError, setTicketError] = useState<string | null>(null);
 
   const openLots = useMemo(() => lots.filter((l) => l.status !== "closed"), [lots]);
 
@@ -106,11 +117,12 @@ export function PortfolioClient({
       const pnlPct = costBasis > 0 ? (pnlUsd / costBasis) * 100 : 0;
       const tax = computeTaxTimerDays(lot.purchase_date);
 
-      if (lot.sleeve === "reserve" || lot.symbol.toUpperCase() === "SGOV") {
+      const effectiveSleeve = classifySleeve(lot.symbol, lot.sleeve);
+      if (effectiveSleeve === "reserve") {
         reserveValue += marketValue;
       } else {
         totalCost += costBasis;
-        if (lot.sleeve === "core") coreValue += marketValue;
+        if (effectiveSleeve === "core") coreValue += marketValue;
         else satValue += marketValue;
       }
 
@@ -137,18 +149,39 @@ export function PortfolioClient({
     };
   }, [openLots, livePrices]);
 
-  // Monthly Cash Allocator toward 70% Core / 30% Satellite Balanced Boost target
+  // H5: Unified Balanced Boost Monthly Cash Allocator (100% identical to Quick View & Monthly Plan!)
   const deposit = Math.max(0, Number(monthlyCash) || 0);
   const allocator = useMemo(() => {
-    const newTotal = metrics.totalValue + deposit;
-    const desiredCore = newTotal * (CORE_IDEAL / 100);
-    const coreNeed = Math.max(0, desiredCore - metrics.coreValue);
-    const addToCore = Math.min(deposit, coreNeed);
-    const addToSat = Math.max(0, deposit - addToCore);
-    const projectedCorePct = newTotal > 0 ? ((metrics.coreValue + addToCore) / newTotal) * 100 : 70;
+    if (deposit <= 0) {
+      return {
+        addToCore: 0,
+        addToSat: 0,
+        lockedCoreReserveUsd: 0,
+        projectedCorePct: metrics.totalValue > 0 ? metrics.corePct : CORE_IDEAL,
+        projectedSatPct: metrics.totalValue > 0 ? metrics.satPct : 100 - CORE_IDEAL,
+      };
+    }
+    const plan = computePersonalizedNextMonthPlan({
+      openLots,
+      recentTransactions,
+      livePrices,
+      monthlyBudget: deposit,
+      coreTargetPct: CORE_IDEAL,
+    });
+    const addToCore = plan.recommendedCoreUsd - plan.lockedCoreReserveUsd;
+    const addToSat = plan.recommendedSatUsd;
+    const newTotal = metrics.totalValue + addToCore + addToSat;
+    const projectedCorePct =
+      newTotal > 0 ? ((metrics.coreValue + addToCore) / newTotal) * 100 : CORE_IDEAL;
     const projectedSatPct = 100 - projectedCorePct;
-    return { addToCore, addToSat, projectedCorePct, projectedSatPct };
-  }, [metrics.totalValue, metrics.coreValue, deposit]);
+    return {
+      addToCore,
+      addToSat,
+      lockedCoreReserveUsd: plan.lockedCoreReserveUsd,
+      projectedCorePct,
+      projectedSatPct,
+    };
+  }, [openLots, recentTransactions, livePrices, metrics.totalValue, metrics.coreValue, metrics.corePct, metrics.satPct, deposit]);
 
   const allChecked = checks.every(Boolean);
   const inTargetBand = metrics.corePct >= CORE_TARGET_MIN && metrics.corePct <= CORE_TARGET_MAX;
@@ -156,23 +189,33 @@ export function PortfolioClient({
   async function recordManualOrderLot(e: React.FormEvent) {
     e.preventDefault();
     if (!allChecked) return;
+    setTicketSaved(null);
+    setTicketError(null);
 
     const sym = ticketSymbol.trim().toUpperCase();
-    const shares = Math.max(0.0001, Number(ticketShares) || 0);
-    const price = Math.max(0.01, Number(ticketPrice) || 0);
-    const today = new Date().toISOString().slice(0, 10);
+    const shares = Number((Number(ticketShares) || 0).toFixed(8));
+    const price = Number((Number(ticketPrice) || 0).toFixed(4));
+    const fees = Number(Math.max(0, Number(ticketFees) || 0).toFixed(4));
+    const effectiveSleeve = classifySleeve(sym, ticketSleeve);
+
+    if (!sym || shares <= 0 || price <= 0) {
+      setTicketError("Enter a valid symbol, positive shares, and positive fill price.");
+      return;
+    }
+
+    const externalRef = `manual:${ticketDate}:${sym}:${shares.toFixed(8)}:${price.toFixed(4)}:${fees.toFixed(2)}`;
 
     const newLot: PortfolioLot = {
       id: `local-${Date.now()}`,
       user_id: profile.id,
       symbol: sym,
-      sleeve: ticketSleeve,
+      sleeve: effectiveSleeve,
       shares,
       entry_price: price,
-      purchase_date: today,
-      target_weight_pct: ticketSleeve === "core" ? 25 : 10,
-      profit_target_pct: Number(ticketTargetPct) || 25,
-      stop_loss_pct: Number(ticketStopPct) || 10,
+      purchase_date: ticketDate,
+      target_weight_pct: effectiveSleeve === "core" ? 25 : effectiveSleeve === "reserve" ? 0 : 10,
+      profit_target_pct: effectiveSleeve === "reserve" ? null : Number(ticketTargetPct) || 25,
+      stop_loss_pct: effectiveSleeve === "reserve" ? null : Number(ticketStopPct) || 10,
       status: "open",
       notes: "Manually executed via Staged Order Ticket",
     };
@@ -184,44 +227,46 @@ export function PortfolioClient({
     }
 
     const supabase = createBrowserSupabaseClient();
-    if (!supabase) return;
-
-    const { data, error } = await supabase
-      .from("portfolio_lots")
-      .insert({
-        user_id: profile.id,
-        symbol: sym,
-        sleeve: ticketSleeve,
-        shares,
-        entry_price: price,
-        purchase_date: today,
-        target_weight_pct: newLot.target_weight_pct,
-        profit_target_pct: newLot.profit_target_pct,
-        stop_loss_pct: newLot.stop_loss_pct,
-        status: "open",
-        notes: newLot.notes,
-      })
-      .select("*")
-      .single();
-
-    if (error) {
-      setTicketSaved(`Error: ${error.message}`);
+    if (!supabase) {
+      setTicketError("Supabase client unavailable.");
       return;
     }
 
-    await supabase.from("transactions").insert({
-      user_id: profile.id,
-      lot_id: data.id,
-      symbol: sym,
-      action: "buy",
-      shares,
-      price,
-      total_amount: Number((shares * price).toFixed(2)),
-      notes: "Manual execution after 4-question Before You Buy checklist",
+    // C3: Route ALL manual fills through the exact same atomic PostgreSQL RPC as Quick View!
+    const { data: rpcSummary, error: rpcErr } = await supabase.rpc("record_confirmed_fills", {
+      p_fills: [
+        {
+          symbol: sym,
+          sleeve: effectiveSleeve,
+          purchaseDate: ticketDate,
+          shares,
+          price,
+          fees,
+          externalRef,
+        },
+      ],
     });
 
-    setLots((prev) => [data as PortfolioLot, ...prev]);
-    setTicketSaved(`Manual lot logged to portfolio_lots & transactions for ${sym}.`);
+    if (rpcErr) {
+      setTicketError(`Atomic fill failed (zero partial writes): ${rpcErr.message}`);
+      return;
+    }
+
+    const { data: refreshedLots } = await supabase
+      .from("portfolio_lots")
+      .select("*")
+      .order("purchase_date", { ascending: false });
+
+    if (refreshedLots) {
+      setLots(refreshedLots as PortfolioLot[]);
+    }
+
+    const summaryObj = (rpcSummary ?? {}) as { inserted?: number; skipped?: number };
+    setTicketSaved(
+      (summaryObj.skipped ?? 0) > 0
+        ? `Duplicate fill skipped cleanly (already recorded for ${sym}).`
+        : `Atomically logged confirmed fill to portfolio_lots & transactions for ${sym}.`
+    );
   }
 
   return (
@@ -246,7 +291,7 @@ export function PortfolioClient({
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Core Sleeve (Target 70–80%)</CardDescription>
+            <CardDescription>Core Sleeve (Target 70%)</CardDescription>
             <CardTitle className="text-2xl text-emerald-300">
               {metrics.corePct.toFixed(1)}%
             </CardTitle>
@@ -254,7 +299,7 @@ export function PortfolioClient({
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Satellite Sleeve (Target 20–30%)</CardDescription>
+            <CardDescription>Satellite Sleeve (Target 30%)</CardDescription>
             <CardTitle className="text-2xl text-sky-300">
               {metrics.satPct.toFixed(1)}%
             </CardTitle>
@@ -280,7 +325,7 @@ export function PortfolioClient({
                 2027 Core vs. Satellite Split
               </CardTitle>
               <CardDescription>
-                Keep Core index/compounders at 70–80% and high-conviction Satellites at 20–30%.
+                Balanced Boost target: 70% Core ETFs + 30% Concentrated Satellites (SGOV Reserve tracked separately).
               </CardDescription>
             </div>
             <Badge variant={inTargetBand ? "success" : "warning"}>
@@ -359,31 +404,51 @@ export function PortfolioClient({
                         <label className="text-xs text-slate-400">Sleeve</label>
                         <select
                           value={ticketSleeve}
-                          onChange={(e) => setTicketSleeve(e.target.value as "core" | "satellite")}
+                          onChange={(e) => setTicketSleeve(e.target.value as SleeveType)}
                           className="flex h-9 w-full rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-slate-100"
                         >
-                          <option value="core">Core (70–80%)</option>
-                          <option value="satellite">Satellite (20–30%)</option>
+                          <option value="core">Core (70%)</option>
+                          <option value="satellite">Satellite (30%)</option>
+                          <option value="reserve">Reserve (SGOV / T-Bills)</option>
                         </select>
                       </div>
                       <div>
-                        <label className="text-xs text-slate-400">Shares</label>
+                        <label className="text-xs text-slate-400">Fill Date</label>
+                        <Input
+                          type="date"
+                          value={ticketDate}
+                          onChange={(e) => setTicketDate(e.target.value)}
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs text-slate-400">Filled Shares (8-dec)</label>
                         <Input
                           type="number"
-                          step="0.0001"
+                          step="0.00000001"
                           value={ticketShares}
                           onChange={(e) => setTicketShares(e.target.value)}
                           required
                         />
                       </div>
                       <div>
-                        <label className="text-xs text-slate-400">Limit / Fill Price ($)</label>
+                        <label className="text-xs text-slate-400">Actual Fill Price ($)</label>
                         <Input
                           type="number"
-                          step="0.01"
+                          step="0.0001"
                           value={ticketPrice}
                           onChange={(e) => setTicketPrice(e.target.value)}
                           required
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs text-slate-400">Fees ($)</label>
+                        <Input
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={ticketFees}
+                          onChange={(e) => setTicketFees(e.target.value)}
                         />
                       </div>
                       <div>
@@ -409,14 +474,20 @@ export function PortfolioClient({
                         <CheckSquare className="h-3.5 w-3.5" /> Manual Staged Order Ticket Preview
                       </div>
                       BUY {ticketShares || "0"} shares of <strong>{ticketSymbol || "—"}</strong>{" "}
-                      ({ticketSleeve.toUpperCase()}) at limit{" "}
-                      {formatCurrency(Number(ticketPrice) || 0)} ={" "}
+                      ({classifySleeve(ticketSymbol, ticketSleeve).toUpperCase()}) at{" "}
+                      {formatCurrency(Number(ticketPrice) || 0)} (+ {formatCurrency(Number(ticketFees) || 0)} fees) ={" "}
                       <strong>
-                        {formatCurrency((Number(ticketShares) || 0) * (Number(ticketPrice) || 0))}
+                        {formatCurrency(
+                          (Number(ticketShares) || 0) * (Number(ticketPrice) || 0) +
+                            (Number(ticketFees) || 0)
+                        )}
                       </strong>{" "}
-                      total. Place manually in your brokerage app, then save below.
+                      total. Place manually in Robinhood, then log your confirmed fill below.
                     </div>
 
+                    {ticketError && (
+                      <p className="text-xs text-rose-300">{ticketError}</p>
+                    )}
                     {ticketSaved && (
                       <p className="text-xs text-emerald-300">{ticketSaved}</p>
                     )}
@@ -445,7 +516,7 @@ export function PortfolioClient({
             </CardTitle>
             <CardDescription>
               Enter your monthly deposit to compute exact Core vs. Satellite buys that steer back
-              toward a 75% / 25% target without selling taxable winners.
+              toward your 70% Core / 30% Satellite Balanced Boost target without selling taxable winners.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">

@@ -11,15 +11,27 @@ from typing import Any
 from alert_dispatcher import AlertDispatcher, classify_market_session
 from db import SupabaseWorkerDB
 from playbooks_engine import classify_market_regime
+from redaction import redact_exc
 from scoring_engine import compute_risk_reward
+
+import logging
+
+logger = logging.getLogger(__name__)
+RESERVE_SYMBOLS = {"SGOV", "SHV", "BIL", "USFR", "TFLO"}
 
 
 class PositionMonitor:
     """Monitors open virtual sandbox trades and owner portfolio lots against live prices."""
 
-    def __init__(self, db: SupabaseWorkerDB, alert_dispatcher: AlertDispatcher) -> None:
+    def __init__(
+        self,
+        db: SupabaseWorkerDB,
+        alert_dispatcher: AlertDispatcher,
+        market_data: Any | None = None,
+    ) -> None:
         self.db = db
         self.alert_dispatcher = alert_dispatcher
+        self.market_data = market_data
 
     async def check_positions(
         self,
@@ -27,11 +39,23 @@ class PositionMonitor:
         *,
         market_session: str | None = None,
     ) -> dict[str, Any]:
-        """Evaluate open virtual_trades and portfolio_lots against latest shared_tickers prices."""
+        """Evaluate open virtual_trades and portfolio_lots against latest active prices."""
         session = market_session or classify_market_session()
         if session == "closed" and not price_overrides:
             # Never auto-close positions during weekend/overnight market closure
             return {"sandbox_alerts": [], "portfolio_lot_alerts": []}
+
+        all_tickers = await self.db.select(
+            "shared_tickers",
+            params={"select": "symbol,status,last_price,extended_price,rsi_14,ma_50,ma_200,high_52w"},
+        )
+        # C2: Identify archived symbols FIRST so Top 50 cache can NEVER reintroduce them!
+        archived_symbols = {
+            str(r["symbol"]).upper()
+            for r in all_tickers
+            if r.get("symbol") and str(r.get("status") or "active").lower() == "archived"
+        }
+        tickers = [r for r in all_tickers if str(r.get("status") or "active").lower() == "active"]
 
         prices: dict[str, float] = {}
         try:
@@ -40,17 +64,12 @@ class PositionMonitor:
                 params={"select": "symbol,last_price"},
             )
             for row in top50:
-                if row.get("symbol") and row.get("last_price") is not None:
-                    prices[str(row["symbol"]).upper()] = float(row["last_price"])
+                sym = str(row.get("symbol") or "").upper()
+                if sym and sym not in archived_symbols and row.get("last_price") is not None:
+                    prices[sym] = float(row["last_price"])
         except Exception:
             pass
 
-        all_tickers = await self.db.select(
-            "shared_tickers",
-            params={"select": "symbol,status,last_price,extended_price,rsi_14,ma_50,ma_200,high_52w"},
-        )
-        # Only monitor ACTIVE watchlist stocks (C2 & H11: never consume archived prices!)
-        tickers = [r for r in all_tickers if str(r.get("status") or "active").lower() == "active"]
         spy_row: dict[str, Any] | None = None
         for row in tickers:
             sym = str(row["symbol"]).upper()
@@ -62,6 +81,9 @@ class PositionMonitor:
                 p = row.get("last_price")
             if p is not None:
                 prices[sym] = float(p)
+        # C2: Guarantee no archived symbol price survives from any shared source
+        for arch_sym in archived_symbols:
+            prices.pop(arch_sym, None)
         if price_overrides:
             for sym, p in price_overrides.items():
                 prices[sym.upper()] = float(p)
@@ -73,7 +95,7 @@ class PositionMonitor:
             else []
         )
         sandbox_alerts = await self._check_virtual_trades(prices, session)
-        lot_alerts = await self._check_portfolio_lots(prices, session)
+        lot_alerts = await self._check_portfolio_lots(prices, session, archived_symbols)
         return {
             "regime_alert": regime_alert,
             "dip_alerts": dip_alerts,
@@ -253,18 +275,34 @@ class PositionMonitor:
         self,
         prices: dict[str, float],
         session: str,
+        archived_symbols: set[str] | None = None,
     ) -> list[dict[str, Any]]:
         # H11: Monitor BOTH open AND partial lots (partially sold lots still hold real shares!)
         all_lots = await self.db.select("portfolio_lots", params={"select": "*"})
         open_lots = [
             l for l in all_lots if str(l.get("status") or "").lower() in ("open", "partial")
         ]
+        archived = archived_symbols or set()
+        private_quotes: dict[str, float] = {}
         results: list[dict[str, Any]] = []
         for lot in open_lots:
-            if str(lot.get("sleeve") or "").lower() == "reserve":
-                continue  # H6: Reserve T-Bills (SGOV) never trigger equity stop/target alerts
             sym = str(lot["symbol"]).upper()
+            if str(lot.get("sleeve") or "").lower() == "reserve" or sym in RESERVE_SYMBOLS:
+                continue  # H6: Reserve T-Bills (SGOV/SHV/BIL) never trigger equity stop/target alerts
+            if sym in archived:
+                continue  # C2: Never trigger alerts from archived watchlist symbols
             live = prices.get(sym)
+            if live is None and self.market_data is not None:
+                # Private quote lookup for owner-only holdings without publishing to shared_tickers (H1)
+                if sym not in private_quotes:
+                    try:
+                        q = await self.market_data.fetch_quote(sym)
+                        px = q.get("last_price") if isinstance(q, dict) else None
+                        if px is not None and float(px) > 0:
+                            private_quotes[sym] = float(px)
+                    except Exception as exc:
+                        logger.warning("Private quote lookup failed for %s: %s", sym, redact_exc(exc))
+                live = private_quotes.get(sym)
             if live is None:
                 continue
 

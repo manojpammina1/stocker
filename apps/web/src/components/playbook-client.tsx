@@ -178,6 +178,7 @@ export function PlaybookClient({
   const [logBusy, setLogBusy] = useState(false);
   const [logMessage, setLogMessage] = useState<string | null>(null);
   const [fillModalOpen, setFillModalOpen] = useState(false);
+  const [fillsConfirmed, setFillsConfirmed] = useState(false);
   const [fillDate, setFillDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [draftFills, setDraftFills] = useState<
     {
@@ -275,22 +276,43 @@ export function PlaybookClient({
     [top50, recentUrgentAlerts]
   );
 
-  // Dynamic Launch Checklist always synchronized with live Balanced Boost orders
+  // Dynamic Launch Checklist always synchronized with live Balanced Boost orders (L1 & N4)
   const dynamicChecklist = useMemo(() => {
-    const coreSummary = personalPlan.coreOrders
-      .filter((c) => c.recommendedUsd > 0)
-      .map((c) => `${c.symbol} ($${c.recommendedUsd})`)
-      .join(" · ");
+    const activeCoreOrders = personalPlan.coreOrders.filter((c) => c.recommendedUsd > 0);
+    const activeCoreTotal = activeCoreOrders.reduce((s, c) => s + c.recommendedUsd, 0);
+    const activeSatTotal = satelliteOrders.reduce((s, o) => s + o.usd, 0);
+    const totalReserveOverflow = unallocatedReserveUsd + personalPlan.lockedCoreReserveUsd;
+
+    const coreSummary =
+      activeCoreOrders.length > 0
+        ? activeCoreOrders.map((c) => `${c.symbol} ($${c.recommendedUsd})`).join(" · ")
+        : `All Core ETFs wash-sale locked → parked in SGOV ($${personalPlan.lockedCoreReserveUsd})`;
     const satSummary =
       satelliteOrders.length > 0
         ? satelliteOrders.map((s) => `${s.symbol} ($${s.usd})`).join(" · ")
         : `Paused into SGOV ($${unallocatedReserveUsd})`;
+
     return ROBINHOOD_CHECKLIST.map((item) => {
-      if (item.id === "rh_month1_core" && coreSummary) {
-        return { ...item, detail: `Use Buy in Dollars: ${coreSummary}.` };
+      if (item.id === "rh_month1_core") {
+        return {
+          ...item,
+          title: `2. Buy Growth Core ($${activeCoreTotal}) — Month-End Window (3:30–3:50 PM ET)`,
+          detail: `Use Buy in Dollars: ${coreSummary}.`,
+        };
       }
       if (item.id === "rh_month1_sats") {
-        return { ...item, detail: `Use Buy in Dollars: ${satSummary}.` };
+        return {
+          ...item,
+          title: `3. Buy Top ${satelliteOrders.length || satCount} Concentrated Satellites ($${activeSatTotal}) — 3:30–3:50 PM ET (or ≤ VWAP)`,
+          detail: `Use Buy in Dollars: ${satSummary}.`,
+        };
+      }
+      if (item.id === "rh_sgov_park" && totalReserveOverflow > 0) {
+        return {
+          ...item,
+          title: `4. Park Remaining Cash + $${totalReserveOverflow} Overflow in SGOV (0–3M U.S. T-Bills)`,
+          detail: `Includes $${totalReserveOverflow} routed from this month's $${monthlyBudget} budget to respect 15% cap / wash-sale / regime guardrails.`,
+        };
       }
       if (item.id === "rh_log_stocker") {
         return {
@@ -302,11 +324,20 @@ export function PlaybookClient({
       }
       return item;
     });
-  }, [personalPlan.coreOrders, satelliteOrders, unallocatedReserveUsd]);
+  }, [
+    personalPlan.coreOrders,
+    personalPlan.lockedCoreReserveUsd,
+    satelliteOrders,
+    satCount,
+    unallocatedReserveUsd,
+    monthlyBudget,
+  ]);
 
   function openConfirmFillsModal() {
     const today = new Date().toISOString().slice(0, 10);
     setFillDate(today);
+    setFillsConfirmed(false);
+    const reserveTotal = unallocatedReserveUsd + personalPlan.lockedCoreReserveUsd;
     const rows: {
       symbol: string;
       sleeve: "core" | "satellite" | "reserve";
@@ -320,8 +351,8 @@ export function PlaybookClient({
         .map((c) => ({
           symbol: c.symbol,
           sleeve: "core" as const,
-          shares: (c.recommendedUsd / c.price).toFixed(6),
-          price: c.price.toFixed(2),
+          shares: (c.recommendedUsd / c.price).toFixed(8),
+          price: c.price.toFixed(4),
           fees: "0.00",
           included: true,
         })),
@@ -330,8 +361,8 @@ export function PlaybookClient({
         .map((s) => ({
           symbol: s.symbol.toUpperCase(),
           sleeve: "satellite" as const,
-          shares: (s.usd / Number(s.last_price)).toFixed(6),
-          price: Number(s.last_price).toFixed(2),
+          shares: (s.usd / Number(s.last_price)).toFixed(8),
+          price: Number(s.last_price).toFixed(4),
           fees: "0.00",
           included: true,
         })),
@@ -339,12 +370,12 @@ export function PlaybookClient({
         symbol: "SGOV",
         sleeve: "reserve",
         shares: (
-          (unallocatedReserveUsd > 0 ? unallocatedReserveUsd : 1625) /
+          (reserveTotal > 0 ? reserveTotal : 1625) /
           (livePrices.SGOV || 100.37)
-        ).toFixed(6),
-        price: (livePrices.SGOV || 100.37).toFixed(2),
+        ).toFixed(8),
+        price: (livePrices.SGOV || 100.37).toFixed(4),
         fees: "0.00",
-        included: unallocatedReserveUsd > 0,
+        included: reserveTotal > 0,
       },
     ];
     setDraftFills(rows);
@@ -353,21 +384,33 @@ export function PlaybookClient({
 
   async function submitConfirmedFills(e: React.FormEvent) {
     e.preventDefault();
-    if (!isOwner) return;
+    if (!isOwner || !fillsConfirmed) return;
     setLogBusy(true);
     setLogMessage(null);
 
+    // C3: Order-independent deterministic externalRef (independent of checkbox ordering)
+    const refCounts = new Map<string, number>();
     const activeRows = draftFills
       .filter((r) => r.included)
-      .map((r, idx) => ({
-        symbol: r.symbol.trim().toUpperCase(),
-        sleeve: r.sleeve,
-        purchaseDate: fillDate,
-        shares: Number(r.shares),
-        price: Number(r.price),
-        fees: Math.max(0, Number(r.fees) || 0),
-        externalRef: `manual:${fillDate}:${r.symbol.trim().toUpperCase()}:${idx}`,
-      }))
+      .map((r) => {
+        const sym = r.symbol.trim().toUpperCase();
+        const shares = Number(Number(r.shares).toFixed(8));
+        const price = Number(Number(r.price).toFixed(4));
+        const fees = Number(Math.max(0, Number(r.fees) || 0).toFixed(4));
+        const baseRef = `manual:${fillDate}:${sym}:${shares.toFixed(8)}:${price.toFixed(4)}:${fees.toFixed(2)}`;
+        const count = refCounts.get(baseRef) ?? 0;
+        refCounts.set(baseRef, count + 1);
+        const externalRef = count === 0 ? baseRef : `${baseRef}#${count}`;
+        return {
+          symbol: sym,
+          sleeve: r.sleeve,
+          purchaseDate: fillDate,
+          shares,
+          price,
+          fees,
+          externalRef,
+        };
+      })
       .filter((r) => r.symbol && r.shares > 0 && r.price > 0);
 
     if (activeRows.length === 0) {
@@ -691,6 +734,14 @@ export function PlaybookClient({
                     </div>
                   </div>
                 ))}
+
+                {personalPlan.lockedCoreReserveUsd > 0 && (
+                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                    All Core ETFs are under 30-day Wash-Sale Lock —{" "}
+                    {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in SGOV
+                    Reserve until lock clears.
+                  </div>
+                )}
 
                 {/* Month 1 Idle Cash Park in SGOV (Basic Robinhood earns 0% idle!) */}
                 <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3">
@@ -1248,10 +1299,10 @@ export function PlaybookClient({
                       <span className="text-[10px] font-normal text-slate-400">({row.sleeve})</span>
                     </label>
                     <div className="col-span-3">
-                      <div className="text-[10px] text-slate-500">Filled Shares</div>
+                      <div className="text-[10px] text-slate-500">Filled Shares (8-dec)</div>
                       <Input
                         type="number"
-                        step="0.000001"
+                        step="0.00000001"
                         min="0"
                         value={row.shares}
                         disabled={!row.included}
@@ -1305,6 +1356,19 @@ export function PlaybookClient({
                 ))}
               </div>
 
+              <label className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={fillsConfirmed}
+                  onChange={(e) => setFillsConfirmed(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-emerald-500"
+                />
+                <span>
+                  I confirm I manually executed these orders in Robinhood and verified the actual
+                  filled shares, fill prices, and fees above (not pre-filled estimates).
+                </span>
+              </label>
+
               <div className="flex items-center justify-end gap-2 pt-2">
                 <Button
                   type="button"
@@ -1314,7 +1378,7 @@ export function PlaybookClient({
                 >
                   Cancel
                 </Button>
-                <Button type="submit" size="sm" disabled={logBusy}>
+                <Button type="submit" size="sm" disabled={logBusy || !fillsConfirmed}>
                   {logBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
                   Save Confirmed Fills
                 </Button>

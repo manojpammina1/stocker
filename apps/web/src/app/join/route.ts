@@ -54,8 +54,20 @@ export async function GET(request: Request) {
     .maybeSingle();
 
   if (!profileRow || profileRow.role !== "friend") {
-    await supabase.auth.signOut();
-    return NextResponse.redirect(`${origin}/login?error=invalid_friend_role`);
+    try {
+      await supabase.auth.signOut();
+    } catch {
+      // H3: Always clear session cookies even if upstream signOut fails
+    }
+    const resp = NextResponse.redirect(`${origin}/login?error=invalid_friend_role`);
+    const cookieHeader = request.headers.get("cookie") || "";
+    for (const part of cookieHeader.split(";")) {
+      const name = part.split("=")[0]?.trim();
+      if (name && name.startsWith("sb-")) {
+        resp.cookies.set(name, "", { path: "/", maxAge: 0 });
+      }
+    }
+    return resp;
   }
 
   return NextResponse.redirect(`${origin}/playbook`);

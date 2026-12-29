@@ -29,7 +29,7 @@ export default async function SandboxPage() {
           .from("virtual_trades")
           .select("*")
           .order("opened_at", { ascending: false }),
-        supabase.from("shared_tickers").select("symbol, last_price").eq("status", "active"),
+        supabase.from("shared_tickers").select("symbol, status, last_price"),
         supabase.from("seasonal_top50_picks").select("symbol, last_price, return_1y_pct"),
         supabase.rpc("get_public_display_names"),
       ]);
@@ -44,25 +44,39 @@ export default async function SandboxPage() {
           email: "",
         },
       }));
+      const watchRows =
+        (tickersRes.data as { symbol: string; status: string; last_price: number | null }[] | null) ??
+        [];
+      const archivedSymbols = new Set(
+        watchRows
+          .filter((r) => String(r.status || "").toLowerCase() === "archived")
+          .map((r) => r.symbol.toUpperCase())
+      );
+
       for (const row of top50Res.data ?? []) {
-        if (row.symbol && row.last_price != null) {
-          prices[row.symbol] = Number(row.last_price);
-          if (row.symbol === "QQQ") {
+        const sym = row.symbol?.toUpperCase();
+        if (sym && !archivedSymbols.has(sym) && row.last_price != null) {
+          prices[sym] = Number(row.last_price);
+          if (sym === "QQQ") {
             qqqLivePrice = Number(row.last_price);
             if (row.return_1y_pct != null) qqqReturn1yPct = Number(row.return_1y_pct);
           }
-          if (row.symbol === "SPY") {
+          if (sym === "SPY") {
             spyLivePrice = Number(row.last_price);
             if (row.return_1y_pct != null) spyReturn1yPct = Number(row.return_1y_pct);
           }
         }
       }
-      for (const row of tickersRes.data ?? []) {
-        if (row.symbol && row.last_price != null) {
-          prices[row.symbol] = Number(row.last_price);
-          if (row.symbol === "SPY") spyLivePrice = Number(row.last_price);
-          if (row.symbol === "QQQ") qqqLivePrice = Number(row.last_price);
+      for (const row of watchRows) {
+        const sym = row.symbol?.toUpperCase();
+        if (sym && String(row.status || "").toLowerCase() === "active" && row.last_price != null) {
+          prices[sym] = Number(row.last_price);
+          if (sym === "SPY") spyLivePrice = Number(row.last_price);
+          if (sym === "QQQ") qqqLivePrice = Number(row.last_price);
         }
+      }
+      for (const archSym of archivedSymbols) {
+        delete prices[archSym];
       }
     }
   }

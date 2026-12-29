@@ -11,21 +11,29 @@ import { Input } from "@/components/ui/input";
 
 interface ValidationLogClientProps {
   initialLogs: ValidationLogRow[];
+  totalCount90d?: number;
   previewMode: boolean;
 }
 
-export function ValidationLogClient({ initialLogs, previewMode }: ValidationLogClientProps) {
+export function ValidationLogClient({
+  initialLogs,
+  totalCount90d,
+  previewMode,
+}: ValidationLogClientProps) {
   const [logs, setLogs] = useState<ValidationLogRow[]>(initialLogs);
   const [sessionFilter, setSessionFilter] = useState<string>("all");
   const [notesDraft, setNotesDraft] = useState<Record<string, string>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const filtered = logs.filter((row) =>
     sessionFilter === "all" ? true : row.market_session === sessionFilter
   );
 
   const verifiedCount = logs.filter((l) => l.accuracy_verified).length;
+  const displayTotal90d = totalCount90d ?? logs.length;
 
   async function toggleVerified(row: ValidationLogRow) {
+    setActionError(null);
     const prevVal = row.accuracy_verified;
     const nextVal = !prevVal;
     setLogs((prev) =>
@@ -35,22 +43,36 @@ export function ValidationLogClient({ initialLogs, previewMode }: ValidationLogC
     );
     if (previewMode) return;
     const supabase = createBrowserSupabaseClient();
-    if (supabase) {
-      const { error } = await supabase
-        .from("validation_log")
-        .update({ accuracy_verified: nextVal })
-        .eq("id", row.id);
-      if (error) {
-        setLogs((prev) =>
-          prev.map((item) =>
-            item.id === row.id ? { ...item, accuracy_verified: prevVal } : item
-          )
-        );
-      }
+    if (!supabase) {
+      setActionError("Supabase client unavailable — change reverted.");
+      setLogs((prev) =>
+        prev.map((item) =>
+          item.id === row.id ? { ...item, accuracy_verified: prevVal } : item
+        )
+      );
+      return;
+    }
+    const { data, error } = await supabase
+      .from("validation_log")
+      .update({ accuracy_verified: nextVal })
+      .eq("id", row.id)
+      .select("id");
+    if (error || !data || data.length === 0) {
+      setActionError(
+        error
+          ? `Could not update verification status: ${error.message}`
+          : "Update was not applied (row not found or insufficient permissions)."
+      );
+      setLogs((prev) =>
+        prev.map((item) =>
+          item.id === row.id ? { ...item, accuracy_verified: prevVal } : item
+        )
+      );
     }
   }
 
   async function saveNote(row: ValidationLogRow) {
+    setActionError(null);
     const prevText = row.expected_vs_actual;
     const text = (notesDraft[row.id] ?? row.expected_vs_actual ?? "").trim();
     setLogs((prev) =>
@@ -60,28 +82,49 @@ export function ValidationLogClient({ initialLogs, previewMode }: ValidationLogC
     );
     if (previewMode) return;
     const supabase = createBrowserSupabaseClient();
-    if (supabase) {
-      const { error } = await supabase
-        .from("validation_log")
-        .update({ expected_vs_actual: text })
-        .eq("id", row.id);
-      if (error) {
-        setLogs((prev) =>
-          prev.map((item) =>
-            item.id === row.id ? { ...item, expected_vs_actual: prevText } : item
-          )
-        );
-      }
+    if (!supabase) {
+      setActionError("Supabase client unavailable — note reverted.");
+      setLogs((prev) =>
+        prev.map((item) =>
+          item.id === row.id ? { ...item, expected_vs_actual: prevText } : item
+        )
+      );
+      return;
+    }
+    const { data, error } = await supabase
+      .from("validation_log")
+      .update({ expected_vs_actual: text })
+      .eq("id", row.id)
+      .select("id");
+    if (error || !data || data.length === 0) {
+      setActionError(
+        error
+          ? `Could not save audit note: ${error.message}`
+          : "Note update was not applied (row not found or insufficient permissions)."
+      );
+      setLogs((prev) =>
+        prev.map((item) =>
+          item.id === row.id ? { ...item, expected_vs_actual: prevText } : item
+        )
+      );
     }
   }
 
   return (
     <div className="space-y-6">
+      {actionError && (
+        <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          {actionError}
+        </div>
+      )}
       <div className="grid gap-4 sm:grid-cols-3">
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Total 90-Day Events</CardDescription>
-            <CardTitle className="text-2xl">{logs.length}</CardTitle>
+            <CardDescription>
+              Total 90-Day Events
+              {displayTotal90d > logs.length ? ` (showing latest ${logs.length})` : ""}
+            </CardDescription>
+            <CardTitle className="text-2xl">{displayTotal90d}</CardTitle>
           </CardHeader>
         </Card>
         <Card>

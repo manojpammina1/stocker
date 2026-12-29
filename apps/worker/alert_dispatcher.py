@@ -6,6 +6,7 @@ and recording EVERY fired event in PostgreSQL `validation_log`.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import date, datetime, timezone
@@ -81,29 +82,55 @@ class AlertDispatcher:
         self._http = http_client
         self._sent_keys: set[str] = set()
         self._dedupe_hydrated: bool = False
+        self._inflight_locks: dict[str, asyncio.Lock] = {}
+        self._channel_delivery_cache: dict[str, dict[str, Any]] = {}
+
+    @staticmethod
+    def _iso_to_et_date(raw: Any) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return ""
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(ET_TZ).date().isoformat()
+        except ValueError:
+            return text[:10]
 
     def has_sent(self, dedupe_key: str) -> bool:
         return dedupe_key in self._sent_keys
 
     def reset_dedupe_cache(self) -> None:
         self._sent_keys.clear()
+        self._channel_delivery_cache.clear()
         self._dedupe_hydrated = True
 
-    async def _is_already_sent_in_db(self, dedupe_key: str) -> bool:
-        """Check durable alert_outbox first (unbounded history), falling back to validation_log."""
+    async def _get_outbox_row(self, dedupe_key: str) -> dict[str, Any] | None:
         try:
             outbox = await self.db.select(
                 "alert_outbox",
-                params={"select": "dedupe_key,status", "dedupe_key": f"eq.{dedupe_key}"},
+                params={
+                    "select": "dedupe_key,status,channels_delivered",
+                    "dedupe_key": f"eq.{dedupe_key}",
+                },
             )
-            if any(
-                str(r.get("dedupe_key")) == dedupe_key and str(r.get("status")) == "sent"
-                for r in outbox
-            ):
-                self._sent_keys.add(dedupe_key)
-                return True
+            for r in outbox:
+                if str(r.get("dedupe_key")) == dedupe_key:
+                    return r
         except Exception:
             pass
+        return None
+
+    async def _is_already_sent_in_db(self, dedupe_key: str) -> bool:
+        """Check durable alert_outbox first (unbounded history), falling back to validation_log."""
+        outbox_row = await self._get_outbox_row(dedupe_key)
+        if outbox_row is not None:
+            if isinstance(outbox_row.get("channels_delivered"), dict):
+                self._channel_delivery_cache[dedupe_key] = dict(outbox_row["channels_delivered"])
+            if str(outbox_row.get("status")) == "sent":
+                self._sent_keys.add(dedupe_key)
+                return True
 
         # Hydrate recent validation_log entries once if not yet hydrated
         if not self._dedupe_hydrated:
@@ -122,13 +149,13 @@ class AlertDispatcher:
         return dedupe_key in self._sent_keys
 
     async def count_sent_today(self, event_type: str, trading_date_et: str | None = None) -> int:
-        """Persistent Eastern-Time daily alert quota counter (Fixes H12 across 30m polls & restarts)."""
+        """Persistent Eastern-Time daily alert quota counter (Fixes H12 & N5 across 30m polls & restarts)."""
         day = trading_date_et or datetime.now(ET_TZ).date().isoformat()
         try:
             rows = await self.db.select(
                 "alert_outbox",
                 params={
-                    "select": "dedupe_key,status",
+                    "select": "dedupe_key,status,event_type,trading_date_et",
                     "event_type": f"eq.{event_type}",
                     "trading_date_et": f"eq.{day}",
                 },
@@ -136,15 +163,15 @@ class AlertDispatcher:
             sent_rows = [
                 r
                 for r in rows
-                if str(r.get("event_type")) == event_type
-                and str(r.get("trading_date_et") or "")[:10] == day
-                and str(r.get("status")) == "sent"
+                if str(r.get("status")) == "sent"
+                and (r.get("event_type") is None or str(r.get("event_type")) == event_type)
+                and (r.get("trading_date_et") is None or str(r.get("trading_date_et"))[:10] == day)
             ]
             if sent_rows:
                 return len(sent_rows)
         except Exception:
             pass
-        # Fallback to validation_log when alert_outbox is empty/mocked in unit tests
+        # Fallback to validation_log converting timestamps to America/New_York date (never UTC slice!)
         try:
             vrows = await self.db.select(
                 "validation_log",
@@ -153,7 +180,8 @@ class AlertDispatcher:
             return sum(
                 1
                 for r in vrows
-                if str(r.get("event_time") or "")[:10] == day
+                if (r.get("event_type") is None or str(r.get("event_type")) == event_type)
+                and self._iso_to_et_date(r.get("event_time")) == day
             )
         except Exception:
             return 0
@@ -255,96 +283,190 @@ class AlertDispatcher:
         details: dict[str, Any],
         owner_only: bool = False,
         trading_date_et: str | None = None,
+        daily_limit: int | None = None,
     ) -> dict[str, Any]:
-        """Deliver alert via durable outbox; never drops failed deliveries or repeats sent ones."""
-        if dedupe_key in self._sent_keys or await self._is_already_sent_in_db(dedupe_key):
-            return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
+        """Deliver alert via atomic claim-before-send outbox with per-channel partial retry safety."""
+        lock = self._inflight_locks.setdefault(dedupe_key, asyncio.Lock())
+        async with lock:
+            if dedupe_key in self._sent_keys:
+                return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
 
-        et_day = trading_date_et or datetime.now(ET_TZ).date().isoformat()
-        channels_configured = bool(
-            self.settings.discord_webhook_url
-            or (self.settings.resend_api_key and self.settings.alert_email_to)
-            or self.settings.vapid_private_key
-        )
+            et_day = trading_date_et or datetime.now(ET_TZ).date().isoformat()
+            discord_cfg = bool(self.settings.discord_webhook_url)
+            resend_cfg = bool(self.settings.resend_api_key and self.settings.alert_email_to)
+            push_cfg = bool(self.settings.vapid_private_key)
+            channels_configured = discord_cfg or resend_cfg or push_cfg
+            db_configured = bool(getattr(self.db, "configured", False))
 
-        discord_ok = await self._send_discord(title, body)
-        resend_ok = await self._send_resend_email(title, body)
-        push_count = await self._send_web_push(title, body, owner_only=owner_only)
+            prior_channels: dict[str, Any] = dict(self._channel_delivery_cache.get(dedupe_key) or {})
+            claimed_via_rpc = False
 
-        any_delivered = bool(discord_ok or resend_ok or push_count > 0)
-        delivery_failed = channels_configured and not any_delivered
+            if db_configured and hasattr(self.db, "rpc"):
+                try:
+                    claim = await self.db.rpc(
+                        "claim_alert_outbox",
+                        {
+                            "p_dedupe_key": dedupe_key,
+                            "p_event_type": event_type,
+                            "p_symbol": symbol,
+                            "p_trading_date_et": et_day,
+                            "p_daily_limit": daily_limit,
+                        },
+                    )
+                    if isinstance(claim, dict):
+                        claimed_via_rpc = True
+                        if isinstance(claim.get("channels_delivered"), dict):
+                            prior_channels = dict(claim["channels_delivered"])
+                        if not claim.get("claimed"):
+                            reason = str(claim.get("reason") or "already_sent")
+                            if reason == "already_sent":
+                                self._sent_keys.add(dedupe_key)
+                                return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
+                            if reason == "daily_quota_reached":
+                                return {
+                                    "dispatched": False,
+                                    "deduplicated": False,
+                                    "quota_exceeded": True,
+                                    "dedupe_key": dedupe_key,
+                                }
+                            return {
+                                "dispatched": False,
+                                "deduplicated": True,
+                                "in_flight": True,
+                                "dedupe_key": dedupe_key,
+                            }
+                except Exception as exc:
+                    logger.warning("claim_alert_outbox RPC fallback for %s: %s", dedupe_key, redact_exc(exc))
 
-        # Record durable state in alert_outbox (failed stays retryable; sent is permanently deduplicated!)
-        try:
-            await self.db.insert(
-                "alert_outbox",
-                {
+            if not claimed_via_rpc:
+                if await self._is_already_sent_in_db(dedupe_key):
+                    return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
+                prior_channels = dict(self._channel_delivery_cache.get(dedupe_key) or prior_channels)
+                if daily_limit is not None:
+                    if await self.count_sent_today(event_type, et_day) >= daily_limit:
+                        return {
+                            "dispatched": False,
+                            "deduplicated": False,
+                            "quota_exceeded": True,
+                            "dedupe_key": dedupe_key,
+                        }
+
+            # Live production guard: never silently mark an alert sent when 0 channels are configured
+            if db_configured and not channels_configured:
+                try:
+                    await self.db.insert(
+                        "alert_outbox",
+                        {
+                            "dedupe_key": dedupe_key,
+                            "event_type": event_type,
+                            "symbol": symbol,
+                            "trading_date_et": et_day,
+                            "status": "failed",
+                            "channels_delivered": {},
+                            "last_error": "No alert delivery channels configured",
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                        upsert=True,
+                        on_conflict="dedupe_key",
+                    )
+                except Exception:
+                    pass
+                return {
+                    "dispatched": False,
+                    "deduplicated": False,
+                    "delivery_failed": True,
                     "dedupe_key": dedupe_key,
-                    "event_type": event_type,
-                    "symbol": symbol,
-                    "trading_date_et": et_day,
-                    "status": "failed" if delivery_failed else "sent",
-                    "channels_delivered": {
-                        "discord": discord_ok,
-                        "resend": resend_ok,
-                        "web_push_count": push_count,
-                    },
-                    "last_error": "All configured alert channels failed" if delivery_failed else None,
-                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                },
-                upsert=True,
-                on_conflict="dedupe_key",
-            )
-        except Exception as exc:
-            logger.warning("Could not write alert_outbox for %s: %s", dedupe_key, redact_exc(exc))
+                    "reason": "no_channels_configured",
+                }
 
-        if delivery_failed:
-            return {
-                "dispatched": False,
-                "deduplicated": False,
-                "delivery_failed": True,
-                "dedupe_key": dedupe_key,
-                "channels": {
-                    "discord": discord_ok,
-                    "resend": resend_ok,
-                    "web_push_count": push_count,
-                },
-            }
+            # Only invoke channels that have not yet succeeded for this dedupe_key (prevents duplicate email on Discord retry!)
+            discord_ok = bool(prior_channels.get("discord"))
+            if discord_cfg and not discord_ok:
+                discord_ok = await self._send_discord(title, body)
 
-        self._sent_keys.add(dedupe_key)
+            resend_ok = bool(prior_channels.get("resend"))
+            if resend_cfg and not resend_ok:
+                resend_ok = await self._send_resend_email(title, body)
 
-        log_row = {
-            "event_time": datetime.now(timezone.utc).isoformat(),
-            "market_session": market_session,
-            "symbol": symbol,
-            "event_type": event_type,
-            "trigger_source": trigger_source,
-            "details": {
-                **details,
-                "dedupe_key": dedupe_key,
-                "owner_only": owner_only,
-                "channels": {
-                    "discord": discord_ok,
-                    "resend": resend_ok,
-                    "web_push_count": push_count,
-                },
-            },
-            "expected_vs_actual": None,
-            "accuracy_verified": False,
-        }
-        await self.db.insert("validation_log", log_row)
+            push_count = int(prior_channels.get("web_push_count") or 0)
+            if push_cfg and push_count == 0:
+                push_count = await self._send_web_push(title, body, owner_only=owner_only)
 
-        return {
-            "dispatched": True,
-            "deduplicated": False,
-            "dedupe_key": dedupe_key,
-            "channels": {
+            merged_channels = {
                 "discord": discord_ok,
                 "resend": resend_ok,
                 "web_push_count": push_count,
-            },
-            "validation_log": log_row,
-        }
+            }
+            self._channel_delivery_cache[dedupe_key] = merged_channels
+
+            failed_channels: list[str] = []
+            if discord_cfg and not discord_ok:
+                failed_channels.append("discord")
+            if resend_cfg and not resend_ok:
+                failed_channels.append("resend")
+            if push_cfg and not (discord_cfg or resend_cfg) and push_count == 0:
+                failed_channels.append("web_push")
+
+            delivery_failed = channels_configured and len(failed_channels) > 0
+
+            # Record durable state in alert_outbox (failed stays retryable without resending succeeded channels!)
+            try:
+                await self.db.insert(
+                    "alert_outbox",
+                    {
+                        "dedupe_key": dedupe_key,
+                        "event_type": event_type,
+                        "symbol": symbol,
+                        "trading_date_et": et_day,
+                        "status": "failed" if delivery_failed else "sent",
+                        "channels_delivered": merged_channels,
+                        "last_error": (
+                            f"Failed channels: {', '.join(failed_channels)}" if delivery_failed else None
+                        ),
+                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                    upsert=True,
+                    on_conflict="dedupe_key",
+                )
+            except Exception as exc:
+                logger.warning("Could not write alert_outbox for %s: %s", dedupe_key, redact_exc(exc))
+
+            if delivery_failed:
+                return {
+                    "dispatched": False,
+                    "deduplicated": False,
+                    "delivery_failed": True,
+                    "failed_channels": failed_channels,
+                    "dedupe_key": dedupe_key,
+                    "channels": merged_channels,
+                }
+
+            self._sent_keys.add(dedupe_key)
+
+            log_row = {
+                "event_time": datetime.now(timezone.utc).isoformat(),
+                "market_session": market_session,
+                "symbol": symbol,
+                "event_type": event_type,
+                "trigger_source": trigger_source,
+                "details": {
+                    **details,
+                    "dedupe_key": dedupe_key,
+                    "owner_only": owner_only,
+                    "channels": merged_channels,
+                },
+                "expected_vs_actual": None,
+                "accuracy_verified": False,
+            }
+            await self.db.insert("validation_log", log_row)
+
+            return {
+                "dispatched": True,
+                "deduplicated": False,
+                "dedupe_key": dedupe_key,
+                "channels": merged_channels,
+                "validation_log": log_row,
+            }
 
     async def evaluate_urgent_risk_news(
         self,

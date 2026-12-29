@@ -15,6 +15,7 @@ import httpx
 from pydantic import BaseModel, Field
 
 from config import WorkerSettings
+from redaction import redact_exc
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +121,7 @@ class GeminiFlashLiteClient:
             validated = BeginnerCard.model_validate(raw)
             return validated.model_dump()
         except Exception as exc:  # pragma: no cover - defensive fallback
-            logger.warning("Gemini beginner_card fallback for %s: %s", symbol, exc)
+            logger.warning("Gemini beginner_card fallback for %s: %s", symbol, redact_exc(exc))
             return self._fallback_beginner_card(symbol, company_name, sec_url)
 
     async def triage_news_headline(
@@ -149,7 +150,7 @@ class GeminiFlashLiteClient:
             validated = NewsTriageResult.model_validate(raw)
             return validated.model_dump()
         except Exception as exc:
-            logger.warning("Gemini news triage fallback for %s: %s", symbol, exc)
+            logger.warning("Gemini news triage fallback for %s: %s", symbol, redact_exc(exc))
             return self._deterministic_keyword_fallback(headline)
 
     async def triage_market_radar_headline(
@@ -186,7 +187,7 @@ class GeminiFlashLiteClient:
                 data["symbol"] = sym if sym.replace(".", "").replace("-", "").isalnum() and len(sym) <= 8 else None
             return data
         except Exception as exc:
-            logger.warning("Gemini market radar fallback: %s", exc)
+            logger.warning("Gemini market radar fallback: %s", redact_exc(exc))
             return self._deterministic_radar_fallback(headline)
 
     @staticmethod

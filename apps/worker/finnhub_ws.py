@@ -142,11 +142,11 @@ class FinnhubWebSocketClient:
                 continue
             sym = item.get("s")
             raw_price = item.get("p")
-            if not isinstance(sym, str) or not sym.strip() or raw_price is None:
+            if not isinstance(sym, str) or not sym.strip() or raw_price is None or isinstance(raw_price, bool):
                 continue
             try:
                 price = float(raw_price)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if not math.isfinite(price) or price <= 0:
                 continue

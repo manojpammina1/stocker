@@ -189,18 +189,20 @@ def compute_traffic_lights(
 
 
 def compute_tax_timer(purchase_date: date, as_of: date | None = None) -> dict[str, Any]:
-    """IRS-accurate long-term capital gains holding clock (leap-year safe).
+    """IRS-accurate long-term capital gains holding clock (leap-year safe, SQL/JS parity).
 
     IRS Pub 550 requires holding MORE than 1 full calendar year (strictly after the
-    1-year calendar anniversary; e.g. Mar 1, 2027 -> eligible Mar 2, 2028).
+    1-year calendar anniversary: e.g. Mar 1, 2027 -> eligible Mar 2, 2028;
+    Feb 29, 2028 -> anniversary Feb 28, 2029 -> eligible Mar 1, 2029, matching
+    PostgreSQL `(purchase_date + INTERVAL '1 year')::date`).
     """
     reference = as_of or date.today()
     days_held = max(0, (reference - purchase_date).days)
-    # 1-year calendar anniversary (Feb 29 -> Mar 1 in non-leap years)
+    # 1-year calendar anniversary (Feb 29 -> Feb 28 in non-leap years so Mar 1 is long-term)
     try:
         anniversary = date(purchase_date.year + 1, purchase_date.month, purchase_date.day)
     except ValueError:
-        anniversary = date(purchase_date.year + 1, 3, 1)
+        anniversary = date(purchase_date.year + 1, 2, 28)
     eligible_date = anniversary + timedelta(days=1)
     is_long_term = reference >= eligible_date
     days_remaining = 0 if is_long_term else max(1, (eligible_date - reference).days)

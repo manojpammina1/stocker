@@ -510,27 +510,35 @@ export function DiscoverClient({
                                   {monthData.win_rate.toFixed(0)}% win rate
                                 </div>
                               </div>
+                            ) : pick.expected_90d_return_pct == null ? (
+                              <div className="text-[11px] text-slate-400">
+                                Insufficient 90d history (&lt;68 sessions)
+                              </div>
                             ) : (
                               <div className="space-y-0.5">
                                 <div className="text-xs font-semibold">
                                   <span
                                     className={
-                                      (pick.expected_90d_return_pct ?? 0) >= 0
+                                      pick.expected_90d_return_pct >= 0
                                         ? "text-emerald-400"
                                         : "text-rose-400"
                                     }
                                   >
-                                    Est: ${(100 * (1 + (pick.expected_90d_return_pct ?? 0) / 100)).toFixed(0)} (
+                                    Est: ${(100 * (1 + pick.expected_90d_return_pct / 100)).toFixed(0)} (
                                     {formatPercent(pick.expected_90d_return_pct)})
                                   </span>
                                 </div>
                                 <div className="text-[11px] text-rose-300/90">
-                                  Worst 90d: ${(100 * (1 + (pick.stress_worst_90d_pct ?? -15) / 100)).toFixed(0)} (
-                                  {formatPercent(pick.stress_worst_90d_pct)})
+                                  Worst 90d:{" "}
+                                  {pick.stress_worst_90d_pct != null
+                                    ? `$${(100 * (1 + pick.stress_worst_90d_pct / 100)).toFixed(0)} (${formatPercent(pick.stress_worst_90d_pct)})`
+                                    : "N/A"}
                                 </div>
                                 <div className="text-[10px] text-slate-500">
-                                  {(pick.stress_win_rate_90d ?? 50).toFixed(0)}% 90d win · Est cost $
-                                  {(pick.factor_scores?.est_cost_100_usd ?? 0.12).toFixed(2)}
+                                  {pick.stress_win_rate_90d != null
+                                    ? `${pick.stress_win_rate_90d.toFixed(0)}% 90d win`
+                                    : "N/A win"}{" "}
+                                  · Est cost ${(pick.factor_scores?.est_cost_100_usd ?? 0.12).toFixed(2)}
                                 </div>
                               </div>
                             )}

@@ -24,6 +24,7 @@ export function classifySleeve(symbol: string, explicitSleeve?: string | null): 
 
 export interface ParsedRobinhoodRow {
   externalRef: string;
+  legacyRef?: string;
   activityDate: string; // YYYY-MM-DD
   symbol: string;
   action: "buy" | "sell" | "dividend";
@@ -85,6 +86,7 @@ export interface PersonalizedPlanSummary {
   satPct: number;
   recommendedCoreUsd: number;
   recommendedSatUsd: number;
+  lockedCoreReserveUsd: number; // Core dollars routed to SGOV when ALL Core ETFs are wash-sale locked
   coreOrders: PersonalizedCoreOrder[];
   overweightSymbols: { symbol: string; pct: number; marketValue: number }[];
   washSaleLocked: { symbol: string; clearDate: string }[];
@@ -104,9 +106,9 @@ export interface PersonalizedPlanSummary {
 
 /**
  * Full RFC-4180 record-aware CSV parser (supports quoted multiline descriptions & escaped quotes).
- * Fixes Audit Finding H8.
+ * Fixes Audit Finding H8: explicitly flags unclosed quoted fields instead of silently truncating.
  */
-function parseCsvRecords(csvText: string): string[][] {
+function parseCsvRecords(csvText: string): { records: string[][]; unclosedQuote: boolean } {
   const text = csvText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const records: string[][] = [];
   let row: string[] = [];
@@ -146,17 +148,33 @@ function parseCsvRecords(csvText: string): string[][] {
   if (row.some((c) => c.length > 0)) {
     records.push(row);
   }
-  return records;
+  return { records, unclosedQuote: inQuotes };
 }
 
-function parseMoney(raw: string): number {
-  if (!raw) return 0;
-  const trimmed = raw.trim();
-  const isNeg = (trimmed.startsWith("(") && trimmed.endsWith(")")) || trimmed.startsWith("-");
+/**
+ * Strict decimal / accounting currency parser (Fixes Audit Finding N2).
+ * Rejects scientific notation (e.g. "1e-8" -> NEVER mangled into 100,000,000!) and malformed values.
+ */
+function parseMoneyStrict(raw: string): { value: number; valid: boolean } {
+  const trimmed = (raw || "").trim();
+  if (!trimmed || trimmed === "-" || trimmed === "—" || trimmed === "--") {
+    return { value: 0, valid: true };
+  }
+  const accountingRe =
+    /^(?:\(\s*\$?\s*\d[\d,]*(?:\.\d+)?\s*\)|[+-]?\s*\$?\s*\d[\d,]*(?:\.\d+)?|\$\s*[+-]?\s*\d[\d,]*(?:\.\d+)?)$/;
+  if (!accountingRe.test(trimmed)) {
+    return { value: 0, valid: false };
+  }
+  const isNeg =
+    (trimmed.startsWith("(") && trimmed.endsWith(")")) ||
+    trimmed.startsWith("-") ||
+    /^\$\s*-/.test(trimmed);
   const cleaned = trimmed.replace(/[$,()+\-\s]/g, "");
   const num = Number(cleaned);
-  if (!Number.isFinite(num)) return 0;
-  return isNeg ? -Math.abs(num) : num;
+  if (!Number.isFinite(num)) {
+    return { value: 0, valid: false };
+  }
+  return { value: isNeg ? -Math.abs(num) : num, valid: true };
 }
 
 /** Strict calendar date validation (rejects invalid dates like 2026-02-30!). */
@@ -208,7 +226,16 @@ const CASH_TRANSFER_CODES = new Set(["ACH", "RTP", "WIRE", "XFER", "DEP", "WDL",
  * - Preserves signed dividend adjustments & 8-decimal fractional share precision.
  */
 export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
-  const records = parseCsvRecords(csvText);
+  const { records, unclosedQuote } = parseCsvRecords(csvText);
+
+  if (unclosedQuote) {
+    return {
+      rows: [],
+      skippedCount: 0,
+      errors: ["CSV file contains an unclosed quoted field. Re-export directly from Robinhood without manual edits."],
+      reviewWarnings: [],
+    };
+  }
 
   if (records.length < 2) {
     return {
@@ -283,9 +310,9 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
     }
 
     if (FEE_CODES.has(transCode)) {
-      const feeAmt = parseMoney(idx.amount >= 0 ? cols[idx.amount] : "0");
+      const feeParsed = parseMoneyStrict(idx.amount >= 0 ? cols[idx.amount] : "0");
       reviewWarnings.push(
-        `Row ${i + 1} (${transCode}): Separate account fee/interest (${feeAmt.toFixed(2)}) skipped from stock lots.`
+        `Row ${i + 1} (${transCode}): Separate account fee/interest (${feeParsed.value.toFixed(2)}) skipped from stock lots.`
       );
       skippedCount++;
       continue;
@@ -321,9 +348,20 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
       continue;
     }
 
-    const qty = Math.abs(parseMoney(idx.quantity >= 0 ? cols[idx.quantity] : "0"));
-    const price = Math.abs(parseMoney(idx.price >= 0 ? cols[idx.price] : "0"));
-    const rawAmount = parseMoney(idx.amount >= 0 ? cols[idx.amount] : "0");
+    const qtyParsed = parseMoneyStrict(idx.quantity >= 0 ? cols[idx.quantity] : "");
+    const priceParsed = parseMoneyStrict(idx.price >= 0 ? cols[idx.price] : "");
+    const amtParsed = parseMoneyStrict(idx.amount >= 0 ? cols[idx.amount] : "");
+
+    if (!qtyParsed.valid || !priceParsed.valid || !amtParsed.valid) {
+      errors.push(
+        `Row ${i + 1} (${symbol}): invalid numeric value (scientific notation or malformed number rejected).`
+      );
+      continue;
+    }
+
+    const qty = Math.abs(qtyParsed.value);
+    const price = Math.abs(priceParsed.value);
+    const rawAmount = amtParsed.value;
 
     if (action === "buy" || action === "sell") {
       if (qty <= 0 || (price <= 0 && Math.abs(rawAmount) <= 0)) {
@@ -334,6 +372,11 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
         price > 0 ? price : Number((Math.abs(rawAmount) / qty).toFixed(4));
       const gross = qty * effectivePrice;
       const absAmt = Math.abs(rawAmount) > 0 ? Math.abs(rawAmount) : Number(gross.toFixed(2));
+      if (action === "sell" && absAmt > gross + 0.05) {
+        reviewWarnings.push(
+          `Row ${i + 1} (${symbol} SELL): Net proceeds ($${absAmt.toFixed(2)}) exceed qty × price ($${gross.toFixed(2)}); verify broker adjustment.`
+        );
+      }
       // Derive explicit regulatory/trading fee if net amount differs from qty*price
       const rawFee =
         action === "buy" ? Math.max(0, absAmt - gross) : Math.max(0, gross - absAmt);
@@ -346,12 +389,15 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
       }
 
       const baseRef = `rh:${activityDate}:${action}:${symbol}:${roundedQty.toFixed(8)}:${effectivePrice.toFixed(4)}:${absAmt.toFixed(2)}`;
+      const baseLegacyRef = `rh:${activityDate}:${action}:${symbol}:${roundedQty.toFixed(6)}:${effectivePrice.toFixed(4)}:${absAmt.toFixed(2)}`;
       const dupIdx = seenRefs.get(baseRef) ?? 0;
       seenRefs.set(baseRef, dupIdx + 1);
       const externalRef = dupIdx === 0 ? baseRef : `${baseRef}#${dupIdx}`;
+      const legacyRef = dupIdx === 0 ? baseLegacyRef : `${baseLegacyRef}#${dupIdx}`;
 
       rows.push({
         externalRef,
+        legacyRef,
         activityDate,
         symbol,
         action,
@@ -618,16 +664,19 @@ export function computePersonalizedNextMonthPlan(params: {
   }
   const recommendedSatUsd = safeBudget - recommendedCoreUsd;
 
-  // Core allocation respecting wash-sale locks on Core ETFs too (H7)
+  // Core allocation respecting wash-sale locks on Core ETFs too (H7 & N4: never bypass when all locked!)
   const unlockedSpecs = coreSpecs.filter((s) => !washLockedSet.has(s.symbol.toUpperCase()));
-  const activeSpecs = unlockedSpecs.length > 0 ? unlockedSpecs : coreSpecs;
+  const allCoreLocked = unlockedSpecs.length === 0;
+  const lockedCoreReserveUsd = allCoreLocked ? recommendedCoreUsd : 0;
+  const allocatableCoreUsd = allCoreLocked ? 0 : recommendedCoreUsd;
+  const activeSpecs = unlockedSpecs;
   const activeWeightSum = activeSpecs.reduce((acc, s) => acc + s.targetPctOfCore, 0) || 100;
 
   const trackedCoreSum = activeSpecs.reduce(
     (sum, s) => sum + (heldBySymbol[s.symbol]?.marketValue ?? 0),
     0
   );
-  const projectedCoreTotal = trackedCoreSum + recommendedCoreUsd;
+  const projectedCoreTotal = trackedCoreSum + allocatableCoreUsd;
   const rawDeficits = activeSpecs.map((s) => {
     const curVal = heldBySymbol[s.symbol]?.marketValue ?? 0;
     const normPct = (s.targetPctOfCore / activeWeightSum) * 100;
@@ -641,12 +690,12 @@ export function computePersonalizedNextMonthPlan(params: {
   activeSpecs.forEach((s, i) => {
     const isLast = i === activeSpecs.length - 1;
     let recUsd = isLast
-      ? Math.max(0, recommendedCoreUsd - allocatedCore)
-      : Math.round((recommendedCoreUsd * s.targetPctOfCore) / activeWeightSum);
+      ? Math.max(0, allocatableCoreUsd - allocatedCore)
+      : Math.round((allocatableCoreUsd * s.targetPctOfCore) / activeWeightSum);
     if (hasHoldings && trackedCoreSum > 0 && totalDeficit > 0) {
       recUsd = isLast
-        ? Math.max(0, recommendedCoreUsd - allocatedCore)
-        : Math.round((recommendedCoreUsd * rawDeficits[i]) / totalDeficit);
+        ? Math.max(0, allocatableCoreUsd - allocatedCore)
+        : Math.round((allocatableCoreUsd * rawDeficits[i]) / totalDeficit);
     }
     allocatedCore += recUsd;
     activeAllocBySym.set(s.symbol, recUsd);
@@ -654,7 +703,7 @@ export function computePersonalizedNextMonthPlan(params: {
 
   const coreOrders: PersonalizedCoreOrder[] = coreSpecs.map((s) => {
     const sym = s.symbol.toUpperCase();
-    const locked = washLockedSet.has(sym) && unlockedSpecs.length > 0;
+    const locked = washLockedSet.has(sym);
     const curVal = heldBySymbol[sym]?.marketValue ?? 0;
     const curPctOfCore = trackedCoreSum > 0 ? (curVal / trackedCoreSum) * 100 : s.targetPctOfCore;
     const baselineUsd = Math.round((baselineCoreUsd * s.targetPctOfCore) / 100);
@@ -662,7 +711,9 @@ export function computePersonalizedNextMonthPlan(params: {
 
     let rebalanceNote: string | null = null;
     if (locked) {
-      rebalanceNote = "30-day Wash-Sale Lock — dollars routed to other Core ETFs";
+      rebalanceNote = allCoreLocked
+        ? "30-day Wash-Sale Lock — all Core ETFs locked; cash parked in SGOV Reserve"
+        : "30-day Wash-Sale Lock — dollars routed to other Core ETFs";
     } else if (hasHoldings && trackedCoreSum > 0) {
       const diffPct = curPctOfCore - s.targetPctOfCore;
       if (diffPct <= -3) {
@@ -717,6 +768,7 @@ export function computePersonalizedNextMonthPlan(params: {
     satPct,
     recommendedCoreUsd,
     recommendedSatUsd,
+    lockedCoreReserveUsd,
     coreOrders,
     overweightSymbols,
     washSaleLocked,

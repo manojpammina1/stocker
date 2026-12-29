@@ -18,6 +18,7 @@ from typing import Any
 import httpx
 
 from db import SupabaseWorkerDB
+from redaction import redact_exc
 
 logger = logging.getLogger(__name__)
 
@@ -339,7 +340,7 @@ class SEC13FTracker:
                     if trimmed:
                         mapping.setdefault(trimmed, ticker)
         except Exception as exc:
-            logger.warning("Could not load SEC company_tickers.json: %s", exc)
+            logger.warning("Could not load SEC company_tickers.json: %s", redact_exc(exc))
         self._sec_name_map = mapping
         return mapping
 
@@ -425,7 +426,7 @@ class SEC13FTracker:
                     managers_ok += 1
                 await asyncio.sleep(0.3)
             except Exception as exc:
-                logger.warning("SEC 13F sync failed for %s: %s", mgr["fund_name"], exc)
+                logger.warning("SEC 13F sync failed for %s: %s", mgr["fund_name"], redact_exc(exc))
 
         if all_rows:
             await self.db.insert(

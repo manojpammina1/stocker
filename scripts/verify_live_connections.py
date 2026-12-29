@@ -80,7 +80,7 @@ async def run_checks() -> int:
                 detail = "MSFT profile OK" if ok else f"HTTP {r.status_code}"
                 results.append(("FMP (ratios/growth/FCF)", ok, detail))
         except Exception as exc:
-            results.append(("FMP (ratios/growth/FCF)", False, f"Request failed: {exc}"))
+            results.append(("FMP (ratios/growth/FCF)", False, f"Request failed: {redact_exc(exc)}"))
 
     # 5. Gemini Flash-Lite (live structured JSON triage)
     if not settings.gemini_api_key:
@@ -100,7 +100,7 @@ async def run_checks() -> int:
                 )
             )
         except Exception as exc:
-            results.append(("Gemini Flash-Lite (AI)", False, f"Request failed: {exc}"))
+            results.append(("Gemini Flash-Lite (AI)", False, f"Request failed: {redact_exc(exc)}"))
 
     # 6. Discord Webhook
     if not settings.discord_webhook_url:

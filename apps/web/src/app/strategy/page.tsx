@@ -1,15 +1,19 @@
 import { requireAuthenticatedProfile } from "@/lib/supabase/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
-import type { SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
+import type { PortfolioLot, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
+import type { TransactionRecord } from "@/lib/robinhood-sync";
 import { StrategyClient } from "@/components/strategy-client";
 
 export const dynamic = "force-dynamic";
 
 export default async function StrategyPage() {
   const { profile, previewMode } = await requireAuthenticatedProfile();
+  const isOwner = profile.role === "owner";
 
   let top50: SeasonalTop50Pick[] = [];
   let holdings: SuperInvestorHolding[] = [];
+  let ownerLots: PortfolioLot[] = [];
+  let recentTransactions: TransactionRecord[] = [];
   let watchlistSymbols: string[] = [];
   const corePrices: Record<string, number> = {
     VOO: 680.68,
@@ -18,8 +22,11 @@ export default async function StrategyPage() {
     QQQM: 280.38,
     GLD: 400.0,
     SGOV: 100.4,
+    SPY: 740.23,
   };
   let spyPrice = 740.23;
+  let spyMa200: number | null = null;
+  let spyHigh52w: number | null = null;
 
   if (!previewMode) {
     const supabase = await createServerSupabaseClient();
@@ -37,30 +44,71 @@ export default async function StrategyPage() {
           .limit(150),
         supabase
           .from("shared_tickers")
-          .select("symbol,last_price")
-          .in("status", ["active", "hydrating"]),
+          .select("symbol,status,last_price,ma_200,high_52w"),
       ]);
 
       top50 = (top50Res.data as SeasonalTop50Pick[] | null) ?? [];
       holdings = (holdingsRes.data as SuperInvestorHolding[] | null) ?? [];
       const watchRows =
-        (watchRes.data as { symbol: string; last_price: number | null }[] | null) ?? [];
-      watchlistSymbols = watchRows.map((r) => r.symbol);
+        (watchRes.data as
+          | {
+              symbol: string;
+              status: string;
+              last_price: number | null;
+              ma_200: number | null;
+              high_52w: number | null;
+            }[]
+          | null) ?? [];
+      const archivedSymbols = new Set(
+        watchRows
+          .filter((r) => String(r.status || "").toLowerCase() === "archived")
+          .map((r) => r.symbol.toUpperCase())
+      );
+      const activeWatchRows = watchRows.filter((r) =>
+        ["active", "hydrating"].includes(String(r.status || "").toLowerCase())
+      );
+      watchlistSymbols = activeWatchRows.map((r) => r.symbol);
 
-      for (const sym of ["VOO", "VXUS", "SCHD", "QQQM", "GLD", "SGOV"]) {
-        const match = watchRows.find((r) => r.symbol === sym);
-        if (match?.last_price && Number(match.last_price) > 0) {
-          corePrices[sym] = Number(match.last_price);
-        } else {
-          const topMatch = top50.find((p) => p.symbol === sym);
-          if (topMatch?.last_price && Number(topMatch.last_price) > 0) {
-            corePrices[sym] = Number(topMatch.last_price);
-          }
+      for (const p of top50) {
+        const sym = p.symbol?.toUpperCase();
+        if (sym && !archivedSymbols.has(sym) && p.last_price != null && Number(p.last_price) > 0) {
+          corePrices[sym] = Number(p.last_price);
         }
       }
-      const spy = watchRows.find((r) => r.symbol === "SPY");
-      if (spy?.last_price && Number(spy.last_price) > 0) {
-        spyPrice = Number(spy.last_price);
+      for (const r of activeWatchRows) {
+        const sym = r.symbol?.toUpperCase();
+        if (!sym) continue;
+        if (r.last_price != null && Number(r.last_price) > 0) {
+          corePrices[sym] = Number(r.last_price);
+        }
+        if (sym === "SPY") {
+          if (r.last_price != null && Number(r.last_price) > 0) spyPrice = Number(r.last_price);
+          if (r.ma_200 != null) spyMa200 = Number(r.ma_200);
+          if (r.high_52w != null) spyHigh52w = Number(r.high_52w);
+        }
+      }
+      for (const archSym of archivedSymbols) {
+        delete corePrices[archSym];
+      }
+
+      // H4 & H5: Fetch owner-only holdings & recent transactions so Monthly Plan matches Quick View 100%
+      if (isOwner) {
+        const fortyFiveDaysAgo = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
+        const [lotsRes, txRes] = await Promise.all([
+          supabase
+            .from("portfolio_lots")
+            .select("*")
+            .neq("status", "closed")
+            .order("purchase_date", { ascending: false }),
+          supabase
+            .from("transactions")
+            .select("id,symbol,action,shares,price,total_amount,realized_pnl,executed_at,notes")
+            .gte("executed_at", fortyFiveDaysAgo)
+            .order("executed_at", { ascending: false })
+            .limit(100),
+        ]);
+        ownerLots = (lotsRes.data as PortfolioLot[] | null) ?? [];
+        recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];
       }
     }
   }
@@ -78,10 +126,15 @@ export default async function StrategyPage() {
 
       <StrategyClient
         profile={profile}
+        isOwner={isOwner}
+        ownerLots={ownerLots}
+        recentTransactions={recentTransactions}
         top50={top50}
         holdings={holdings}
         corePrices={corePrices}
         spyPrice={spyPrice}
+        spyMa200={spyMa200}
+        spyHigh52w={spyHigh52w}
         watchlistSymbols={watchlistSymbols}
         previewMode={previewMode}
       />

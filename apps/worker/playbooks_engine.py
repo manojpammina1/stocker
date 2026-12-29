@@ -574,10 +574,11 @@ def compute_90d_stress_test(
     window = 63  # ~90 calendar days = ~63 US trading days
 
     if len(closes) < window + 5:
+        # M4: Never fabricate 90d return/drawdown/win-rate when insufficient history exists
         return {
-            "expected_90d_return_pct": 0.0,
-            "stress_worst_90d_pct": -15.0,
-            "stress_win_rate_90d": 50.0,
+            "expected_90d_return_pct": None,
+            "stress_worst_90d_pct": None,
+            "stress_win_rate_90d": None,
             "est_cost_100_usd": 0.15,
             "samples_90d": 0,
         }
@@ -624,8 +625,8 @@ def derive_hold_time_and_reason(
     above_ma50: bool,
     above_ma200: bool,
     rsi_14: float | None,
-    stress_win_rate_90d: float,
-    expected_90d_return_pct: float,
+    stress_win_rate_90d: float | None,
+    expected_90d_return_pct: float | None,
     playbook: dict[str, Any],
 ) -> tuple[int, str, str]:
     """Deterministically assign approximate hold window and data-backed buy rationale."""
@@ -652,7 +653,7 @@ def derive_hold_time_and_reason(
         elif rsi_14 < 35.0:
             reasons.append(f"oversold dip setup (RSI {rsi_14:.0f})")
 
-    if stress_win_rate_90d >= 68.0:
+    if stress_win_rate_90d is not None and stress_win_rate_90d >= 68.0:
         reasons.append(f"{stress_win_rate_90d:.0f}% historical 90d win rate")
 
     if playbook.get("quarters_analyzed", 0) >= 3 and (playbook.get("pre_5d_win_rate") or 0) >= 65.0:
@@ -662,18 +663,26 @@ def derive_hold_time_and_reason(
     if next_month_avg_pct >= 3.0 and next_month_win_rate >= 65.0 and positive_months_count < 9:
         hold_days = 30
         hold_label = f"30d · {next_month_label} Seasonal Window"
-    elif bucket == "all_year_core" or (positive_months_count >= 9 and stress_win_rate_90d >= 65.0):
+    elif bucket == "all_year_core" or (
+        positive_months_count >= 9 and stress_win_rate_90d is not None and stress_win_rate_90d >= 65.0
+    ):
         hold_days = 90
         hold_label = "60–90d · All-Year Core Trend"
     elif bucket == "ai_momentum" or (rsi_14 is not None and rsi_14 < 40.0):
         hold_days = 60
         hold_label = "45–60d · Momentum / Dip Swing"
-    else:
+    elif expected_90d_return_pct is not None:
         hold_days = 60
         hold_label = f"60–90d · Seasonal & Trend ({expected_90d_return_pct:+.1f}% est)"
+    else:
+        hold_days = 60
+        hold_label = "60–90d · Early History / Limited Data"
 
     if not reasons:
-        reasons.append(f"balanced risk/reward with {expected_90d_return_pct:+.1f}% historical 90d avg")
+        if expected_90d_return_pct is not None:
+            reasons.append(f"balanced risk/reward with {expected_90d_return_pct:+.1f}% historical 90d avg")
+        else:
+            reasons.append("limited trading history — monitor in paper sandbox before sizing")
 
     buy_reason = "; ".join(reasons[:4]).capitalize() + "."
     return hold_days, hold_label, buy_reason
@@ -694,10 +703,15 @@ def score_seasonal_candidate(
     closes = [float(b["close"]) for b in ordered]
     last_price = round(closes[-1], 4) if closes else 0.0
     change_1d_pct = round(_pct(closes[-2], closes[-1]), 2) if len(closes) >= 2 else 0.0
-    return_1y_pct = round(_pct(closes[-252], closes[-1]), 2) if len(closes) >= 252 else (
-        round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 2 else 0.0
+    # M4: Never fabricate 1Y or 5Y returns from short IPO histories
+    return_1y_pct: float | None = (
+        round(_pct(closes[-252], closes[-1]), 2)
+        if len(closes) >= 252
+        else (round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 200 else None)
     )
-    return_5y_pct = round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 2 else 0.0
+    return_5y_pct: float | None = (
+        round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 500 else None
+    )
     momentum_12_1 = compute_momentum_12_1(ordered)
     si_names = list(superinvestor_names or [])
     si_count = len(si_names)
@@ -709,16 +723,17 @@ def score_seasonal_candidate(
     playbook = compute_earnings_playbook(ordered, earnings_events or [])
     stress = compute_90d_stress_test(ordered, typical_daily_move_pct=next_day["typical_daily_move_pct"])
 
-    # 35% All-Year Consistency (positive months + 5Y durability)
+    # 35% All-Year Consistency (positive months + 5Y durability when available)
     pos_months = seasonality["positive_months_count"]
-    consistency_sub = _clamp((pos_months / 12.0) * 70.0 + _clamp(return_5y_pct / 5.0, -10.0, 30.0))
+    durability_bonus = _clamp(return_5y_pct / 5.0, -10.0, 30.0) if return_5y_pct is not None else 0.0
+    consistency_sub = _clamp((pos_months / 12.0) * 70.0 + durability_bonus)
 
     # 25% Current + Next Month Seasonal Edge
     near_avg = (seasonality["current_month_avg_pct"] + seasonality["next_month_avg_pct"]) / 2.0
     near_win = (seasonality["current_month_win_rate"] + seasonality["next_month_win_rate"]) / 2.0
     seasonal_sub = _clamp(40.0 + near_avg * 6.0 + (near_win - 50.0) * 0.6)
 
-    # 20% Trend Strength (50/200 MA + 1Y return)
+    # 20% Trend Strength (50/200 MA + 1Y return when available)
     above_ma50 = bool(mas["ma_50"] and last_price > mas["ma_50"])
     above_ma200 = bool(mas["ma_200"] and last_price > mas["ma_200"])
     trend_sub = 50.0
@@ -726,7 +741,8 @@ def score_seasonal_candidate(
         trend_sub += 15.0
     if above_ma200:
         trend_sub += 15.0
-    trend_sub = _clamp(trend_sub + _clamp(return_1y_pct * 0.5, -20.0, 20.0))
+    trend_ret_bonus = _clamp(return_1y_pct * 0.5, -20.0, 20.0) if return_1y_pct is not None else 0.0
+    trend_sub = _clamp(trend_sub + trend_ret_bonus)
 
     # 20% Entry RSI Health (sweet spot 40–65)
     rsi_val = rsi_14 if rsi_14 is not None else 50.0
@@ -751,14 +767,20 @@ def score_seasonal_candidate(
         2,
     )
 
-    bucket = classify_season_bucket(sector, pos_months, seasonality["best_months"], return_5y_pct)
+    bucket = classify_season_bucket(
+        sector,
+        pos_months,
+        seasonality["best_months"],
+        return_5y_pct if return_5y_pct is not None else 0.0,
+    )
     best_str = ", ".join(seasonality["best_months"]) if seasonality["best_months"] else "Year-round"
     nxt_lbl = seasonality["next_month_label"]
     nxt_avg = seasonality["next_month_avg_pct"]
     nxt_win = seasonality["next_month_win_rate"]
+    ret_5y_label = f"{return_5y_pct:+.0f}%" if return_5y_pct is not None else "N/A (<2yr history)"
     rationale = (
         f"Positive in {pos_months}/12 calendar months (strongest: {best_str}). "
-        f"{nxt_lbl} historical avg: {nxt_avg:+.1f}% ({nxt_win:.0f}% win rate); 5Y return: {return_5y_pct:+.0f}%."
+        f"{nxt_lbl} historical avg: {nxt_avg:+.1f}% ({nxt_win:.0f}% win rate); 5Y return: {ret_5y_label}."
     )
 
     hold_days, hold_label, buy_reason = derive_hold_time_and_reason(
@@ -778,10 +800,10 @@ def score_seasonal_candidate(
 
     # Automated Price-Action-First + Drawdown Guard + Low-Turnover 13F Tie-Breaker (0-100)
     # ~85% Price Action & Durability (12-1 Mom, Trend/RSI, Consistency, Drawdown Guard) + ~15% 13F/Quality tie-breaker
-    mom_val = momentum_12_1 if momentum_12_1 is not None else return_1y_pct
+    mom_val = momentum_12_1 if momentum_12_1 is not None else (return_1y_pct if return_1y_pct is not None else 0.0)
     mom_sub = _clamp(45.0 + mom_val * 1.1)
     # Drawdown Guard: rewards calm compounders (worst 90d >= -18%) and penalizes wild -40%/-50% crashers
-    worst_90d = float(stress.get("stress_worst_90d_pct") or -20.0)
+    worst_90d = float(stress["stress_worst_90d_pct"]) if stress["stress_worst_90d_pct"] is not None else -20.0
     drawdown_guard = _clamp(100.0 + worst_90d * 1.6, 15.0, 100.0)
     si_bonus = min(100.0, 45.0 + si_count * 20.0)
     quality_momentum_score = round(

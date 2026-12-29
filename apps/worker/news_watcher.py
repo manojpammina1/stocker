@@ -14,6 +14,7 @@ from alert_dispatcher import AlertDispatcher
 from db import SupabaseWorkerDB
 from market_data import MarketDataClient
 from playbooks_engine import compute_urgent_risk_action_signal
+from redaction import redact_exc
 from scoring_engine import calculate_conviction_score
 
 logger = logging.getLogger(__name__)
@@ -51,13 +52,51 @@ class NewsWatcher:
         if existing_external_ids is not None and external_id in existing_external_ids:
             return {"processed": False, "deduplicated": True, "external_id": external_id}
 
-        if existing_external_ids is None:
-            existing = await self.db.select(
-                "news_events",
-                params={"select": "external_id", "external_id": f"eq.{external_id}"},
+        existing_row: dict[str, Any] | None = None
+        existing = await self.db.select(
+            "news_events",
+            params={
+                "select": "external_id,category,severity_score,alert_sent,headline,ai_summary",
+                "external_id": f"eq.{external_id}",
+            },
+        )
+        if existing:
+            existing_row = existing[0]
+            needs_alert_retry = (
+                str(existing_row.get("category") or "") == "urgent_risk"
+                and int(existing_row.get("severity_score") or 0) >= 7
+                and existing_row.get("alert_sent") is False
             )
-            if existing:
+            if not needs_alert_retry:
+                if existing_external_ids is not None:
+                    existing_external_ids.add(external_id)
                 return {"processed": False, "deduplicated": True, "external_id": external_id}
+
+            # N6: Retry failed urgent_risk alert without re-calling Gemini!
+            retry_res = await self.alert_dispatcher.evaluate_urgent_risk_news(
+                symbol=clean,
+                external_id=external_id,
+                headline=str(existing_row.get("headline") or item.get("headline") or ""),
+                category="urgent_risk",
+                severity_score=int(existing_row.get("severity_score") or 7),
+                ai_summary=str(existing_row.get("ai_summary") or ""),
+                market_session=market_session,
+            )
+            if retry_res.get("dispatched"):
+                await self.db.update(
+                    "news_events",
+                    {"external_id": f"eq.{external_id}"},
+                    {"alert_sent": True},
+                )
+                if existing_external_ids is not None:
+                    existing_external_ids.add(external_id)
+            return {
+                "processed": True,
+                "deduplicated": False,
+                "retried_alert": True,
+                "external_id": external_id,
+                "alert": retry_res,
+            }
 
         headline = str(item.get("headline") or "").strip()
         summary = str(item.get("summary") or "").strip()
@@ -125,7 +164,11 @@ class NewsWatcher:
             "alert_sent": bool(alert_result.get("dispatched")),
         }
         await self.db.insert("news_events", news_row, upsert=True, on_conflict="external_id")
-        if existing_external_ids is not None:
+        # N6: Only cache external_id as permanently seen if no urgent_risk alert failed delivery
+        alert_failed_urgent = (
+            category == "urgent_risk" and severity_score >= 7 and not bool(alert_result.get("dispatched"))
+        )
+        if existing_external_ids is not None and not alert_failed_urgent:
             existing_external_ids.add(external_id)
 
         if category == "urgent_risk":
@@ -193,8 +236,20 @@ class NewsWatcher:
         """
         seen_ids = existing_external_ids
         if seen_ids is None:
-            existing_rows = await self.db.select("news_events", params={"select": "external_id"})
-            seen_ids = {str(r["external_id"]) for r in existing_rows if r.get("external_id")}
+            existing_rows = await self.db.select(
+                "news_events",
+                params={"select": "external_id,category,severity_score,alert_sent"},
+            )
+            seen_ids = {
+                str(r["external_id"])
+                for r in existing_rows
+                if r.get("external_id")
+                and not (
+                    str(r.get("category") or "") == "urgent_risk"
+                    and int(r.get("severity_score") or 0) >= 7
+                    and r.get("alert_sent") is False
+                )
+            }
 
         processed = 0
         alerts_fired = 0
@@ -203,7 +258,7 @@ class NewsWatcher:
         try:
             wire_items = await self.market_data.fetch_general_market_news("general")
         except Exception as exc:
-            logger.warning("Breaking market wire poll failed: %s", exc)
+            logger.warning("Breaking market wire poll failed: %s", redact_exc(exc))
             return {"processed": 0, "alerts_fired": 0}
 
         fresh_candidates = [
@@ -227,7 +282,7 @@ class NewsWatcher:
                 if (res.get("alert") or {}).get("dispatched"):
                     alerts_fired += 1
             except Exception as exc:
-                logger.warning("Breaking wire item processing failed: %s", exc)
+                logger.warning("Breaking wire item processing failed: %s", redact_exc(exc))
 
         return {"processed": processed, "alerts_fired": alerts_fired}
 
@@ -237,8 +292,20 @@ class NewsWatcher:
             "shared_tickers",
             params={"select": "symbol", "status": "eq.active"},
         )
-        existing_rows = await self.db.select("news_events", params={"select": "external_id"})
-        seen_ids = {str(r["external_id"]) for r in existing_rows if r.get("external_id")}
+        existing_rows = await self.db.select(
+            "news_events",
+            params={"select": "external_id,category,severity_score,alert_sent"},
+        )
+        seen_ids = {
+            str(r["external_id"])
+            for r in existing_rows
+            if r.get("external_id")
+            and not (
+                str(r.get("category") or "") == "urgent_risk"
+                and int(r.get("severity_score") or 0) >= 7
+                and r.get("alert_sent") is False
+            )
+        }
 
         wire_res = await self.poll_breaking_market_wire(existing_external_ids=seen_ids)
         processed = wire_res["processed"]
@@ -255,7 +322,7 @@ class NewsWatcher:
                     if (res.get("alert") or {}).get("dispatched"):
                         alerts_fired += 1
             except Exception as exc:
-                logger.warning("News poll failed for %s: %s", sym, exc)
+                logger.warning("News poll failed for %s: %s", sym, redact_exc(exc))
 
         return {"tickers_polled": len(tickers), "processed": processed, "alerts_fired": alerts_fired}
 

@@ -8,14 +8,39 @@ import { createServerSupabaseClient, isSupabaseServerConfigured } from "@/lib/su
  * - Never accesses any Supabase service-role credentials.
  */
 export async function POST(request: Request) {
-  let payload: { symbol?: string; tag?: string; initial_thesis?: string };
+  let rawPayload: unknown;
   try {
-    payload = await request.json();
+    rawPayload = await request.json();
   } catch {
     return NextResponse.json({ error: "Invalid JSON body." }, { status: 400 });
   }
 
-  const symbol = (payload.symbol || "").trim().toUpperCase();
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return NextResponse.json({ error: "Request body must be a JSON object." }, { status: 400 });
+  }
+  const payload = rawPayload as { symbol?: unknown; tag?: unknown; initial_thesis?: unknown };
+  if (typeof payload.symbol !== "string") {
+    return NextResponse.json(
+      { error: "Ticker symbol must be a non-empty string." },
+      { status: 400 }
+    );
+  }
+  if (payload.tag !== undefined && payload.tag !== null && typeof payload.tag !== "string") {
+    return NextResponse.json({ error: "Optional tag must be a string." }, { status: 400 });
+  }
+  if (
+    payload.initial_thesis !== undefined &&
+    payload.initial_thesis !== null &&
+    typeof payload.initial_thesis !== "string"
+  ) {
+    return NextResponse.json({ error: "Optional initial_thesis must be a string." }, { status: 400 });
+  }
+
+  const tag = typeof payload.tag === "string" ? payload.tag.trim() || null : null;
+  const initialThesis =
+    typeof payload.initial_thesis === "string" ? payload.initial_thesis.trim() || null : null;
+
+  const symbol = payload.symbol.trim().toUpperCase();
   if (!symbol || !/^[A-Z0-9.-]{1,12}$/.test(symbol)) {
     return NextResponse.json(
       { error: "Please enter a valid ticker symbol (1-12 letters/numbers)." },
@@ -61,8 +86,8 @@ export async function POST(request: Request) {
       body: JSON.stringify({
         symbol,
         added_by: userId,
-        tag: payload.tag?.trim() || null,
-        initial_thesis: payload.initial_thesis?.trim() || null,
+        tag,
+        initial_thesis: initialThesis,
       }),
       cache: "no-store",
     });

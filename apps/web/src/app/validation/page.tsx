@@ -10,19 +10,22 @@ export default async function ValidationPage() {
   const { previewMode } = await requireOwnerProfile();
 
   let logs: ValidationLogRow[] = [];
+  let totalCount90d = 0;
   if (previewMode) {
     logs = PREVIEW_VALIDATION_LOGS;
+    totalCount90d = logs.length;
   } else {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
       const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
-      const { data } = await supabase
+      const { data, count } = await supabase
         .from("validation_log")
-        .select("*")
+        .select("*", { count: "exact" })
         .gte("event_time", ninetyDaysAgo)
         .order("event_time", { ascending: false })
         .limit(500);
       logs = (data as ValidationLogRow[] | null) ?? [];
+      totalCount90d = typeof count === "number" ? count : logs.length;
     }
   }
 
@@ -36,7 +39,11 @@ export default async function ValidationPage() {
           Audit 90 days of automated risk alerts, extended-hours triggers, and daily worker uptime pings.
         </p>
       </div>
-      <ValidationLogClient initialLogs={logs} previewMode={previewMode} />
+      <ValidationLogClient
+        initialLogs={logs}
+        totalCount90d={totalCount90d}
+        previewMode={previewMode}
+      />
     </div>
   );
 }

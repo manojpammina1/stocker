@@ -19,6 +19,11 @@ if ! flock -n 9; then
   exit 0
 fi
 
+# Keep updater log bounded on 20GB e2-micro disk (N8)
+if [ -f "${LOG_FILE}" ] && [ "$(wc -l < "${LOG_FILE}" 2>/dev/null || echo 0)" -gt 5000 ]; then
+  tail -n 2000 "${LOG_FILE}" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "${LOG_FILE}"
+fi
+
 cd "${REPO_DIR}"
 git fetch --quiet origin main
 
@@ -26,12 +31,18 @@ REMOTE_SHA="$(git rev-parse origin/main)"
 DEPLOYED_SHA="$(cat "${DEPLOYED_SHA_FILE}" 2>/dev/null || echo '')"
 LOCAL_SHA="$(git rev-parse HEAD)"
 
-if [ "${DEPLOYED_SHA}" = "${REMOTE_SHA}" ] && [ "${LOCAL_SHA}" = "${REMOTE_SHA}" ]; then
+if [ -n "${DEPLOYED_SHA}" ] && [ "${DEPLOYED_SHA}" = "${REMOTE_SHA}" ] && [ "${LOCAL_SHA}" = "${REMOTE_SHA}" ]; then
   exit 0
 fi
 
-BASE_DIFF_SHA="${DEPLOYED_SHA:-${LOCAL_SHA}}"
-WORKER_CHANGED="$(git diff --name-only "${BASE_DIFF_SHA}" "${REMOTE_SHA}" -- apps/worker/ 2>/dev/null || echo 'apps/worker/')"
+if [ -z "${DEPLOYED_SHA}" ]; then
+  # First run after upgrade: always verify worker build when DEPLOYED_SHA is unknown
+  BASE_DIFF_SHA="${LOCAL_SHA}"
+  WORKER_CHANGED="apps/worker/"
+else
+  BASE_DIFF_SHA="${DEPLOYED_SHA}"
+  WORKER_CHANGED="$(git diff --name-only "${BASE_DIFF_SHA}" "${REMOTE_SHA}" -- apps/worker/ 2>/dev/null || echo 'apps/worker/')"
+fi
 echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Syncing ${BASE_DIFF_SHA:0:7} -> ${REMOTE_SHA:0:7}" >> "${LOG_FILE}"
 
 git pull --ff-only origin main >> "${LOG_FILE}" 2>&1
@@ -81,19 +92,31 @@ wait_healthy() {
   return 1
 }
 
-run_container "${NEW_TAG}"
-
-if wait_healthy; then
+# H13 & N8: Catch BOTH docker run failures AND /health failures so rollback always executes!
+if run_container "${NEW_TAG}" && wait_healthy; then
   sudo docker tag "${NEW_TAG}" stocker-worker:latest
   echo "${REMOTE_SHA}" > "${DEPLOYED_SHA_FILE}"
   HEALTH="$(curl -fsS http://127.0.0.1:8000/health || echo 'OK')"
   echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Deploy SUCCESS (${NEW_TAG}). Health: ${HEALTH}" >> "${LOG_FILE}"
+  # Prune old SHA tags (keep latest, previous, and current NEW_TAG) + dangling layers
+  for old_tag in $(sudo docker images --format '{{.Repository}}:{{.Tag}}' stocker-worker 2>/dev/null || true); do
+    case "${old_tag}" in
+      "stocker-worker:latest"|"stocker-worker:previous"|"${NEW_TAG}"|"stocker-worker:<none>")
+        ;;
+      *)
+        sudo docker rmi "${old_tag}" >/dev/null 2>&1 || true
+        ;;
+    esac
+  done
   sudo docker image prune -f >/dev/null 2>&1 || true
 else
-  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR: ${NEW_TAG} failed health check! Rolling back to stocker-worker:previous..." >> "${LOG_FILE}"
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR: ${NEW_TAG} failed startup/health check! Rolling back to stocker-worker:previous..." >> "${LOG_FILE}"
   if sudo docker image inspect stocker-worker:previous >/dev/null 2>&1; then
-    run_container "stocker-worker:previous"
-    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Rollback complete." >> "${LOG_FILE}"
+    if run_container "stocker-worker:previous" && wait_healthy; then
+      echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Rollback SUCCESS (stocker-worker:previous healthy)." >> "${LOG_FILE}"
+    else
+      echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] CRITICAL: Rollback container also failed health check!" >> "${LOG_FILE}"
+    fi
   fi
   exit 1
 fi

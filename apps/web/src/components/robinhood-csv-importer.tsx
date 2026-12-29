@@ -110,27 +110,31 @@ export function RobinhoodCsvImporter({
         skipped?: number;
       };
 
+      const summaryText =
+        `Atomically synced! Added ${resObj.buys_added ?? 0} buys, ${resObj.sells_added ?? 0} FIFO sells, ` +
+        `${resObj.dividends_added ?? 0} dividends, reconciled ${resObj.reconciled ?? 0} manual fills, ` +
+        `and skipped ${resObj.skipped ?? 0} duplicates.`;
+
+      // N9: Separate committed RPC outcome from UI reload so committed imports NEVER claim rollback!
+      setParsedRows([]);
+      setReviewWarnings([]);
+      if (fileInputRef.current) fileInputRef.current.value = "";
+
       const { data: updatedLots, error: reloadErr } = await supabase
         .from("portfolio_lots")
         .select("*")
         .order("purchase_date", { ascending: false });
 
       if (reloadErr) {
-        throw new Error(`Import succeeded, but reload failed: ${reloadErr.message}`);
+        setStatusMsg(
+          `${summaryText} (Note: automatic table refresh failed — reload the page to view updated lots.)`
+        );
+      } else {
+        if (updatedLots) {
+          onImported(updatedLots as PortfolioLot[]);
+        }
+        setStatusMsg(summaryText);
       }
-
-      if (updatedLots) {
-        onImported(updatedLots as PortfolioLot[]);
-      }
-
-      setStatusMsg(
-        `Atomically synced! Added ${resObj.buys_added ?? 0} buys, ${resObj.sells_added ?? 0} FIFO sells, ` +
-          `${resObj.dividends_added ?? 0} dividends, reconciled ${resObj.reconciled ?? 0} manual fills, ` +
-          `and skipped ${resObj.skipped ?? 0} duplicates.`
-      );
-      setParsedRows([]);
-      setReviewWarnings([]);
-      if (fileInputRef.current) fileInputRef.current.value = "";
     } catch (err) {
       setErrorMsg(
         `Import rolled back (zero partial changes saved): ${
@@ -270,7 +274,7 @@ export function RobinhoodCsvImporter({
                       <td className="py-1.5 px-2 font-bold text-slate-100">{r.symbol}</td>
                       <td className="py-1.5 px-2 capitalize text-slate-400">{r.sleeve}</td>
                       <td className="py-1.5 px-2 text-right text-slate-300">
-                        {r.shares > 0 ? r.shares.toFixed(6) : "—"}
+                        {r.shares > 0 ? r.shares.toFixed(8) : "—"}
                       </td>
                       <td className="py-1.5 px-2 text-right text-slate-300">
                         {r.price > 0 ? formatCurrency(r.price) : "—"}
