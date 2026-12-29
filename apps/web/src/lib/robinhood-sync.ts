@@ -448,7 +448,37 @@ export function computePersonalizedNextMonthPlan(params: {
   };
 }
 
-/** Pick top sector-diverse satellites respecting overweight (>15%) and 30-day wash-sale locks. */
+/** Map granular sector labels into macro correlation buckets so 3 satellites never double up on the same sector (e.g. AMD + TXN both in Semis). */
+export function normalizeMacroSector(sector: string | null | undefined, symbol: string): string {
+  const s = (sector || "").toLowerCase();
+  if (s.includes("semi") || s.includes("ai") || s.includes("cloud") || s.includes("software") || s.includes("tech") || s.includes("network") || s.includes("digital")) {
+    return "tech_semis";
+  }
+  if (s.includes("health") || s.includes("biotech") || s.includes("pharma")) {
+    return "healthcare";
+  }
+  if (s.includes("payment") || s.includes("financial") || s.includes("bank") || s.includes("fintech")) {
+    return "financials";
+  }
+  if (s.includes("travel") || s.includes("airline") || s.includes("hotel") || s.includes("mobility") || s.includes("dining")) {
+    return "travel_leisure";
+  }
+  if (s.includes("retail") || s.includes("holiday") || s.includes("staples") || s.includes("apparel") || s.includes("consumer")) {
+    return "consumer";
+  }
+  if (s.includes("energy") || s.includes("oil")) {
+    return "energy";
+  }
+  if (s.includes("defense") || s.includes("industrial") || s.includes("aerospace")) {
+    return "industrials_defense";
+  }
+  if (s.includes("precious") || s.includes("treasury") || s.includes("bond") || s.includes("gold") || s.includes("silver")) {
+    return "crisis_hedge";
+  }
+  return s || symbol.toLowerCase();
+}
+
+/** Pick top sector-diverse satellites respecting overweight (>15%), 30-day wash-sale locks, and Wall Street volatility/correlation guardrails. */
 export function selectPersonalizedSatellites(params: {
   top50: SeasonalTop50Pick[];
   count: number;
@@ -457,11 +487,12 @@ export function selectPersonalizedSatellites(params: {
 }) {
   const { top50, count, satelliteUsd, blockedSymbols } = params;
   const individuals = top50.filter((p) => !CORE_ETF_SET.has(p.symbol.toUpperCase()));
-  // Automated Price-Action-First + Drawdown Guard + 13F Tie-Breaker (zero UI toggles needed)
+  // Automated Price-Action-First + Volatility Drawdown Guard + 13F Tie-Breaker (zero UI toggles needed)
   const compositeRank = (p: SeasonalTop50Pick) => {
     const base = Number(p.quality_momentum_score ?? p.all_year_score ?? 50);
     const worst90 = Number(p.stress_worst_90d_pct ?? -20);
-    const crashPenalty = worst90 < -35 ? (Math.abs(worst90) - 35) * 0.45 : 0;
+    // Wall Street Risk Parity Penalty: penalize extreme -35%+ 90d crashers so calmer compounders win close ties
+    const crashPenalty = worst90 < -35 ? (Math.abs(worst90) - 35) * 0.8 : 0;
     return base - crashPenalty;
   };
   const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
@@ -474,7 +505,7 @@ export function selectPersonalizedSatellites(params: {
     const sym = p.symbol.toUpperCase();
     const rsi = p.rsi_14 ?? 50;
     const mom = p.momentum_12_1_pct ?? 0;
-    const sectorKey = (p.sector || sym).toLowerCase().trim();
+    const macroSector = normalizeMacroSector(p.sector, sym);
 
     if (blockedSymbols.has(sym)) {
       waitPicks.push({
@@ -499,10 +530,10 @@ export function selectPersonalizedSatellites(params: {
       }
       continue;
     }
-    if (seenSectors.has(sectorKey)) continue;
+    if (seenSectors.has(macroSector)) continue;
 
     chosen.push(p);
-    seenSectors.add(sectorKey);
+    seenSectors.add(macroSector);
     if (chosen.length >= count) break;
   }
 

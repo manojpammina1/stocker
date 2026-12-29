@@ -54,14 +54,18 @@ export default async function RootLayout({
               <footer className="mx-auto mt-10 w-full max-w-6xl border-t border-slate-800/80 pt-4 pb-2 text-[11px] leading-relaxed text-slate-500">
                 <p>
                   <strong className="text-slate-400">Educational &amp; Personal Research Disclaimer:</strong>{" "}
-                  Stocker is a private, non-commercial personal research and paper-trading tool. All
-                  scores, ratings (&ldquo;Strong Add&rdquo;, &ldquo;BUY ZONE&rdquo;, &ldquo;12–1 Momentum&rdquo;),
-                  and AI news summaries are automated quantitative model outputs for educational
-                  reference only — <strong>not</strong> licensed financial, investment, legal, or tax
-                  advice, and not a solicitation to buy or sell any security. Investing involves risk
-                  of loss, and past performance does not guarantee future results. Market data and
-                  filings are displayed for personal non-commercial reference via Finnhub, Twelve Data,
-                  Financial Modeling Prep, and public U.S. SEC EDGAR filings.
+                  Stocker is a private, non-commercial personal research and paper-trading tool —{" "}
+                  <strong>not</strong> a registered investment adviser, broker-dealer, or automated
+                  trading service. All scores, ratings (&ldquo;Strong Add&rdquo;, &ldquo;BUY ZONE&rdquo;,
+                  &ldquo;12–1 Momentum&rdquo;, &ldquo;Model Signal&rdquo;), limit-price references, and AI
+                  news summaries are deterministic/automated educational outputs only —{" "}
+                  <strong>not</strong> financial, investment, legal, or tax advice, and not a
+                  solicitation to buy or sell any security. All brokerage trades are self-directed and
+                  executed manually by you; 366-day holding and 30-day wash-sale indicators are
+                  informational estimates only (consult a licensed CPA/tax professional). Investing
+                  involves risk of loss, and past performance does not guarantee future results.
+                  Market data and filings are displayed for personal non-commercial reference via
+                  Finnhub, Twelve Data, Financial Modeling Prep, and public U.S. SEC EDGAR filings.
                 </p>
               </footer>
             </main>

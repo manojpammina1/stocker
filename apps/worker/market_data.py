@@ -334,7 +334,7 @@ class MarketDataClient:
                         if isinstance(item, dict) and item.get("symbol") and str(item["symbol"]).upper() != clean
                     ]
             except Exception as exc:
-                logger.warning("FMP peers fetch failed for %s: %s", clean, exc)
+                logger.warning("FMP peers fetch failed for %s: %s", clean, _redact_exc(exc))
 
         return peers[:limit]
 
