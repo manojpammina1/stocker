@@ -115,16 +115,21 @@ class MarketDataClient:
             reverse=True,
         )
 
-    async def fetch_general_market_news(self, category: str = "general") -> list[dict[str, Any]]:
+    async def fetch_general_market_news(
+        self,
+        category: str = "general",
+        limit: int = 40,
+    ) -> list[dict[str, Any]]:
         """Fetch fast breaking market-wide wire (Reuters, CNBC, MarketWatch) via Finnhub /news."""
         data = await self._finnhub_get("/news", {"category": category})
         if not isinstance(data, list):
             return []
-        return sorted(
+        ordered = sorted(
             (item for item in data if isinstance(item, dict)),
             key=lambda x: float(x.get("datetime") or 0),
             reverse=True,
         )
+        return ordered[:limit]
 
     async def fetch_next_earnings_date(self, symbol: str) -> str | None:
         today = date.today()
@@ -209,11 +214,6 @@ class MarketDataClient:
                 logger.debug("FMP EOD light fallback for %s: %s", clean, _redact_exc(exc))
 
         return await self.fetch_historical_closes(clean)
-
-    async def fetch_general_market_news(self, limit: int = 40) -> list[dict[str, Any]]:
-        """Fetch market-wide breaking news (1 Finnhub REST call; covers all stocks & IPOs)."""
-        data = await self._finnhub_get("/news", {"category": "general"})
-        return data[:limit] if isinstance(data, list) else []
 
     async def fetch_ipo_calendar(self, days_back: int = 14, days_ahead: int = 60) -> list[dict[str, Any]]:
         """Fetch upcoming & recent IPOs from Finnhub (1 REST call)."""

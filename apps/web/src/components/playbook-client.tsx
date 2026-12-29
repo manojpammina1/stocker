@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
 import {
+  computeLiveMacroHedgeSignal,
   computePersonalizedNextMonthPlan,
   selectPersonalizedSatellites,
   type TransactionRecord,
@@ -42,6 +43,12 @@ interface PlaybookClientProps {
   livePrices: Record<string, number>;
   initialOwnerLots: PortfolioLot[];
   recentTransactions: TransactionRecord[];
+  recentUrgentAlerts: {
+    symbol: string;
+    headline: string;
+    severity_score: number;
+    published_at: string;
+  }[];
 }
 
 const ROBINHOOD_CHECKLIST = [
@@ -144,6 +151,7 @@ export function PlaybookClient({
   livePrices,
   initialOwnerLots,
   recentTransactions,
+  recentUrgentAlerts,
 }: PlaybookClientProps) {
   const router = useRouter();
   const [phase, setPhase] = useState<"jan_apr" | "may_ramp">("jan_apr");
@@ -205,6 +213,11 @@ export function PlaybookClient({
         blockedSymbols: blockedSatelliteSymbols,
       }),
     [top50, satCount, personalPlan.recommendedSatUsd, blockedSatelliteSymbols]
+  );
+
+  const macroSignal = useMemo(
+    () => computeLiveMacroHedgeSignal(top50, recentUrgentAlerts),
+    [top50, recentUrgentAlerts]
   );
 
   async function logThisMonthsRobinhoodOrders() {
@@ -729,6 +742,83 @@ export function PlaybookClient({
           </CardContent>
         </Card>
       </div>
+
+      {/* Live Macro & Crisis Hedge Rotation Radar (Gold, Silver, U.S. Treasuries, Defense) */}
+      <Card
+        className={
+          macroSignal.hasActiveUrgentAlert
+            ? "border-amber-500/45 bg-amber-500/[0.06]"
+            : "border-slate-800 bg-slate-900/40"
+        }
+      >
+        <CardHeader className="pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge variant={macroSignal.hasActiveUrgentAlert ? "danger" : "secondary"}>
+                {macroSignal.hasActiveUrgentAlert
+                  ? `ACTIVE ${macroSignal.alertSeverity}/10 MACRO ALERT (${macroSignal.alertSymbol})`
+                  : "CRISIS & MACRO HEDGE RADAR"}
+              </Badge>
+              <span className="text-xs font-bold text-amber-200">{macroSignal.actionTitle}</span>
+            </div>
+            <Link
+              href="/discover"
+              className="text-xs font-semibold text-emerald-400 hover:underline"
+            >
+              View Gold, Bonds &amp; Defense in Top 50 →
+            </Link>
+          </div>
+          {macroSignal.alertHeadline && (
+            <div className="mt-1 text-xs font-medium text-rose-200">
+              Trigger: &ldquo;{macroSignal.alertHeadline}&rdquo;
+            </div>
+          )}
+          <CardDescription className="text-xs text-slate-300 mt-1">
+            {macroSignal.actionDetail}
+          </CardDescription>
+        </CardHeader>
+        {macroSignal.hedges.length > 0 && (
+          <CardContent className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {macroSignal.hedges.slice(0, 4).map((h) => (
+              <div
+                key={h.symbol}
+                className="rounded-lg border border-slate-800 bg-slate-950/80 p-2.5 space-y-1"
+              >
+                <div className="flex items-center justify-between gap-1.5">
+                  <Link
+                    href={`/ticker/${h.symbol}`}
+                    className="font-bold text-sm text-slate-100 hover:text-amber-300"
+                  >
+                    {h.symbol}
+                  </Link>
+                  <Badge
+                    variant={
+                      h.status === "BUY / HEDGE ZONE"
+                        ? "success"
+                        : h.status === "CASH BUNKER"
+                        ? "default"
+                        : h.status === "OVERHEATED — WAIT"
+                        ? "warning"
+                        : "secondary"
+                    }
+                    className="text-[9px]"
+                  >
+                    {h.status}
+                  </Badge>
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">{h.companyName}</div>
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-slate-200 font-semibold">{formatCurrency(h.price)}</span>
+                  <span className={h.mom121 >= 0 ? "text-emerald-300 font-medium" : "text-rose-300"}>
+                    12–1 {h.mom121 >= 0 ? "+" : ""}
+                    {h.mom121.toFixed(1)}% · RSI {h.rsi14.toFixed(0)}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </CardContent>
+        )}
+      </Card>
 
       {/* Robinhood Pre-Launch Interactive Checklist + Quick Routine Side-by-Side */}
       <div className="grid gap-4 lg:grid-cols-12">

@@ -13,6 +13,7 @@ from ai_cache import GeminiFlashLiteClient
 from alert_dispatcher import AlertDispatcher
 from db import SupabaseWorkerDB
 from market_data import MarketDataClient
+from playbooks_engine import compute_urgent_risk_action_signal
 from scoring_engine import calculate_conviction_score
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,32 @@ class NewsWatcher:
         severity_score = int(triage["severity_score"])
         ai_summary = str(triage["ai_summary"])
 
+        action_signal: dict[str, Any] | None = None
+        if category == "urgent_risk" and severity_score >= 7:
+            hedge_rows = await self.db.select(
+                "seasonal_top50_picks",
+                params={
+                    "select": "symbol,momentum_12_1_pct,rsi_14,last_price,season_bucket",
+                    "season_bucket": "eq.crisis_hedge",
+                },
+            )
+            ticker_rows = await self.db.select(
+                "seasonal_top50_picks",
+                params={
+                    "select": "symbol,momentum_12_1_pct,rsi_14,all_year_score",
+                    "symbol": f"eq.{clean}",
+                },
+            )
+            ticker_metrics = ticker_rows[0] if ticker_rows else {}
+            action_signal = compute_urgent_risk_action_signal(
+                symbol=clean,
+                severity_score=severity_score,
+                headline=headline,
+                ticker_metrics=ticker_metrics,
+                hedge_rows=hedge_rows,
+            )
+            ai_summary = f"{ai_summary} {action_signal['action_note']}".strip()
+
         alert_result = await self.alert_dispatcher.evaluate_urgent_risk_news(
             symbol=clean,
             external_id=external_id,
@@ -81,6 +108,7 @@ class NewsWatcher:
             category=category,
             severity_score=severity_score,
             ai_summary=ai_summary,
+            action_signal=action_signal,
             market_session=market_session,
         )
 

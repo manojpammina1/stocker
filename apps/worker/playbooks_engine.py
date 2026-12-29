@@ -357,6 +357,8 @@ def classify_season_bucket(
     top_month = best_months[0] if best_months else ""
     sec_low = sector.lower()
 
+    if any(k in sec_low for k in ("precious", "treasury", "defense", "geopolitical", "crisis", "bond", "gold", "silver")):
+        return "crisis_hedge"
     if positive_months_count >= 9 and return_5y_pct >= 40:
         return "all_year_core"
     if "semi" in sec_low or "ai" in sec_low or "cloud" in sec_low:
@@ -372,6 +374,117 @@ def classify_season_bucket(
     if "staples" in sec_low or "health" in sec_low or "utilit" in sec_low or "etf" in sec_low:
         return "defensive_hedge"
     return "all_year_core"
+
+
+BROAD_CORE_ETFS = {"SPY", "VOO", "VTI", "QQQ", "QQQM", "VXUS", "SCHD"}
+
+
+def compute_urgent_risk_action_signal(
+    *,
+    symbol: str,
+    severity_score: int,
+    headline: str,
+    ticker_metrics: dict[str, Any] | None = None,
+    hedge_rows: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Deterministic model action & hedge rotation signal for urgent risk alerts (Hard Constraint #4).
+
+    Never uses LLM guesswork — ranks live crisis hedges (GLD, SLV, SGOV, TLT, ITA, LMT) strictly
+    by 12–1 Month Momentum + healthy RSI (<= 70) and combines with Core-Satellite discipline.
+    """
+    clean = symbol.strip().upper()
+    metrics = ticker_metrics or {}
+    mom = metrics.get("momentum_12_1_pct")
+    rsi = metrics.get("rsi_14")
+    conviction = metrics.get("conviction_score")
+
+    # Rank live hedge candidates deterministically (prefer positive 12–1 Mom & non-overheated RSI <= 70)
+    ranked_hedges: list[tuple[float, dict[str, Any]]] = []
+    for row in hedge_rows or []:
+        h_sym = str(row.get("symbol") or "").upper()
+        if not h_sym or h_sym == clean:
+            continue
+        h_mom = float(row.get("momentum_12_1_pct") or 0.0)
+        h_rsi = float(row.get("rsi_14") or 50.0)
+        # Penalize overheated chasing (RSI > 70); reward steady T-Bills (SGOV) as fallback bunker
+        overheat_penalty = max(0.0, (h_rsi - 70.0) * 3.0)
+        bunker_floor = 12.0 if h_sym == "SGOV" else 0.0
+        score = max(bunker_floor, h_mom) - overheat_penalty
+        ranked_hedges.append((score, row))
+
+    ranked_hedges.sort(key=lambda pair: pair[0], reverse=True)
+    top_hedge = ranked_hedges[0][1] if ranked_hedges else None
+    second_hedge = ranked_hedges[1][1] if len(ranked_hedges) > 1 else None
+
+    def _fmt_hedge(row: dict[str, Any] | None) -> str:
+        if not row:
+            return "SGOV (0–3M T-Bills)"
+        hs = str(row.get("symbol")).upper()
+        hm = row.get("momentum_12_1_pct")
+        hr = row.get("rsi_14")
+        parts: list[str] = []
+        if hm is not None:
+            parts.append(f"12–1 Mom {float(hm):+.1f}%")
+        if hr is not None:
+            parts.append(f"RSI {float(hr):.0f}")
+        meta = f" ({', '.join(parts)})" if parts else ""
+        return f"{hs}{meta}"
+
+    hedge_desc = _fmt_hedge(top_hedge)
+    alt_desc = _fmt_hedge(second_hedge) if second_hedge else "SGOV (0–3M T-Bills)"
+    top_hedge_sym = str(top_hedge["symbol"]).upper() if top_hedge else "SGOV"
+
+    hl_low = headline.lower()
+    is_geopolitical = any(
+        w in hl_low
+        for w in ("war", "attack", "strike", "missile", "invasion", "tariff", "deficit", "sanction", "conflict", "oil", "iran", "cuba", "china", "russia")
+    )
+
+    if clean in BROAD_CORE_ETFS:
+        if is_geopolitical or severity_score >= 8:
+            action_label = f"HOLD CORE {clean} · HEDGE NEW CASH IN {top_hedge_sym}"
+            action_note = (
+                f"Model Signal ({action_label}): Do NOT panic-sell long-term Core {clean} "
+                f"(broad indexes historically recover from geopolitical shocks and selling triggers taxes). "
+                f"If data favors hedging near-term volatility, route defensive cash or trim overheated satellites "
+                f"into {hedge_desc} or {alt_desc}."
+            )
+        else:
+            action_label = f"HOLD CORE {clean} · MONITOR HEDGE ({top_hedge_sym})"
+            action_note = (
+                f"Model Signal ({action_label}): Keep Core {clean} intact; monitor {hedge_desc} "
+                f"if broad market breaks below its 50-day MA."
+            )
+    else:
+        weak_trend = (mom is not None and float(mom) < 0) or (
+            conviction is not None and float(conviction) < 45
+        )
+        if severity_score >= 8 and weak_trend:
+            action_label = f"REVIEW TO SELL / TRIM {clean} → ROTATE TO {top_hedge_sym}"
+            action_note = (
+                f"Model Signal ({action_label}): High-severity risk ({severity_score}/10) with weakening trend "
+                f"— review thesis immediately; consider trimming/exiting {clean} (respecting 366d tax/wash-sale rules) "
+                f"and rotating proceeds into {hedge_desc} or Core ETFs."
+            )
+        elif severity_score >= 8:
+            action_label = f"TRIM / TIGHTEN STOP (-15%) ON {clean} · HEDGE {top_hedge_sym}"
+            action_note = (
+                f"Model Signal ({action_label}): High-severity headline on {clean}. Tighten trailing stop "
+                f"to -15% off peak and park new cash in {hedge_desc} until dust settles."
+            )
+        else:
+            action_label = f"HOLD & WATCH {clean} · TIGHTEN STOP (-15%)"
+            action_note = (
+                f"Model Signal ({action_label}): Monitor {clean} closely; avoid adding new shares until "
+                f"risk clears (defensive alternative: {hedge_desc})."
+            )
+
+    return {
+        "action_label": action_label,
+        "recommended_hedge": top_hedge_sym,
+        "action_note": action_note,
+        "educational_only": True,
+    }
 
 
 def compute_momentum_12_1(bars: list[dict[str, Any]]) -> float | None:

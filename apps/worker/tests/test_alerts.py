@@ -289,3 +289,55 @@ async def test_breaking_market_wire_alerts_fresh_and_skips_stale() -> None:
     assert second["processed"] == 0
     assert second["alerts_fired"] == 0
     assert len(http.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_spy_urgent_war_alert_includes_gold_treasury_rotation_signal() -> None:
+    settings = WorkerSettings(discord_webhook_url="https://discord.example/webhook")
+    db = InMemoryWorkerDB()
+    db.tables["seasonal_top50_picks"] = [
+        {
+            "symbol": "GLD",
+            "season_bucket": "crisis_hedge",
+            "momentum_12_1_pct": 38.5,
+            "rsi_14": 58.0,
+            "last_price": 265.0,
+        },
+        {
+            "symbol": "SLV",
+            "season_bucket": "crisis_hedge",
+            "momentum_12_1_pct": 45.0,
+            "rsi_14": 82.0,  # Overheated -> penalized so GLD ranks #1
+            "last_price": 34.0,
+        },
+        {
+            "symbol": "SGOV",
+            "season_bucket": "crisis_hedge",
+            "momentum_12_1_pct": 4.2,
+            "rsi_14": 51.0,
+            "last_price": 100.4,
+        },
+    ]
+    http = RecordingHttpClient()
+    dispatcher = AlertDispatcher(settings, db, http_client=http)  # type: ignore[arg-type]
+    watcher = NewsWatcher(
+        db=db,  # type: ignore[arg-type]
+        market_data=MarketDataClient(settings),
+        ai_cache=StubAIClient(settings),
+        alert_dispatcher=dispatcher,
+    )
+
+    war_item = {
+        "id": "wire-war-777",
+        "headline": "Major Geopolitical Strike Triggers Oil & Trade Deficit Shock",
+        "summary": "Markets tumble on geopolitical escalation.",
+        "source": "Reuters",
+        "url": "https://example.com/war-777",
+        "datetime": 1766600100,
+    }
+    res = await watcher.process_news_item("SPY", war_item, market_session="regular")
+    assert res["alert"]["dispatched"] is True
+    discord_content = http.calls[0][1]["content"]
+    assert "HOLD CORE SPY" in discord_content
+    assert "GLD" in discord_content
+    assert "Model Signal" in db.tables["news_events"][0]["ai_summary"]

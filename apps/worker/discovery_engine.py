@@ -92,7 +92,17 @@ SEASONAL_UNIVERSE: list[tuple[str, str, str]] = [
     ("GE", "GE Aerospace", "Industrials"),
     ("HON", "Honeywell International", "Industrials"),
     ("NEE", "NextEra Energy", "Utilities & Clean Power"),
+    # Macro, Crisis Hedges, Precious Metals, U.S. Treasury Bonds & Defense
+    ("GLD", "SPDR Gold Shares ETF", "Precious Metals & Crisis Hedge"),
+    ("SLV", "iShares Silver Trust ETF", "Precious Metals & Crisis Hedge"),
+    ("TLT", "iShares 20+ Year Treasury Bond ETF", "U.S. Treasury Bonds"),
+    ("IEF", "iShares 7-10 Year Treasury Bond ETF", "U.S. Treasury Bonds"),
+    ("SGOV", "iShares 0-3 Month Treasury Bond ETF", "U.S. Treasury Cash Bunker"),
+    ("ITA", "iShares U.S. Aerospace & Defense ETF", "Defense & Geopolitical Hedge"),
+    ("LMT", "Lockheed Martin Corp.", "Defense & Geopolitical Hedge"),
 ]
+
+ESSENTIAL_HEDGE_SYMBOLS = {"GLD", "SLV", "TLT", "IEF", "SGOV", "ITA", "LMT"}
 
 # Keywords to spotlight market-wide shocks, CEO scandals, squeezes, and notable private/public IPOs
 RADAR_SIGNAL_KEYWORDS = (
@@ -152,8 +162,8 @@ class DiscoveryEngine:
         self.ai_cache = ai_cache
         self.sec_13f = sec_13f or SEC13FTracker(db)
 
-    async def refresh_top50_screener(self, max_symbols: int = 60) -> dict[str, Any]:
-        """Scan broad cross-sector universe deterministically and upsert ranked Top 50 into Postgres."""
+    async def refresh_top50_screener(self, max_symbols: int = 70) -> dict[str, Any]:
+        """Scan broad cross-sector universe (stocks + Gold/Silver/Bonds/Defense) and upsert Top 50."""
         overlap_map: dict[str, list[str]] = {}
         try:
             overlap_map = await self.sec_13f.get_symbol_overlap_map()
@@ -167,8 +177,9 @@ class DiscoveryEngine:
                 bars = await self.market_data.fetch_fast_eod_closes(sym)
                 if len(bars) < 40:
                     continue
-                earnings = await self.market_data.fetch_historical_earnings(sym, limit=6)
-                next_earn = await self.market_data.fetch_next_earnings_date(sym)
+                is_etf_or_hedge = sym in ESSENTIAL_HEDGE_SYMBOLS or sym in ("SPY", "QQQ", "VOO")
+                earnings = [] if is_etf_or_hedge else await self.market_data.fetch_historical_earnings(sym, limit=6)
+                next_earn = None if is_etf_or_hedge else await self.market_data.fetch_next_earnings_date(sym)
                 scored = score_seasonal_candidate(
                     symbol=sym,
                     company_name=name,
@@ -188,7 +199,29 @@ class DiscoveryEngine:
             key=lambda c: (c["all_year_score"], c["positive_months_count"], c["return_5y_pct"]),
             reverse=True,
         )
-        top50 = candidates[:50]
+        # Ensure essential crisis hedges (Gold, Silver, Treasuries, Defense) stay mixed into Top 50
+        top50 = list(candidates[:50])
+        top50_syms = {str(c["symbol"]).upper() for c in top50}
+        missing_hedges = [
+            c
+            for c in candidates[50:]
+            if str(c["symbol"]).upper() in ESSENTIAL_HEDGE_SYMBOLS
+            and str(c["symbol"]).upper() not in top50_syms
+        ]
+        if missing_hedges:
+            non_hedge_indices = [
+                i for i, c in enumerate(top50) if str(c["symbol"]).upper() not in ESSENTIAL_HEDGE_SYMBOLS
+            ]
+            for hedge in missing_hedges:
+                if not non_hedge_indices:
+                    break
+                replace_idx = non_hedge_indices.pop()
+                top50[replace_idx] = hedge
+            top50.sort(
+                key=lambda c: (c["all_year_score"], c["positive_months_count"], c["return_5y_pct"]),
+                reverse=True,
+            )
+
         now_iso = datetime.now(timezone.utc).isoformat()
         rows_to_upsert = [
             {**item, "rank": idx + 1, "updated_at": now_iso}

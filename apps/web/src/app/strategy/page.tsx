@@ -16,6 +16,8 @@ export default async function StrategyPage() {
     VXUS: 78.5,
     SCHD: 34.82,
     QQQM: 280.38,
+    GLD: 400.0,
+    SGOV: 100.4,
   };
   let spyPrice = 740.23;
 
@@ -45,10 +47,15 @@ export default async function StrategyPage() {
         (watchRes.data as { symbol: string; last_price: number | null }[] | null) ?? [];
       watchlistSymbols = watchRows.map((r) => r.symbol);
 
-      for (const sym of ["VOO", "VXUS", "SCHD", "QQQM"]) {
+      for (const sym of ["VOO", "VXUS", "SCHD", "QQQM", "GLD", "SGOV"]) {
         const match = watchRows.find((r) => r.symbol === sym);
         if (match?.last_price && Number(match.last_price) > 0) {
           corePrices[sym] = Number(match.last_price);
+        } else {
+          const topMatch = top50.find((p) => p.symbol === sym);
+          if (topMatch?.last_price && Number(topMatch.last_price) > 0) {
+            corePrices[sym] = Number(topMatch.last_price);
+          }
         }
       }
       const spy = watchRows.find((r) => r.symbol === "SPY");

@@ -522,3 +522,114 @@ export function selectPersonalizedSatellites(params: {
     waitPicks: waitPicks.slice(0, 4),
   };
 }
+
+export const CRISIS_HEDGE_SYMBOLS = ["GLD", "SLV", "ITA", "LMT", "TLT", "IEF", "SGOV"] as const;
+
+export interface MacroHedgeRow {
+  symbol: string;
+  companyName: string;
+  sector: string;
+  price: number;
+  mom121: number;
+  rsi14: number;
+  status: "BUY / HEDGE ZONE" | "OVERHEATED — WAIT" | "CASH BUNKER" | "LAGGING — SKIP";
+}
+
+export interface MacroRotationSignal {
+  hasActiveUrgentAlert: boolean;
+  alertHeadline: string | null;
+  alertSymbol: string | null;
+  alertSeverity: number | null;
+  actionTitle: string;
+  actionDetail: string;
+  topHedge: MacroHedgeRow | null;
+  hedges: MacroHedgeRow[];
+}
+
+/** Deterministic Macro & Crisis Rotation Signal (Gold, Silver, U.S. Treasuries, Defense). */
+export function computeLiveMacroHedgeSignal(
+  top50: SeasonalTop50Pick[],
+  recentUrgentAlerts: { symbol: string; headline: string; severity_score: number; published_at: string }[]
+): MacroRotationSignal {
+  const hedgeSet = new Set<string>(CRISIS_HEDGE_SYMBOLS);
+  const rawHedges = top50.filter(
+    (p) => hedgeSet.has(p.symbol.toUpperCase()) || p.season_bucket === "crisis_hedge"
+  );
+
+  const hedges: MacroHedgeRow[] = rawHedges
+    .map((p) => {
+      const sym = p.symbol.toUpperCase();
+      const mom = Number(p.momentum_12_1_pct ?? 0);
+      const rsi = Number(p.rsi_14 ?? 50);
+      let status: MacroHedgeRow["status"] = "LAGGING — SKIP";
+      if (sym === "SGOV") {
+        status = "CASH BUNKER";
+      } else if (rsi > 70) {
+        status = "OVERHEATED — WAIT";
+      } else if (mom >= 8) {
+        status = "BUY / HEDGE ZONE";
+      }
+      return {
+        symbol: sym,
+        companyName: p.company_name,
+        sector: p.sector,
+        price: Number(p.last_price ?? 0),
+        mom121: mom,
+        rsi14: rsi,
+        status,
+      };
+    })
+    .sort((a, b) => {
+      const score = (h: MacroHedgeRow) => {
+        const pen = Math.max(0, (h.rsi14 - 70) * 3);
+        const floor = h.symbol === "SGOV" ? 12 : 0;
+        return Math.max(floor, h.mom121) - pen;
+      };
+      return score(b) - score(a);
+    });
+
+  const topHedge = hedges[0] ?? null;
+  const latestAlert = recentUrgentAlerts[0] ?? null;
+  const hasActiveUrgentAlert = Boolean(latestAlert && latestAlert.severity_score >= 7);
+
+  const topLabel = topHedge
+    ? `${topHedge.symbol} (12–1 Mom ${topHedge.mom121 >= 0 ? "+" : ""}${topHedge.mom121.toFixed(1)}%, RSI ${topHedge.rsi14.toFixed(0)})`
+    : "SGOV (0–3M T-Bills)";
+
+  if (hasActiveUrgentAlert && latestAlert) {
+    const isBroad = CORE_ETF_SET.has(latestAlert.symbol.toUpperCase());
+    if (isBroad) {
+      return {
+        hasActiveUrgentAlert: true,
+        alertHeadline: latestAlert.headline,
+        alertSymbol: latestAlert.symbol.toUpperCase(),
+        alertSeverity: latestAlert.severity_score,
+        actionTitle: `HOLD CORE ${latestAlert.symbol.toUpperCase()} · HEDGE NEW CASH IN ${topHedge?.symbol || "SGOV"}`,
+        actionDetail: `Active ${latestAlert.severity_score}/10 macro risk alert. Do NOT panic-sell long-term Core ETFs (historically recover after geopolitical shocks & selling triggers taxes). Route defensive cash or trim overheated satellites into ${topLabel} or SGOV T-Bills while volatility settles.`,
+        topHedge,
+        hedges,
+      };
+    }
+    return {
+      hasActiveUrgentAlert: true,
+      alertHeadline: latestAlert.headline,
+      alertSymbol: latestAlert.symbol.toUpperCase(),
+      alertSeverity: latestAlert.severity_score,
+      actionTitle: `REVIEW / TIGHTEN STOP (-15%) ON ${latestAlert.symbol.toUpperCase()} · HEDGE ${topHedge?.symbol || "SGOV"}`,
+      actionDetail: `Active ${latestAlert.severity_score}/10 risk on ${latestAlert.symbol.toUpperCase()}. Avoid adding new shares until thesis is verified; if rotating out, data favors ${topLabel} or Core ETFs.`,
+      topHedge,
+      hedges,
+    };
+  }
+
+  return {
+    hasActiveUrgentAlert: false,
+    alertHeadline: null,
+    alertSymbol: null,
+    alertSeverity: null,
+    actionTitle: `NORMAL REGIME · KEEP 70/30 PLAN (TOP HEDGE: ${topHedge?.symbol || "GLD"})`,
+    actionDetail: `No urgent macro shock in the last 48h. Stick to your monthly Core + Satellite plan; if you want built-in war/inflation insurance, keep 5–10% in ${topLabel} or SGOV T-Bills.`,
+    topHedge,
+    hedges,
+  };
+}

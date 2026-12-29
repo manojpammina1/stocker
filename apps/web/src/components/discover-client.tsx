@@ -60,6 +60,7 @@ const MONTH_OPTIONS = [
 
 const BUCKET_LABELS: Record<string, string> = {
   all: "All 50 Picks",
+  crisis_hedge: "Gold, Bonds & Defense",
   all_year_core: "All-Year Core",
   ai_momentum: "AI & Semis",
   q1_jan_winner: "Q1 / Jan Winners",

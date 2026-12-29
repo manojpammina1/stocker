@@ -191,6 +191,7 @@ class AlertDispatcher:
         category: str,
         severity_score: int,
         ai_summary: str,
+        action_signal: dict[str, Any] | None = None,
         market_session: str | None = None,
     ) -> dict[str, Any]:
         """Trigger #1: category == 'urgent_risk' and severity_score >= 7."""
@@ -198,6 +199,9 @@ class AlertDispatcher:
             return {"dispatched": False, "reason": "below_urgent_risk_threshold"}
 
         session = market_session or classify_market_session()
+        action_line = ""
+        if action_signal and action_signal.get("action_label"):
+            action_line = f"\nAction Signal: {action_signal['action_label']}"
         return await self.dispatch_alert(
             dedupe_key=f"news:{symbol.upper()}:{external_id}",
             symbol=symbol.upper(),
@@ -205,13 +209,14 @@ class AlertDispatcher:
             trigger_source="news_watcher_gemini",
             market_session=session,
             title=f"URGENT RISK [{symbol.upper()}] Severity {severity_score}/10",
-            body=f"{headline}\nSummary: {ai_summary}",
+            body=f"{headline}{action_line}\nSummary: {ai_summary}",
             details={
                 "external_id": external_id,
                 "headline": headline,
                 "category": category,
                 "severity_score": severity_score,
                 "ai_summary": ai_summary,
+                "action_signal": action_signal,
             },
         )
 

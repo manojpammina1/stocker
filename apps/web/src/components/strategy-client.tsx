@@ -49,7 +49,7 @@ interface StrategyClientProps {
   previewMode: boolean;
 }
 
-type CoreBasketKey = "global_3etf" | "growth_3etf" | "simple_voo";
+type CoreBasketKey = "global_3etf" | "all_weather_5etf" | "growth_3etf" | "simple_voo";
 
 interface CoreEtfSlice {
   symbol: string;
@@ -94,6 +94,49 @@ const CORE_BASKETS: Record<
         role: "100 cash-rich dividend/value companies (cushions tech drops)",
         fee: "0.06%",
         weightOfCore: 20,
+      },
+    ],
+  },
+  all_weather_5etf: {
+    label: "5-ETF All-Weather Crisis Core (Stocks + Gold + T-Bills)",
+    shortLabel: "All-Weather (+Gold/Bonds)",
+    description:
+      "Adds built-in war, inflation & crash protection: U.S. + Global + Dividend stocks plus 10% Physical Gold (GLD) and 10% U.S. Treasury Bills (SGOV).",
+    slices: [
+      {
+        symbol: "VOO",
+        name: "Vanguard S&P 500 ETF",
+        role: "500 largest U.S. companies",
+        fee: "0.03%",
+        weightOfCore: 45,
+      },
+      {
+        symbol: "VXUS",
+        name: "Vanguard Total International ETF",
+        role: "8,500+ non-U.S. global companies",
+        fee: "0.07%",
+        weightOfCore: 20,
+      },
+      {
+        symbol: "SCHD",
+        name: "Schwab U.S. Dividend Equity ETF",
+        role: "100 cash-rich dividend/value firms",
+        fee: "0.06%",
+        weightOfCore: 15,
+      },
+      {
+        symbol: "GLD",
+        name: "SPDR Gold Shares ETF",
+        role: "Physical gold hedge for wars, deficits & inflation",
+        fee: "0.40%",
+        weightOfCore: 10,
+      },
+      {
+        symbol: "SGOV",
+        name: "iShares 0-3 Month U.S. Treasury ETF",
+        role: "Crash-proof U.S. T-Bills dry powder (~0% drawdown)",
+        fee: "0.09%",
+        weightOfCore: 10,
       },
     ],
   },
