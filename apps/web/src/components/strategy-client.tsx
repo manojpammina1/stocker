@@ -4,21 +4,13 @@ import { useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  ArrowRight,
-  BookOpen,
   Building2,
   Calculator,
-  Calendar,
   Check,
-  CheckCircle2,
-  Clock,
   FlaskConical,
-  Globe2,
   Loader2,
   PauseCircle,
   Plus,
-  ShieldAlert,
-  ShieldCheck,
   Sparkles,
 } from "lucide-react";
 import {
@@ -32,6 +24,7 @@ import {
   YAxis,
 } from "recharts";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
+import { normalizeMacroSector } from "@/lib/robinhood-sync";
 import type { Profile, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -296,17 +289,16 @@ export function StrategyClient({
     });
   }, [activeBasket, coreUsd, corePrices, corePct]);
 
-  // Smart Satellite Selection:
-  // 1) Exclude ETFs
-  // 2) Prioritize healthy RSI (<= 68) & positive 12-1 momentum
-  // 3) Avoid picking two stocks from the exact same sector in the same month (e.g. V + MA)
+  // Smart Satellite Selection (matches Quick View exact Price-Action + Volatility Guard + Macro Sector cap):
   const { topSatellites, waitList } = useMemo(() => {
     const individuals = top50.filter((p) => !ETF_SYMBOLS.has(p.symbol.toUpperCase()));
-    const ranked = [...individuals].sort((a, b) => {
-      const aq = a.quality_momentum_score ?? a.all_year_score;
-      const bq = b.quality_momentum_score ?? b.all_year_score;
-      return bq - aq;
-    });
+    const compositeRank = (p: SeasonalTop50Pick) => {
+      const base = Number(p.quality_momentum_score ?? p.all_year_score ?? 50);
+      const worst90 = Number(p.stress_worst_90d_pct ?? -20);
+      const crashPenalty = worst90 < -35 ? (Math.abs(worst90) - 35) * 0.8 : 0;
+      return base - crashPenalty;
+    };
+    const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
 
     const targetCount = safeBudget >= 1000 ? 4 : 3;
     const chosen: SeasonalTop50Pick[] = [];
@@ -316,7 +308,7 @@ export function StrategyClient({
     for (const p of ranked) {
       const rsi = p.rsi_14 ?? 50;
       const mom = p.momentum_12_1_pct ?? 0;
-      const sectorKey = (p.sector || p.symbol).toLowerCase().trim();
+      const sectorKey = normalizeMacroSector(p.sector, p.symbol);
 
       if (rsi > 68) {
         if (waiting.length < 3) {
@@ -575,11 +567,10 @@ export function StrategyClient({
             <div>
               <CardTitle className="flex items-center gap-2 text-lg">
                 <Calculator className="h-5 w-5 text-emerald-400" />
-                Step 1: Your Exact Monthly Buy Plan
+                Monthly Buy Calculator
               </CardTitle>
               <CardDescription>
-                Pick your monthly deposit, Core diversification basket, and Core/Satellite ratio.
-                Auto-filters out overheated stocks (RSI &gt; 68) and sector duplicates.
+                Choose your deposit, Core basket, and split. Auto-filters overheated stocks (RSI &gt; 68) and sector duplicates.
               </CardDescription>
             </div>
             <Button onClick={simulateMonthlyPlanInSandbox} disabled={simBusy} size="sm">
@@ -672,22 +663,6 @@ export function StrategyClient({
             </div>
           </div>
 
-          {/* Why Diversify Beyond VOO Callout */}
-          <div className="rounded-xl border border-emerald-500/20 bg-slate-900/70 px-4 py-3 text-xs leading-relaxed text-slate-300">
-            <div className="flex items-start gap-2.5">
-              <Globe2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
-              <div>
-                <strong className="text-emerald-300">Why diversify your Core beyond just VOO?</strong>{" "}
-                <code>VOO</code> already holds 500 U.S. companies, <em>but</em> ~32% of it sits in just 7
-                U.S. mega-cap tech giants. Splitting your {corePct}% Core across{" "}
-                <strong className="text-slate-100">VOO</strong> (U.S. Broad) +{" "}
-                <strong className="text-slate-100">VXUS</strong> (8,500+ International stocks across Europe,
-                Japan &amp; India) + <strong className="text-slate-100">SCHD</strong> (100 cash-rich
-                dividend/value companies) keeps you compounding even when U.S. tech cools off!
-              </div>
-            </div>
-          </div>
-
           {/* Exact This-Month Buy Breakdown */}
           <div className="grid gap-4 lg:grid-cols-12">
             {/* Core ETFs Box */}
@@ -735,9 +710,8 @@ export function StrategyClient({
                 ))}
               </div>
 
-              <p className="text-[11px] leading-relaxed text-emerald-200/80">
-                <strong>Golden Core Rule:</strong> Auto-buy these every payday regardless of news. Never
-                panic-sell your Core ETFs.
+              <p className="text-[11px] text-emerald-200/80">
+                Buy on the last trading day of each month (3:30–3:50 PM ET). Never panic-sell Core ETFs.
               </p>
             </div>
 
@@ -843,217 +817,15 @@ export function StrategyClient({
         </CardContent>
       </Card>
 
-      {/* 2. Exact Routine: What to Read Every Day, Every Week, Every Month, Every Quarter */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-lg">
-            <Calendar className="h-5 w-5 text-sky-400" />
-            Step 2: Exactly What to Check — Daily, Weekly, Monthly &amp; Quarterly
-          </CardTitle>
-          <CardDescription>
-            You do NOT need to stare at stock charts all day. Follow this simple 4-speed rhythm so
-            compounding works for you without stress.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-          {/* DAILY */}
-          <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-4 flex flex-col justify-between space-y-3">
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <Badge variant="secondary">EVERY DAY</Badge>
-                <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
-                  <Clock className="h-3 w-3" /> 0–2 min (Passive)
-                </span>
-              </div>
-              <h3 className="text-sm font-bold text-slate-100">Only Check Emergency Alerts</h3>
-              <ul className="space-y-1.5 text-xs leading-relaxed text-slate-300">
-                <li>• <strong>Do NOT trade daily ticks.</strong> Ignore normal ±1–2% noise.</li>
-                <li>• Glance at the <strong>Right-Side Live News Panel</strong> or <strong>Discord</strong> only if a red alert fires.</li>
-                <li>• Act only on <strong>URGENT RISK (≥ 7/10)</strong>, a <strong>-5% drop</strong>, or a <strong>48h Earnings</strong> heads-up.</li>
-              </ul>
-            </div>
-            <Link
-              href="/news"
-              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-400 hover:underline"
-            >
-              Open News &amp; Alerts <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-
-          {/* WEEKLY */}
-          <div className="rounded-xl border border-slate-800 bg-slate-950/75 p-4 flex flex-col justify-between space-y-3">
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <Badge variant="default">EVERY WEEK</Badge>
-                <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
-                  <Clock className="h-3 w-3" /> 5 min (Sunday)
-                </span>
-              </div>
-              <h3 className="text-sm font-bold text-slate-100">Scan Catalysts &amp; Factor Proof</h3>
-              <ul className="space-y-1.5 text-xs leading-relaxed text-slate-300">
-                <li>• Open <strong>Top 50 &amp; Radar</strong> for market-wide breaking catalysts &amp; upcoming IPOs.</li>
-                <li>• Check your <strong>90d Sandbox Factor Scorecard</strong> to see which signals beat SPY.</li>
-                <li>• Check if any held satellite has <strong>earnings next week</strong>.</li>
-              </ul>
-            </div>
-            <Link
-              href="/sandbox"
-              className="inline-flex items-center gap-1 text-xs font-semibold text-sky-400 hover:underline"
-            >
-              Open 90d Sandbox Lab <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-
-          {/* MONTHLY */}
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-4 flex flex-col justify-between space-y-3">
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <Badge variant="success">EVERY MONTH</Badge>
-                <span className="inline-flex items-center gap-1 text-[11px] text-emerald-300">
-                  <Clock className="h-3 w-3" /> 10 min (Payday)
-                </span>
-              </div>
-              <h3 className="text-sm font-bold text-emerald-200">Execute Your Payday Buy Plan</h3>
-              <ul className="space-y-1.5 text-xs leading-relaxed text-slate-200">
-                <li>• <strong>Auto-buy {corePct}% Diversified Core</strong> (VOO + VXUS + SCHD) every 1st–5th.</li>
-                <li>• Put <strong>{100 - corePct}%</strong> into top <strong>BUY ZONE</strong> satellites above (RSI &lt; 65 &amp; no earnings in 7d).</li>
-                <li>• Click any ticker to confirm Traffic Lights are mostly green.</li>
-              </ul>
-            </div>
-            <Link
-              href="/discover"
-              className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-300 hover:underline"
-            >
-              Inspect Top 50 Screener <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-
-          {/* QUARTERLY */}
-          <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 flex flex-col justify-between space-y-3">
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between">
-                <Badge variant="warning">EVERY QUARTER</Badge>
-                <span className="inline-flex items-center gap-1 text-[11px] text-amber-300">
-                  <Clock className="h-3 w-3" /> 15 min (Feb/May/Aug/Nov 16)
-                </span>
-              </div>
-              <h3 className="text-sm font-bold text-amber-200">13F Audit, Tax Timer &amp; Trim</h3>
-              <ul className="space-y-1.5 text-xs leading-relaxed text-slate-200">
-                <li>• Fresh <strong>SEC Form 13F</strong> filings arrive — check if legends exited any satellite below.</li>
-                <li>• Check <strong>366-Day Tax Timers</strong> before selling winners (lower long-term tax).</li>
-                <li>• If 1 satellite exceeds <strong>15% of total account</strong>, trim excess into Core ETFs.</li>
-              </ul>
-            </div>
-            <Link
-              href="/dashboard"
-              className="inline-flex items-center gap-1 text-xs font-semibold text-amber-300 hover:underline"
-            >
-              Open Suggestion List <ArrowRight className="h-3.5 w-3.5" />
-            </Link>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 3. Traffic-Light Timeline: Exactly When to Buy In vs. Hold vs. Pull Out */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2 text-lg">
-            <ShieldCheck className="h-5 w-5 text-emerald-400" />
-            Step 3: Exact Timeline Rules — When to Buy In, Hold, or Pull Out
-          </CardTitle>
-          <CardDescription>
-            Clear, mechanical rules so you never guess emotionally during a market spike or crash.
-          </CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4 lg:grid-cols-3">
-          {/* BUY IN */}
-          <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-4 space-y-2.5">
-            <div className="flex items-center gap-2 text-sm font-bold text-emerald-300">
-              <CheckCircle2 className="h-4 w-4" />
-              GREEN LIGHT — WHEN TO BUY IN
-            </div>
-            <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
-              <li>
-                <strong>1. Monthly Payday (Core ETFs):</strong> Buy VOO / VXUS / SCHD on the same day every
-                month, up or down.
-              </li>
-              <li>
-                <strong>2. Healthy Pullback (Satellites):</strong> Price is <strong>above 200-day MA</strong>,
-                pulling back near its <strong>50-day MA</strong> with <strong>RSI 40–62</strong>.
-              </li>
-              <li>
-                <strong>3. Clear of Earnings Coin-Flip:</strong> Avoid buying 1–5 days right before earnings
-                — enter 2+ weeks before or 1–2 days after.
-              </li>
-              <li>
-                <strong>4. Seasonal Sale Months:</strong> Historically weak months (like <strong>September</strong>)
-                are discount windows for your Core buys.
-              </li>
-            </ul>
-          </div>
-
-          {/* HOLD */}
-          <div className="rounded-xl border border-amber-500/35 bg-amber-500/5 p-4 space-y-2.5">
-            <div className="flex items-center gap-2 text-sm font-bold text-amber-300">
-              <PauseCircle className="h-4 w-4" />
-              YELLOW LIGHT — WHEN TO HOLD (DO NOTHING)
-            </div>
-            <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
-              <li>
-                <strong>1. Never Cap Winners Early:</strong> Do <em>not</em> sell a strong compounder just
-                because it&apos;s up +15% or +25% (avoid the Disposition Effect).
-              </li>
-              <li>
-                <strong>2. Respect the 366-Day Tax Clock:</strong> Selling under 366 days triggers higher
-                ordinary income tax; holding <strong>366+ days</strong> unlocks lower long-term capital gains
-                rates.
-              </li>
-              <li>
-                <strong>3. Ignore Normal Pullbacks:</strong> Even great compounders dip 5–10% several times a
-                year while staying above their 200-day MA.
-              </li>
-            </ul>
-          </div>
-
-          {/* PULL OUT */}
-          <div className="rounded-xl border border-rose-500/35 bg-rose-500/5 p-4 space-y-2.5">
-            <div className="flex items-center gap-2 text-sm font-bold text-rose-300">
-              <ShieldAlert className="h-4 w-4" />
-              RED LIGHT — WHEN TO PULL OUT / TRIM
-            </div>
-            <ul className="space-y-2 text-xs leading-relaxed text-slate-200">
-              <li>
-                <strong>1. Trailing Stop Hit (Satellites ONLY):</strong> Falls <strong>-15% to -20%</strong>{" "}
-                below its highest peak since you bought it (locks in gains &amp; caps losses; never apply to Core ETFs).
-              </li>
-              <li>
-                <strong>2. Urgent Fundamental Break:</strong> Live News / Discord flags{" "}
-                <strong>URGENT RISK (≥ 7/10)</strong> (fraud, SEC probe, moat broken).
-              </li>
-              <li>
-                <strong>3. Trend Breakdown:</strong> Drops <strong>below 200-day MA</strong> AND{" "}
-                <strong>12–1 Momentum turns negative</strong> through a quarterly review.
-              </li>
-              <li>
-                <strong>4. Legend Mass Exit or Oversized Trim:</strong> Multiple 13F legends fully exit, OR 1
-                stock grows <strong>&gt; 15% of total account</strong> (trim profit into Core ETFs).
-              </li>
-            </ul>
-          </div>
-        </CardContent>
-      </Card>
-
-      {/* 4. 1-Year / 3-Year / 5-Year Monthly DCA Simulator */}
+      {/* 2. 1-Year / 3-Year / 5-Year Monthly DCA Simulator */}
       <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <Sparkles className="h-4 w-4 text-emerald-400" />
-            1-Year, 3-Year &amp; 5-Year Compounding Projection ({formatCurrency(safeBudget, 0)}/Month)
+            1Y / 3Y / 5Y Projection ({formatCurrency(safeBudget, 0)}/mo)
           </CardTitle>
           <CardDescription>
-            Historical-average benchmark comparison: Cash (~4%), 100% SPY (~10%), 100% QQQ (~14%, higher
-            tech drawdown), and Core-Satellite (~{((corePct / 100) * 10 + ((100 - corePct) / 100) * 13.5).toFixed(1)}%
-            blended). Always verify live returns against BOTH SPY &amp; QQQ in your Sandbox Lab!
+            Cash (~4%) vs. SPY (~10%) vs. QQQ (~14%) vs. Core-Satellite (~{((corePct / 100) * 10 + ((100 - corePct) / 100) * 13.5).toFixed(1)}%). Verify live alpha in Sandbox Lab.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
@@ -1153,22 +925,19 @@ export function StrategyClient({
         </CardContent>
       </Card>
 
-      {/* 5. Official SEC Form 13F Super-Investor Alpha Cloning Tracker */}
+      {/* 3. Official SEC Form 13F Super-Investor Overlap */}
       <Card>
         <CardHeader className="space-y-3">
           <div>
             <CardTitle className="flex flex-wrap items-center gap-2">
               <Building2 className="h-4 w-4 text-amber-400" />
-              SEC Form 13F Super-Investor Overlap (Official Free SEC EDGAR Data)
+              SEC Form 13F Super-Investor Overlap
               <Badge variant="warning" className="text-[10px]">
-                45-Day Filing Lag · Tie-Breaker Only
+                45-Day Lag · Tie-Breaker Only
               </Badge>
             </CardTitle>
             <CardDescription>
-              Every U.S. fund managing over $100M must file Form 13F-HR up to <strong>45 days after quarter-end</strong>{" "}
-              (positions could have changed or been hedged since). That&apos;s why Price Action leads (~85% weight)
-              and we track <strong>only 6 low-turnover multi-year compounders</strong> (Buffett, Ackman, Terry Smith,
-              Chuck Akre, Seth Klarman, Li Lu) strictly as a confirmation tie-breaker.
+              6 low-turnover compounders (Buffett, Ackman, Terry Smith, Akre, Klarman, Li Lu). Price action leads (~85%); 13F is strictly a tie-breaker.
             </CardDescription>
           </div>
 
@@ -1332,49 +1101,6 @@ export function StrategyClient({
               </table>
             </div>
           )}
-        </CardContent>
-      </Card>
-
-      {/* 6. The 4 Peer-Reviewed Academic Studies Behind Stocker */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="flex items-center gap-2">
-            <BookOpen className="h-4 w-4 text-sky-400" />
-            The 4 Peer-Reviewed Studies Behind This Monthly Strategy
-          </CardTitle>
-        </CardHeader>
-        <CardContent className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {[
-            {
-              title: "12–1 Month Momentum",
-              cite: "Jegadeesh & Titman (1993)",
-              body: "Stocks rising over the past 12 months (skipping the last 1 month to avoid short-term dips) consistently outperform over the next 3–12 months.",
-            },
-            {
-              title: "Quality & Profitability",
-              cite: "Fama-French 5-Factor (2015) & AQR QMJ",
-              body: "Companies with strong operating margins, real free cash flow, and safe debt outperform weak companies and cushion crashes.",
-            },
-            {
-              title: "Low-Turnover 13F Cloning",
-              cite: "SEC Form 13F Alpha Studies",
-              body: "Despite the 45-day filing lag, overlapping top holdings of multi-year compounders (Buffett, Ackman, Terry Smith, Akre) retain alpha.",
-            },
-            {
-              title: "Global Core + Trailing Stops",
-              cite: "Modern Portfolio Theory & Disposition Effect",
-              body: "Diversifying Core across U.S. (VOO), Global (VXUS), and Value (SCHD) cuts single-country risk while trailing stops let satellite winners run.",
-            },
-          ].map((study) => (
-            <div
-              key={study.title}
-              className="rounded-lg border border-slate-800 bg-slate-950/70 p-4 space-y-1.5"
-            >
-              <div className="text-sm font-bold text-slate-100">{study.title}</div>
-              <div className="text-[11px] font-medium text-emerald-400">{study.cite}</div>
-              <p className="text-xs leading-relaxed text-slate-400">{study.body}</p>
-            </div>
-          ))}
         </CardContent>
       </Card>
     </div>

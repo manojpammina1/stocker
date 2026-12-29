@@ -47,7 +47,7 @@ class PositionMonitor:
 
         tickers = await self.db.select(
             "shared_tickers",
-            params={"select": "symbol,last_price,extended_price,ma_200,high_52w"},
+            params={"select": "symbol,last_price,extended_price,rsi_14,ma_50,ma_200,high_52w"},
         )
         spy_row: dict[str, Any] | None = None
         for row in tickers:
@@ -65,13 +65,75 @@ class PositionMonitor:
                 prices[sym.upper()] = float(p)
 
         regime_alert = await self._check_systemic_regime(spy_row, prices.get("SPY"), session)
+        dip_alerts = await self._check_dip_sniper_opportunities(tickers, prices, session)
         sandbox_alerts = await self._check_virtual_trades(prices, session)
         lot_alerts = await self._check_portfolio_lots(prices, session)
         return {
             "regime_alert": regime_alert,
+            "dip_alerts": dip_alerts,
             "sandbox_alerts": sandbox_alerts,
             "portfolio_lot_alerts": lot_alerts,
         }
+
+    async def _check_dip_sniper_opportunities(
+        self,
+        tickers: list[dict[str, Any]],
+        prices: dict[str, float],
+        session: str,
+    ) -> list[dict[str, Any]]:
+        """Fire a deduplicated weekly Discord Dip Sniper ping when a healthy uptrend pulls back.
+
+        Triggers on Core ETFs (VOO/VXUS/SCHD/SPY) or active stocks when:
+        - Price is STILL above its 200-day MA (healthy uptrend — never catches crashing falling knives!), AND
+        - 14-day RSI <= 38 OR price is >= 5% below its 50-day MA.
+        """
+        results: list[dict[str, Any]] = []
+        week_key = datetime.now(timezone.utc).strftime("%Y-W%W")
+        for row in tickers:
+            sym = str(row.get("symbol") or "").upper()
+            if not sym or sym == "SGOV":
+                continue
+            live = prices.get(sym)
+            ma50 = float(row["ma_50"]) if row.get("ma_50") else None
+            ma200 = float(row["ma_200"]) if row.get("ma_200") else None
+            rsi = float(row["rsi_14"]) if row.get("rsi_14") is not None else None
+            if not live or not ma200 or live <= ma200:
+                continue  # Never trigger dip-buy alerts below 200-MA (Paul Tudor Jones rule)
+
+            pct_vs_ma50 = round(((live - ma50) / ma50) * 100.0, 2) if ma50 and ma50 > 0 else 0.0
+            rsi_hit = rsi is not None and rsi <= 38.0
+            ma50_hit = ma50 is not None and pct_vs_ma50 <= -5.0
+            if not (rsi_hit or ma50_hit):
+                continue
+
+            reasons: list[str] = []
+            if rsi_hit and rsi is not None:
+                reasons.append(f"RSI {rsi:.1f} (<= 38)")
+            if ma50_hit:
+                reasons.append(f"{pct_vs_ma50:+.1f}% vs 50-MA")
+            reason_str = " & ".join(reasons)
+
+            res = await self.alert_dispatcher.dispatch_alert(
+                dedupe_key=f"dip:{sym}:{week_key}",
+                symbol=sym,
+                event_type="dip_sniper_opportunity",
+                trigger_source="position_monitor_dip_sniper",
+                market_session=session,
+                title=f"DIP SNIPER [{sym}] @ ${live:.2f} ({reason_str})",
+                body=(
+                    f"{sym} pulled back ({reason_str}) while staying ABOVE its 200-MA (${ma200:.2f}). "
+                    f"Mid-month dip window — verify no URGENT RISK headline before deploying SGOV dip cash (3:30–3:50 PM ET or <= VWAP)."
+                ),
+                details={
+                    "live_price": live,
+                    "rsi_14": rsi,
+                    "ma_50": ma50,
+                    "ma_200": ma200,
+                    "pct_vs_ma50": pct_vs_ma50,
+                },
+            )
+            results.append(res)
+        return results
 
     async def _check_systemic_regime(
         self,

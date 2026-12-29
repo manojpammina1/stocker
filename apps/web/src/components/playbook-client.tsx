@@ -56,34 +56,30 @@ interface PlaybookClientProps {
 
 const ROBINHOOD_CHECKLIST = [
   {
-    id: "rh_transfer",
-    title: "Confirm $500 Cash Settled in Robinhood",
-    detail:
-      "Market is OPEN regular hours Thu, Dec 31 (month-end!) and CLOSED Fri, Jan 1. Place Month 1 on Thu, Dec 31 or Mon, Jan 4.",
-  },
-  {
     id: "rh_drip",
-    title: "Turn ON Dividend Reinvestment (DRIP)",
-    detail:
-      "In Robinhood: Account → Settings → Investing → Dividend Reinvestment → ON. Automatically compounds VOO, VXUS, SCHD & stock dividends.",
+    title: "1. Turn ON Dividend Reinvestment (DRIP) in Robinhood",
+    detail: "Account → Settings → Investing → Dividend Reinvestment → ON.",
   },
   {
-    id: "rh_recurring_core",
-    title: "Set Monthly Recurring Buys for the 3 Core ETFs ($350/mo)",
-    detail:
-      "Schedule monthly buys on the last trading day of each month (beat 1st-day inflows over 15Y backtest!): VOO ($193), VXUS ($88), SCHD ($69).",
+    id: "rh_month1_core",
+    title: "2. Buy Month 1 Core ($350) — Thu Dec 31 or Mon Jan 4 (3:30–3:50 PM ET)",
+    detail: "Use Buy in Dollars: VOO ($193) · VXUS ($88) · SCHD ($69).",
   },
   {
-    id: "rh_jan4_satellites",
-    title: "Place 3 Diversified Satellite Buys (3:30–3:50 PM ET or ≤ VWAP)",
+    id: "rh_month1_sats",
+    title: "3. Buy Month 1 Satellites ($150) — 3:30–3:50 PM ET (or ≤ VWAP)",
+    detail: "Use Buy in Dollars: TXN ($50) · LLY ($50) · MAR ($50).",
+  },
+  {
+    id: "rh_sgov_park",
+    title: "4. Park Remaining $1,625 in SGOV (0–3M U.S. T-Bills)",
     detail:
-      "Use Limit Orders (or fractional dollar buys during 3:30–3:50 PM ET, skipping opening 30m & closing 10m auction). Never double up in one sector.",
+      "$1,500 reserved for Jan/Feb/Mar ($500×3) + $125 Dip Sniper cash. Earns ~4–5% yield vs 0% idle cash.",
   },
   {
     id: "rh_log_stocker",
-    title: "Sync Buys Back to Stocker (1-Click or Robinhood CSV)",
-    detail:
-      "Click 'Log These 6 Robinhood Orders' or upload your Robinhood Activity CSV on /portfolio so next month auto-rebalances tax-free.",
+    title: "5. Click 'Log These 6 Orders' in Stocker",
+    detail: "Starts 366-day long-term tax timers and enables tax-free Month 2 rebalancing.",
   },
 ];
 
@@ -595,6 +591,33 @@ export function PlaybookClient({
                     </div>
                   </div>
                 ))}
+
+                {/* Month 1 Idle Cash Park in SGOV (Basic Robinhood earns 0% idle!) */}
+                <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <Link
+                        href="/ticker/SGOV"
+                        className="text-base font-bold text-amber-200 hover:text-amber-100"
+                      >
+                        SGOV
+                      </Link>
+                      <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
+                        Cash Reserve + Dip Sniper
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-300 truncate">
+                      $1,500 (Jan–Mar × $500) + $125 Dip Sniper · ~4–5% T-Bill yield
+                    </div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-base font-bold text-amber-300">$1,625</div>
+                    <div className="text-[10px] text-slate-400">
+                      ~{(1625 / (livePrices.SGOV || 100.37)).toFixed(2)} sh @{" "}
+                      {formatCurrency(livePrices.SGOV || 100.37)}
+                    </div>
+                  </div>
+                </div>
               </CardContent>
             </Card>
 
@@ -714,71 +737,59 @@ export function PlaybookClient({
           </div>
 
           {/* Compact Live Crisis & Macro Hedge Strip */}
-          <Card
-            className={
+          <div
+            className={`rounded-xl border px-4 py-3 space-y-2.5 ${
               marketRegime.regime === "systemic_crash"
                 ? "border-rose-500/50 bg-rose-500/[0.08]"
                 : marketRegime.regime === "correction" || macroSignal.hasActiveUrgentAlert
                 ? "border-amber-500/40 bg-amber-500/[0.05]"
                 : "border-slate-800 bg-slate-900/40"
-            }
+            }`}
           >
-            <CardContent className="p-4 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Badge variant={macroSignal.hasActiveUrgentAlert ? "danger" : "secondary"}>
-                    {macroSignal.hasActiveUrgentAlert
-                      ? `ACTIVE ${macroSignal.alertSeverity}/10 ALERT (${macroSignal.alertSymbol})`
-                      : "CRISIS & HEDGE RADAR"}
-                  </Badge>
-                  <span className="text-xs font-bold text-amber-200">{macroSignal.actionTitle}</span>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setViewTab("playbook")}
-                  className="text-xs font-semibold text-sky-400 hover:underline"
-                >
-                  View Full Rules, Checklist &amp; 2027 Calendar →
-                </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant={macroSignal.hasActiveUrgentAlert ? "danger" : "secondary"}>
+                  {macroSignal.hasActiveUrgentAlert
+                    ? `ALERT ${macroSignal.alertSeverity}/10 (${macroSignal.alertSymbol})`
+                    : "HEDGE RADAR"}
+                </Badge>
+                <span className="text-xs font-semibold text-amber-200">{macroSignal.actionTitle}</span>
               </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                {marketRegime.regime !== "bull" ? marketRegime.actionSummary : macroSignal.actionDetail}
-              </p>
-              {macroSignal.hedges.length > 0 && (
-                <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
-                  {macroSignal.hedges.slice(0, 4).map((h) => (
-                    <div
-                      key={h.symbol}
-                      className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2 flex items-center justify-between gap-2"
+              <button
+                type="button"
+                onClick={() => setViewTab("playbook")}
+                className="text-xs font-semibold text-sky-400 hover:underline"
+              >
+                Checklist &amp; Rules ({completedCount}/{ROBINHOOD_CHECKLIST.length}) →
+              </button>
+            </div>
+            {macroSignal.hedges.length > 0 && (
+              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                {macroSignal.hedges.slice(0, 4).map((h) => (
+                  <div
+                    key={h.symbol}
+                    className="rounded-lg border border-slate-800 bg-slate-950/80 px-3 py-2 flex items-center justify-between gap-2"
+                  >
+                    <Link
+                      href={`/ticker/${h.symbol}`}
+                      className="font-bold text-xs text-slate-100 hover:text-amber-300"
                     >
-                      <div className="min-w-0">
-                        <Link
-                          href={`/ticker/${h.symbol}`}
-                          className="font-bold text-xs text-slate-100 hover:text-amber-300"
-                        >
-                          {h.symbol}
-                        </Link>
-                        <div className="text-[10px] text-slate-400 truncate">{h.companyName}</div>
-                      </div>
-                      <div className="text-right shrink-0">
-                        <div className="text-xs font-semibold text-slate-200">
-                          {formatCurrency(h.price)}
-                        </div>
-                        <div
-                          className={`text-[10px] font-medium ${
-                            h.mom121 >= 0 ? "text-emerald-300" : "text-rose-300"
-                          }`}
-                        >
-                          {h.mom121 >= 0 ? "+" : ""}
-                          {h.mom121.toFixed(1)}% · RSI {h.rsi14.toFixed(0)}
-                        </div>
-                      </div>
+                      {h.symbol}
+                    </Link>
+                    <div className="text-right text-[11px]">
+                      <span className="font-semibold text-slate-200 mr-1.5">
+                        {formatCurrency(h.price)}
+                      </span>
+                      <span className={h.mom121 >= 0 ? "text-emerald-300" : "text-rose-300"}>
+                        {h.mom121 >= 0 ? "+" : ""}
+                        {h.mom121.toFixed(0)}%
+                      </span>
                     </div>
-                  ))}
-                </div>
-              )}
-            </CardContent>
-          </Card>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       ) : (
         /* =================================================================== */

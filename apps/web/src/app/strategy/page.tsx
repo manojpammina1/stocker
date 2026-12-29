@@ -66,15 +66,13 @@ export default async function StrategyPage() {
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight text-slate-100 sm:text-3xl">
-          Monthly Investing Command Center
+        <h1 className="text-2xl font-bold tracking-tight text-slate-100">
+          Monthly Plan &amp; SEC 13F Explorer
         </h1>
-        <p className="mt-1 text-sm text-slate-400">
-          Your complete compounding playbook: Diversified Global Core ETFs + top Quality-Momentum
-          &amp; SEC 13F Super-Investor satellites, plus exact Daily, Weekly, Monthly, and Buy/Sell
-          timeline rules.
+        <p className="mt-0.5 text-xs text-slate-400">
+          Core-Satellite calculator, 1Y–5Y projection vs. SPY &amp; QQQ, and official SEC 13F holdings.
         </p>
       </div>
 

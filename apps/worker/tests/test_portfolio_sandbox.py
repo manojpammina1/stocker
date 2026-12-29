@@ -146,6 +146,30 @@ async def test_position_monitor_skips_when_market_closed() -> None:
 
 
 @pytest.mark.asyncio
+async def test_dip_sniper_fires_only_above_200ma() -> None:
+    db = FakeDB()
+    db.tables["shared_tickers"] = [
+        {"symbol": "VOO", "last_price": 650.0, "ma_50": 690.0, "ma_200": 620.0, "rsi_14": 36.0},
+        {"symbol": "FALLING", "last_price": 80.0, "ma_50": 95.0, "ma_200": 100.0, "rsi_14": 29.0},
+    ]
+    db.tables["virtual_trades"] = []
+    db.tables["portfolio_lots"] = []
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+
+    res = await monitor.check_positions(market_session="regular")
+    assert len(res["dip_alerts"]) == 1
+    assert res["dip_alerts"][0]["dispatched"] is True
+    assert db.tables["validation_log"][0]["symbol"] == "VOO"
+    assert db.tables["validation_log"][0]["event_type"] == "dip_sniper_opportunity"
+
+    # Second pass in same week must deduplicate cleanly
+    res2 = await monitor.check_positions(market_session="regular")
+    assert res2["dip_alerts"][0]["deduplicated"] is True
+    assert len(db.tables["validation_log"]) == 1
+
+
+@pytest.mark.asyncio
 async def test_fetch_fundamentals_and_peers_populates_fcf_and_sector_pe() -> None:
     from market_data import MarketDataClient
 
