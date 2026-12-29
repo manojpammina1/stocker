@@ -943,9 +943,10 @@ export function PlaybookClient({
               </div>
               <ul className="space-y-1.5 text-xs text-slate-200">
                 <li>• <strong>Never Cap Winners:</strong> Don&apos;t sell a great stock just because it&apos;s up +15%.</li>
+                <li>• <strong>Average Down Core ONLY:</strong> Eagerly buy dips in Core ETFs; <em>never</em> average down on a crashing single stock below 200-MA (Paul Tudor Jones).</li>
                 <li>• <strong>Correlation Cap:</strong> Max 1 stock per macro sector in your monthly Satellites.</li>
-                <li>• <strong>366-Day Tax Edge:</strong> Hold winners &ge; 366 days for lower 0%–15% long-term tax.</li>
-                <li>• <strong>30-Day Wash-Sale:</strong> Never rebuy a stock within 30 days of selling it at a loss.</li>
+                <li>• <strong>366d Tax + 30d Wash-Sale:</strong> Hold winners &ge; 366d; never rebuy within 30d of selling at a loss.</li>
+                <li>• <strong>Emergency Cash + 12m Audit:</strong> Keep 3–6 mos living expenses outside Robinhood, and audit returns vs. SPY &amp; QQQ every 12 months.</li>
               </ul>
             </div>
 
@@ -962,6 +963,44 @@ export function PlaybookClient({
               </ul>
             </div>
           </div>
+
+          {/* Mid-Month Dip Sniper Rule (How to Catch Dips Without Missing Gains) */}
+          <Card className="border-sky-500/30 bg-sky-500/[0.04]">
+            <CardHeader className="pb-2">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <TrendingUp className="h-4 w-4 text-sky-400" />
+                Mid-Month Dip Rule: What If a Stock Drops Before Month-End?
+              </CardTitle>
+              <CardDescription className="text-xs">
+                Schwab&apos;s 20-year study proves holding back your regular monthly deposit to wait for a
+                dip loses ~70% of the time. Use these 3 clean rules instead:
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="grid gap-3 md:grid-cols-3 text-xs">
+              <div className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1">
+                <div className="font-bold text-emerald-300">1. Never Delay Regular Monthly Buys</div>
+                <p className="text-slate-300 leading-relaxed">
+                  Always invest your scheduled $500/$1,000 on month-end (or split bi-weekly $250 × 2
+                  on the 15th &amp; month-end if you want automatic mid-month averaging).
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1">
+                <div className="font-bold text-sky-300">2. Park Extra Cash in SGOV &ldquo;Dip Sniper&rdquo;</div>
+                <p className="text-slate-300 leading-relaxed">
+                  Put any <em>extra</em> spare cash/bonuses into <strong>SGOV</strong> (0–3M T-Bills
+                  earning ~4–5% yield) so it earns interest while waiting for a true sale.
+                </p>
+              </div>
+              <div className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1">
+                <div className="font-bold text-amber-300">3. Only Pull the Trigger on Real Dips</div>
+                <p className="text-slate-300 leading-relaxed">
+                  Ignore tiny -1% to -2% noise. Deploy SGOV dip cash mid-month ONLY if Core drops{" "}
+                  <strong>≥ -5%</strong> (RSI &lt; 38) OR a healthy Satellite pulls back{" "}
+                  <strong>-5% to -8%</strong> to its 50-MA while still above its 200-MA (no fraud alert).
+                </p>
+              </div>
+            </CardContent>
+          </Card>
 
           {/* 2027 Key Dates Timeline */}
           <Card>
