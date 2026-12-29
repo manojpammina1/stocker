@@ -238,6 +238,20 @@ export function RobinhoodCsvImporter({
         );
       }
 
+      // 4. Automatically enroll every newly bought stock into active 24/7 live monitoring (up to 50 cap)
+      const uniqueBoughtSymbols = Array.from(new Set(newBuys.map((b) => b.symbol.toUpperCase())));
+      if (uniqueBoughtSymbols.length > 0) {
+        await Promise.allSettled(
+          uniqueBoughtSymbols.map((sym) =>
+            fetch("/api/tickers/add", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ symbol: sym }),
+            })
+          )
+        );
+      }
+
       // Reload fresh lots from DB
       const { data: updatedLots } = await supabase
         .from("portfolio_lots")
@@ -250,7 +264,7 @@ export function RobinhoodCsvImporter({
 
       const duplicateCount = parsedRows.length - (newBuys.length + newSells.length + newDivs.length);
       setStatusMsg(
-        `Synced! Added ${insertedLotsCount} new buy lots, applied ${newSells.length} sells (${closedOrReducedLots} lots updated), logged ${newDivs.length} dividends` +
+        `Synced! Added ${insertedLotsCount} new buy lots (auto-enrolled in 24/7 live dip/high monitoring), applied ${newSells.length} sells (${closedOrReducedLots} lots updated), logged ${newDivs.length} dividends` +
           (duplicateCount > 0 ? `, and skipped ${duplicateCount} already-imported duplicates.` : ".")
       );
       setParsedRows([]);

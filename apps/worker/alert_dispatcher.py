@@ -53,12 +53,31 @@ class AlertDispatcher:
         self.db = db
         self._http = http_client
         self._sent_keys: set[str] = set()
+        self._dedupe_hydrated: bool = False
 
     def has_sent(self, dedupe_key: str) -> bool:
         return dedupe_key in self._sent_keys
 
     def reset_dedupe_cache(self) -> None:
         self._sent_keys.clear()
+        self._dedupe_hydrated = True
+
+    async def _hydrate_dedupe_keys_from_db(self) -> None:
+        """Load recent dedupe keys from PostgreSQL validation_log so restarts never re-send alerts."""
+        if self._dedupe_hydrated:
+            return
+        self._dedupe_hydrated = True
+        try:
+            rows = await self.db.select(
+                "validation_log",
+                params={"select": "details", "order": "event_time.desc", "limit": "250"},
+            )
+            for row in rows:
+                details = row.get("details")
+                if isinstance(details, dict) and details.get("dedupe_key"):
+                    self._sent_keys.add(str(details["dedupe_key"]))
+        except Exception as exc:
+            logger.warning("Could not hydrate alert dedupe keys from validation_log: %s", exc)
 
     async def _post_json(
         self,
@@ -141,6 +160,7 @@ class AlertDispatcher:
         details: dict[str, Any],
     ) -> dict[str, Any]:
         """Deliver alert across configured channels and insert into validation_log once per dedupe_key."""
+        await self._hydrate_dedupe_keys_from_db()
         if dedupe_key in self._sent_keys:
             return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
 
@@ -201,15 +221,24 @@ class AlertDispatcher:
         session = market_session or classify_market_session()
         action_line = ""
         if action_signal and action_signal.get("action_label"):
-            action_line = f"\nAction Signal: {action_signal['action_label']}"
+            action_line = f"\nWhat to consider: {action_signal['action_label']}"
+        else:
+            action_line = (
+                "\nWhat to do: Read the headline on the News tab. Normal market fear = stay calm & hold; "
+                "real company fraud/scandal = review exiting."
+            )
         return await self.dispatch_alert(
             dedupe_key=f"news:{symbol.upper()}:{external_id}",
             symbol=symbol.upper(),
             event_type="urgent_risk_news",
             trigger_source="news_watcher_gemini",
             market_session=session,
-            title=f"URGENT RISK [{symbol.upper()}] Severity {severity_score}/10",
-            body=f"{headline}{action_line}\nSummary: {ai_summary}",
+            title=f"🚨 URGENT NEWS ALERT: {symbol.upper()} (Risk {severity_score}/10)",
+            body=(
+                f"Headline: {headline}\n"
+                f"In plain English: {ai_summary}{action_line}\n"
+                "(Info alert only — not financial advice.)"
+            ),
             details={
                 "external_id": external_id,
                 "headline": headline,
@@ -238,8 +267,10 @@ class AlertDispatcher:
 
         if session == "regular":
             threshold = REGULAR_DROP_THRESHOLD_PCT
+            session_label = "regular market hours"
         elif session in ("pre_market", "after_hours"):
             threshold = EXTENDED_DROP_THRESHOLD_PCT
+            session_label = "before/after market hours"
         else:
             return {"dispatched": False, "reason": "market_closed", "pct_change": pct_change}
 
@@ -258,10 +289,11 @@ class AlertDispatcher:
             event_type="price_drop",
             trigger_source="finnhub_ws",
             market_session=session,
-            title=f"PRICE DROP [{symbol.upper()}] {pct_change:.2f}% ({session})",
+            title=f"📉 SUDDEN DROP ALERT: {symbol.upper()} fell {pct_change:.1f}% to ${current_price:.2f}",
             body=(
-                f"{symbol.upper()} fell {pct_change:.2f}% to ${current_price:.2f} "
-                f"(prev close ${prev_close:.2f}, threshold {threshold:.1f}%)."
+                f"What happened: {symbol.upper()} dropped {pct_change:.1f}% from yesterday's close (${prev_close:.2f}) during {session_label}.\n"
+                "What to do: Open the News tab to see WHY it dropped. If it's just normal market fear, don't panic-sell; "
+                "if there's a real company scandal, review selling. (Info alert only.)"
             ),
             details={
                 "current_price": current_price,
@@ -285,10 +317,10 @@ class AlertDispatcher:
             event_type="earnings_48h",
             trigger_source="earnings_calendar_check",
             market_session=classify_market_session(),
-            title=f"UPCOMING EARNINGS [{symbol.upper()}] on {earnings_date}",
+            title=f"📅 EARNINGS IN 2 DAYS: {symbol.upper()} ({earnings_date})",
             body=(
-                f"{symbol.upper()} reports earnings within 48 hours ({earnings_date}). "
-                f"Active in: {source_scope}."
+                f"What's coming: {symbol.upper()} announces its quarterly profits on {earnings_date} (watched in {source_scope}).\n"
+                "What to know: Stock prices often swing big overnight after earnings. Avoid buying brand-new shares right before the report."
             ),
             details={"earnings_date": earnings_date, "source_scope": source_scope},
         )
@@ -307,10 +339,11 @@ class AlertDispatcher:
             event_type="earnings_7d_playbook",
             trigger_source="earnings_playbook_monitor",
             market_session=classify_market_session(),
-            title=f"7-DAY EARNINGS PLAYBOOK [{symbol.upper()}] ({earnings_date})",
+            title=f"📅 EARNINGS NEXT WEEK: {symbol.upper()} ({earnings_date})",
             body=(
-                f"{symbol.upper()} reports earnings in ~1 week ({earnings_date}). "
-                f"Historical Playbook: {playbook_note}. Review on /ticker/{symbol.upper()} before acting."
+                f"What's coming: {symbol.upper()} reports quarterly earnings in ~1 week ({earnings_date}).\n"
+                f"Past pattern: {playbook_note}.\n"
+                f"What to do: Check /ticker/{symbol.upper()} before deciding whether to wait until after earnings."
             ),
             details={"earnings_date": earnings_date, "playbook_note": playbook_note},
         )
@@ -324,16 +357,17 @@ class AlertDispatcher:
     ) -> dict[str, Any]:
         """Trigger #4: Daily 9:00 AM ET worker health-check ping."""
         today = day_key or datetime.now(ET_TZ).date().isoformat()
+        status_word = "Connected & live" if ws_connected else "Reconnecting"
         return await self.dispatch_alert(
             dedupe_key=f"health:{today}",
             symbol=None,
             event_type="daily_health_check",
             trigger_source="apscheduler_0900_et",
             market_session="system",
-            title="Stocker Worker Health Check (9:00 AM ET)",
+            title="✅ Stocker Daily Check-In (9:00 AM ET)",
             body=(
-                f"Worker online. Tracking {active_ticker_count}/50 tickers. "
-                f"Finnhub WebSocket connected: {ws_connected}."
+                f"Everything is running smoothly! Watching {active_ticker_count}/50 active stocks & ETFs live "
+                f"(Live price feed: {status_word})."
             ),
             details={
                 "active_ticker_count": active_ticker_count,

@@ -440,19 +440,20 @@ class DiscoveryEngine:
                         or abs(chg) < MIN_WILDCARD_MOVE_PCT
                     ):
                         continue
-                    direction = "SURGE" if chg > 0 else "PLUNGE"
+                    direction = "JUMPED" if chg > 0 else "DROPPED"
+                    emoji = "🚀" if chg > 0 else "🔻"
                     res = await self.alerts.dispatch_alert(
                         dedupe_key=f"wildcard_mover:{sym}:{day_stamp}",
                         symbol=sym,
                         event_type="wildcard_mover",
                         trigger_source="market_radar_wildcard",
                         market_session=session,
-                        title=f"WILDCARD {direction} [{sym}] {chg:+.1f}% (${px:.2f})",
+                        title=f"{emoji} BIG MOVER OUTSIDE YOUR LIST: {sym} {direction} {chg:+.1f}% (${px:.2f})",
                         body=(
-                            f"{mrow.get('company_name', sym)} moved {chg:+.1f}% to ${px:.2f} outside your watchlist.\n"
-                            "Rules: Informational alert (not financial advice). Non-penny (>=$10) mover. "
-                            "NEVER short squeezes. Test in 90d Sandbox or cap spare cash <=5% with fast cash-out "
-                            "(take half at +25%-50%, hard -10% stop)."
+                            f"What happened: {mrow.get('company_name', sym)} ({sym}) made a huge move ({chg:+.1f}%) to ${px:.2f}.\n"
+                            "Simple rules: NEVER short a meme rocket. Keep your $500/mo Core safe — if you ever test a big mover, "
+                            "practice in the 90d Sandbox first or use at most $50-$100 spare cash and cash out fast "
+                            "(sell half at +25%-50%, hard -10% stop). (Info alert only — not financial advice.)"
                         ),
                         details={"price": px, "change_pct": chg, "event_kind": mrow.get("event_kind")},
                     )
@@ -583,12 +584,12 @@ class DiscoveryEngine:
                         event_type="ipo_launch",
                         trigger_source="ipo_calendar_auto",
                         market_session=session,
-                        title=f"IPO LAUNCH WATCH [{label}] — {ipo_date_str or 'Upcoming'}",
+                        title=f"🆕 NEW IPO ALERT: {ipo_row['company_name']} ({label}) — {ipo_date_str or 'Upcoming'}",
                         body=(
-                            f"{ipo_row['company_name']} ({ipo_row.get('exchange') or 'US'}) · "
-                            f"Est. Price: {ipo_row.get('price_range') or 'TBD'} · Status: {ipo_row.get('status')}.\n"
-                            "Informational IPO alert (not financial advice). Beware Day-1 hype & 180d lockup dips — "
-                            "Stocker auto-graduates this ticker into Top 50 screening once it builds 40+ trading days >=$10."
+                            f"What's happening: {ipo_row['company_name']} plans to go public on {ipo_row.get('exchange') or 'US market'} "
+                            f"(estimated price: {ipo_row.get('price_range') or 'TBD'}).\n"
+                            "What to know: Brand-new IPOs often jump on Day 1 and dip later. Stocker will automatically track and add "
+                            "this stock to Top 50 screening once it has 40+ days of real trading above $10. (Info alert only.)"
                         ),
                         details={
                             "company_name": ipo_row["company_name"],

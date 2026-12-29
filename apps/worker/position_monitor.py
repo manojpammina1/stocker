@@ -45,12 +45,14 @@ class PositionMonitor:
         except Exception:
             pass
 
-        tickers = await self.db.select(
+        all_tickers = await self.db.select(
             "shared_tickers",
-            params={"select": "symbol,last_price,extended_price,rsi_14,ma_50,ma_200,high_52w"},
+            params={"select": "symbol,status,last_price,extended_price,rsi_14,ma_50,ma_200,high_52w"},
         )
+        # Only monitor ACTIVE watchlist stocks (skip archived tickers like old MSFT!)
+        tickers = [r for r in all_tickers if str(r.get("status") or "active").lower() == "active"]
         spy_row: dict[str, Any] | None = None
-        for row in tickers:
+        for row in all_tickers:
             sym = str(row["symbol"]).upper()
             if sym == "SPY":
                 spy_row = row
@@ -65,7 +67,11 @@ class PositionMonitor:
                 prices[sym.upper()] = float(p)
 
         regime_alert = await self._check_systemic_regime(spy_row, prices.get("SPY"), session)
-        dip_alerts = await self._check_dip_sniper_opportunities(tickers, prices, session)
+        dip_alerts = (
+            await self._check_dip_sniper_opportunities(tickers, prices, session)
+            if (session == "regular" or price_overrides)
+            else []
+        )
         sandbox_alerts = await self._check_virtual_trades(prices, session)
         lot_alerts = await self._check_portfolio_lots(prices, session)
         return {
@@ -106,12 +112,12 @@ class PositionMonitor:
             if not (rsi_hit or ma50_hit):
                 continue
 
-            reasons: list[str] = []
-            if rsi_hit and rsi is not None:
-                reasons.append(f"RSI {rsi:.1f} (<= 38)")
+            plain_reasons: list[str] = []
             if ma50_hit:
-                reasons.append(f"{pct_vs_ma50:+.1f}% vs 50-MA")
-            reason_str = " & ".join(reasons)
+                plain_reasons.append(f"down {abs(pct_vs_ma50):.1f}% below its 2-month average")
+            if rsi_hit and rsi is not None:
+                plain_reasons.append(f"oversold momentum (score {rsi:.0f}/100)")
+            reason_str = " and ".join(plain_reasons)
 
             res = await self.alert_dispatcher.dispatch_alert(
                 dedupe_key=f"dip:{sym}:{week_key}",
@@ -119,10 +125,12 @@ class PositionMonitor:
                 event_type="dip_sniper_opportunity",
                 trigger_source="position_monitor_dip_sniper",
                 market_session=session,
-                title=f"DIP SNIPER [{sym}] @ ${live:.2f} ({reason_str})",
+                title=f"🟢 ON SALE / DIP ALERT: {sym} at ${live:.2f}",
                 body=(
-                    f"{sym} pulled back ({reason_str}) while staying ABOVE its 200-MA (${ma200:.2f}). "
-                    f"Mid-month dip window — verify no URGENT RISK headline before deploying SGOV dip cash (3:30–3:50 PM ET or <= VWAP)."
+                    f"What happened: {sym} is temporarily on sale ({reason_str}), while its 1-year trend is still healthy and moving UP (above ${ma200:.2f}).\n"
+                    f"What to do: Glance at the News tab for 10 seconds to verify there's no bad company scandal. "
+                    f"If news is clean, this is a good discount window to buy a small piece between 3:30–3:50 PM ET using spare SGOV cash. "
+                    f"(Info alert only — not financial advice.)"
                 ),
                 details={
                     "live_price": live,
@@ -153,16 +161,24 @@ class PositionMonitor:
             return None
 
         week_key = datetime.now(timezone.utc).strftime("%Y-W%W")
+        emoji = "🔴" if regime["regime"] == "systemic_crash" else "🟡"
+        plain_action = (
+            "What to do: The overall U.S. market (S&P 500) is in a big crash sale. NEVER panic-sell your Core ETFs — "
+            "keep buying Core ETFs cheap and slowly move parked SGOV cash into VOO/QQQM."
+            if regime["regime"] == "systemic_crash"
+            else "What to do: The overall U.S. market is in a rough patch. Keep buying your Core ETFs (VOO/QQQM/VXUS) cheap, "
+            "but PAUSE buying new individual stocks and park that 30% cash in SGOV T-Bills until the market turns back up."
+        )
         return await self.alert_dispatcher.dispatch_alert(
             dedupe_key=f"regime:{regime['regime']}:{week_key}",
             symbol="SPY",
             event_type=f"market_regime_{regime['regime']}",
             trigger_source="position_monitor_price_action",
             market_session=session,
-            title=f"MARKET REGIME ALERT [SPY]: {regime['label']}",
+            title=f"{emoji} MARKET WEATHER ALERT: {regime['label']}",
             body=(
-                f"SPY live ${spy_live:.2f} (drawdown {regime['drawdown_pct']:+.1f}% from 52W high, "
-                f"below 200-MA: {regime['below_ma200']}).\n{regime['action_summary']}"
+                f"What happened: The S&P 500 (SPY) is at ${spy_live:.2f} ({regime['drawdown_pct']:+.1f}% below its 1-year high).\n"
+                f"{plain_action}"
             ),
             details=regime,
         )
@@ -272,17 +288,28 @@ class PositionMonitor:
 
             lot_id = str(lot["id"])
             pct = round(((live - entry) / entry) * 100.0, 2)
+            if event_type == "portfolio_profit_target":
+                title = f"📈 PROFIT MILESTONE: Your {sym} is UP {pct:+.1f}% (${live:.2f})"
+                body = (
+                    f"What happened: Your {sym} shares rose from ${entry:.2f} to ${live:.2f} ({pct:+.1f}%).\n"
+                    "What to do: Great job! Don't rush to sell winners early — hold at least 366 days for lower taxes, "
+                    "and only trim if this one stock grows past 15% of your total Robinhood account."
+                )
+            else:
+                title = f"⚠️ BIG DIP CHECK: Your {sym} is DOWN {pct:+.1f}% (${live:.2f})"
+                body = (
+                    f"What happened: Your {sym} shares dropped from ${entry:.2f} to ${live:.2f} ({pct:+.1f}%).\n"
+                    "What to do: Check the News tab for 10 seconds. If it's just a normal market dip with no company scandal, "
+                    "stay calm and HOLD (don't panic-sell!). If there's real bad business news (fraud/broken company), review selling."
+                )
             res = await self.alert_dispatcher.dispatch_alert(
                 dedupe_key=f"lot:{lot_id}:{event_type}",
                 symbol=sym,
                 event_type=event_type,
                 trigger_source="position_monitor",
                 market_session=session,
-                title=f"PORTFOLIO LOT ALERT [{sym}] {event_type} ({pct:+.2f}%)",
-                body=(
-                    f"Owner {lot.get('sleeve', 'core')} lot on {sym} triggered {event_type} at ${live:.2f} "
-                    f"(entry ${entry:.2f}). Prepare a manual Staged Order Ticket to review."
-                ),
+                title=title,
+                body=body,
                 details={
                     "portfolio_lot_id": lot_id,
                     "sleeve": lot.get("sleeve"),

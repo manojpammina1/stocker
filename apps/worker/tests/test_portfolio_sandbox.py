@@ -168,6 +168,35 @@ async def test_dip_sniper_fires_only_above_200ma() -> None:
     assert res2["dip_alerts"][0]["deduplicated"] is True
     assert len(db.tables["validation_log"]) == 1
 
+    # Simulated Docker restart (brand-new AlertDispatcher reading validation_log) must ALSO deduplicate!
+    fresh_dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    fresh_monitor = PositionMonitor(db, fresh_dispatcher)  # type: ignore[arg-type]
+    res3 = await fresh_monitor.check_positions(market_session="regular")
+    assert res3["dip_alerts"][0]["deduplicated"] is True
+    assert len(db.tables["validation_log"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_dip_sniper_skips_archived_tickers_and_premarket() -> None:
+    db = FakeDB()
+    db.tables["shared_tickers"] = [
+        {"symbol": "MSFT", "status": "archived", "last_price": 466.0, "ma_50": 500.0, "ma_200": 450.0, "rsi_14": 34.0},
+        {"symbol": "VOO", "status": "active", "last_price": 650.0, "ma_50": 690.0, "ma_200": 620.0, "rsi_14": 36.0},
+    ]
+    db.tables["virtual_trades"] = []
+    db.tables["portfolio_lots"] = []
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+
+    # Pre-market must NOT fire dip alerts (avoid 6:17 AM stale pings)
+    pre = await monitor.check_positions(market_session="pre_market")
+    assert pre["dip_alerts"] == []
+
+    # Regular hours: active VOO fires, archived MSFT is skipped!
+    reg = await monitor.check_positions(market_session="regular")
+    assert len(reg["dip_alerts"]) == 1
+    assert db.tables["validation_log"][0]["symbol"] == "VOO"
+
 
 @pytest.mark.asyncio
 async def test_fetch_fundamentals_and_peers_populates_fcf_and_sector_pe() -> None:
