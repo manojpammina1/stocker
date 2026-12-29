@@ -25,6 +25,7 @@ export function classifySleeve(symbol: string, explicitSleeve?: string | null): 
 export interface ParsedRobinhoodRow {
   externalRef: string;
   legacyRef?: string;
+  rowOrder?: number;
   activityDate: string; // YYYY-MM-DD
   symbol: string;
   action: "buy" | "sell" | "dividend";
@@ -152,16 +153,18 @@ function parseCsvRecords(csvText: string): { records: string[][]; unclosedQuote:
 }
 
 /**
- * Strict decimal / accounting currency parser (Fixes Audit Finding N2).
- * Rejects scientific notation (e.g. "1e-8" -> NEVER mangled into 100,000,000!) and malformed values.
+ * Strict decimal / accounting currency parser (Fixes Audit Finding N2 & Section 3 CSV edge cases).
+ * Rejects scientific notation ("1e-8") AND invalid comma grouping ("1,2" -> rejected, never becomes 12!).
  */
 function parseMoneyStrict(raw: string): { value: number; valid: boolean } {
   const trimmed = (raw || "").trim();
   if (!trimmed || trimmed === "-" || trimmed === "—" || trimmed === "--") {
     return { value: 0, valid: true };
   }
-  const accountingRe =
-    /^(?:\(\s*\$?\s*\d[\d,]*(?:\.\d+)?\s*\)|[+-]?\s*\$?\s*\d[\d,]*(?:\.\d+)?|\$\s*[+-]?\s*\d[\d,]*(?:\.\d+)?)$/;
+  const numPart = "(?:\\d{1,3}(?:,\\d{3})+|\\d+)(?:\\.\\d+)?";
+  const accountingRe = new RegExp(
+    `^(?:\\(\\s*\\$?\\s*${numPart}\\s*\\)|[+-]?\\s*\\$?\\s*${numPart}|\\$\\s*[+-]?\\s*${numPart})$`
+  );
   if (!accountingRe.test(trimmed)) {
     return { value: 0, valid: false };
   }
@@ -175,6 +178,50 @@ function parseMoneyStrict(raw: string): { value: number; valid: boolean } {
     return { value: 0, valid: false };
   }
   return { value: isNeg ? -Math.abs(num) : num, valid: true };
+}
+
+/**
+ * Exact Hamilton / Largest-Remainder integer dollar allocator (Fixes Audit Finding E3).
+ * Mathematically guarantees sum(result) === budget across 100% of inputs (zero $1 overspends!).
+ */
+export function allocateIntegerBudget(budget: number, weights: number[]): number[] {
+  const safeBudget = Math.max(0, Math.round(budget));
+  const result = new Array<number>(weights.length).fill(0);
+  if (safeBudget === 0 || weights.length === 0) return result;
+
+  const cleanWeights = weights.map((w) => (Number.isFinite(w) && w > 0 ? w : 0));
+  const totalWeight = cleanWeights.reduce((a, b) => a + b, 0);
+  if (totalWeight <= 0) return result;
+
+  const exact = cleanWeights.map((w) => (safeBudget * w) / totalWeight);
+  let assigned = 0;
+  for (let i = 0; i < exact.length; i++) {
+    result[i] = Math.floor(exact[i]);
+    assigned += result[i];
+  }
+
+  let leftover = safeBudget - assigned;
+  if (leftover > 0) {
+    const order = exact
+      .map((val, idx) => ({
+        idx,
+        weight: cleanWeights[idx],
+        exactVal: val,
+        remainder: val - Math.floor(val),
+      }))
+      .filter((item) => item.weight > 0)
+      .sort((a, b) => {
+        if (Math.abs(b.remainder - a.remainder) > 1e-12) return b.remainder - a.remainder;
+        if (Math.abs(b.exactVal - a.exactVal) > 1e-12) return b.exactVal - a.exactVal;
+        return a.idx - b.idx;
+      });
+
+    for (let k = 0; k < leftover && k < order.length; k++) {
+      result[order[k].idx] += 1;
+    }
+  }
+
+  return result;
 }
 
 /** Strict calendar date validation (rejects invalid dates like 2026-02-30!). */
@@ -225,7 +272,7 @@ const CASH_TRANSFER_CODES = new Set(["ACH", "RTP", "WIRE", "XFER", "DEP", "WDL",
  * - Blocks option codes (BTO/STC/etc.) & flags corporate actions/fees for review.
  * - Preserves signed dividend adjustments & 8-decimal fractional share precision.
  */
-export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
+export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): RobinhoodCsvParseResult {
   const { records, unclosedQuote } = parseCsvRecords(csvText);
 
   if (unclosedQuote) {
@@ -268,6 +315,7 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
     };
   }
 
+  const todayIso = asOfDateStr || new Date().toISOString().slice(0, 10);
   const rows: ParsedRobinhoodRow[] = [];
   const errors: string[] = [];
   const reviewWarnings: string[] = [];
@@ -282,7 +330,12 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
     }
 
     const rawDate = cols[idx.date] || "";
-    const symbol = (cols[idx.instrument] || "").toUpperCase().replace(/[^A-Z0-9.-]/g, "");
+    // Normalize share-class slash notation (e.g. BRK/B -> BRK-B) instead of dropping separator
+    const symbol = (cols[idx.instrument] || "")
+      .trim()
+      .toUpperCase()
+      .replace(/\//g, "-")
+      .replace(/[^A-Z0-9.-]/g, "");
     const transCode = (cols[idx.transCode] || "").trim().toUpperCase();
     const description = (idx.description >= 0 ? cols[idx.description] || "" : "")
       .replace(/\s+/g, " ")
@@ -328,6 +381,13 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
       continue;
     }
 
+    if (activityDate > todayIso) {
+      errors.push(
+        `Row ${i + 1} (${symbol || "unknown"}): future activity date "${activityDate}" exceeds today (${todayIso}).`
+      );
+      continue;
+    }
+
     if (!symbol) {
       skippedCount++;
       continue;
@@ -354,13 +414,20 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
 
     if (!qtyParsed.valid || !priceParsed.valid || !amtParsed.valid) {
       errors.push(
-        `Row ${i + 1} (${symbol}): invalid numeric value (scientific notation or malformed number rejected).`
+        `Row ${i + 1} (${symbol}): invalid numeric value (scientific notation or malformed comma/number rejected).`
       );
       continue;
     }
 
-    const qty = Math.abs(qtyParsed.value);
-    const price = Math.abs(priceParsed.value);
+    if ((action === "buy" || action === "sell") && (qtyParsed.value < 0 || priceParsed.value < 0)) {
+      errors.push(
+        `Row ${i + 1} (${symbol}): negative quantity or execution price is not valid for ${transCode}.`
+      );
+      continue;
+    }
+
+    const qty = qtyParsed.value;
+    const price = priceParsed.value;
     const rawAmount = amtParsed.value;
 
     if (action === "buy" || action === "sell") {
@@ -372,15 +439,24 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
         price > 0 ? price : Number((Math.abs(rawAmount) / qty).toFixed(4));
       const gross = qty * effectivePrice;
       const absAmt = Math.abs(rawAmount) > 0 ? Math.abs(rawAmount) : Number(gross.toFixed(2));
+
+      // Enforce reconciliation equation: Net cash = qty * price +- documented fees
+      const maxAllowedDiff = Math.max(5.0, gross * 0.05);
+      if (Math.abs(rawAmount) > 0 && Math.abs(absAmt - gross) > maxAllowedDiff) {
+        errors.push(
+          `Row ${i + 1} (${symbol} ${transCode}): Cash amount ($${absAmt.toFixed(2)}) materially disagrees with qty × price ($${gross.toFixed(2)}). Verify CSV before importing.`
+        );
+        continue;
+      }
+
       if (action === "sell" && absAmt > gross + 0.05) {
         reviewWarnings.push(
           `Row ${i + 1} (${symbol} SELL): Net proceeds ($${absAmt.toFixed(2)}) exceed qty × price ($${gross.toFixed(2)}); verify broker adjustment.`
         );
       }
-      // Derive explicit regulatory/trading fee if net amount differs from qty*price
       const rawFee =
         action === "buy" ? Math.max(0, absAmt - gross) : Math.max(0, gross - absAmt);
-      const fees = rawFee > 0.005 && rawFee < Math.max(5, gross * 0.05) ? Number(rawFee.toFixed(4)) : 0;
+      const fees = rawFee > 0.005 && rawFee <= maxAllowedDiff ? Number(rawFee.toFixed(4)) : 0;
 
       const roundedQty = Number(qty.toFixed(8));
       if (roundedQty <= 0) {
@@ -398,6 +474,7 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
       rows.push({
         externalRef,
         legacyRef,
+        rowOrder: i,
         activityDate,
         symbol,
         action,
@@ -410,26 +487,40 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
         transCode,
       });
     } else {
-      // Dividend: preserve signed amount so negative dividend adjustments/reversals stay negative!
+      // Dividend: preserve signed amount & provide pre-010 legacyRef for E9 compatibility
       const signedAmt = Number(rawAmount.toFixed(2));
+      const divQty = Math.abs(qty);
+      const divPx = Math.abs(price);
       const baseRef = `rh:${activityDate}:dividend:${symbol}:${signedAmt.toFixed(2)}`;
+      const baseLegacyRef = `rh:${activityDate}:dividend:${symbol}:${divQty.toFixed(6)}:${divPx.toFixed(4)}:${Math.abs(signedAmt).toFixed(2)}`;
       const dupIdx = seenRefs.get(baseRef) ?? 0;
       seenRefs.set(baseRef, dupIdx + 1);
       const externalRef = dupIdx === 0 ? baseRef : `${baseRef}#${dupIdx}`;
+      const legacyRef = dupIdx === 0 ? baseLegacyRef : `${baseLegacyRef}#${dupIdx}`;
 
       rows.push({
         externalRef,
+        legacyRef,
+        rowOrder: i,
         activityDate,
         symbol,
         action: "dividend",
         sleeve: classifySleeve(symbol),
-        shares: Number(qty.toFixed(8)),
-        price: Number(price.toFixed(4)),
+        shares: Number(divQty.toFixed(8)),
+        price: Number(divPx.toFixed(4)),
         amount: signedAmt,
         fees: 0,
         description,
         transCode,
       });
+    }
+  }
+
+  // Detect Robinhood newest-first export ordering and normalize rowOrder to chronological (oldest-first)
+  if (rows.length >= 2 && rows[0].activityDate > rows[rows.length - 1].activityDate) {
+    const total = rows.length;
+    for (let k = 0; k < total; k++) {
+      rows[k].rowOrder = total - k;
     }
   }
 
@@ -685,21 +776,18 @@ export function computePersonalizedNextMonthPlan(params: {
   });
   const totalDeficit = rawDeficits.reduce((a, b) => a + b, 0);
 
-  let allocatedCore = 0;
   const activeAllocBySym = new Map<string, number>();
-  activeSpecs.forEach((s, i) => {
-    const isLast = i === activeSpecs.length - 1;
-    let recUsd = isLast
-      ? Math.max(0, allocatableCoreUsd - allocatedCore)
-      : Math.round((allocatableCoreUsd * s.targetPctOfCore) / activeWeightSum);
-    if (hasHoldings && trackedCoreSum > 0 && totalDeficit > 0) {
-      recUsd = isLast
-        ? Math.max(0, allocatableCoreUsd - allocatedCore)
-        : Math.round((allocatableCoreUsd * rawDeficits[i]) / totalDeficit);
-    }
-    allocatedCore += recUsd;
-    activeAllocBySym.set(s.symbol, recUsd);
-  });
+  if (activeSpecs.length > 0 && allocatableCoreUsd > 0) {
+    // E3: Exact Hamilton largest-remainder allocation guarantees sum(coreOrders) === allocatableCoreUsd ALWAYS!
+    const weights =
+      hasHoldings && trackedCoreSum > 0 && totalDeficit > 0
+        ? rawDeficits
+        : activeSpecs.map((s) => s.targetPctOfCore);
+    const exactAllocs = allocateIntegerBudget(allocatableCoreUsd, weights);
+    activeSpecs.forEach((s, i) => {
+      activeAllocBySym.set(s.symbol, exactAllocs[i] ?? 0);
+    });
+  }
 
   const coreOrders: PersonalizedCoreOrder[] = coreSpecs.map((s) => {
     const sym = s.symbol.toUpperCase();
@@ -797,6 +885,7 @@ export function selectPersonalizedSatellites(params: {
   count: number;
   satelliteUsd: number;
   blockedSymbols: Set<string>;
+  archivedSymbols?: Set<string>;
   heldBySymbol?: PersonalizedPlanSummary["heldBySymbol"];
   currentInvestedTotal?: number;
   monthlyBudget?: number;
@@ -813,6 +902,7 @@ export function selectPersonalizedSatellites(params: {
     count,
     satelliteUsd,
     blockedSymbols,
+    archivedSymbols,
     heldBySymbol,
     currentInvestedTotal = 0,
     monthlyBudget = 500,
@@ -836,8 +926,17 @@ export function selectPersonalizedSatellites(params: {
     };
   }
 
-  // H6: Exclude ALL ETFs (Core + Reserve SGOV + Hedge ETFs) from Satellite stock picks
-  const individuals = top50.filter((p) => !NON_SATELLITE_ETF_SET.has(p.symbol.toUpperCase()));
+  // H6 & E4: Exclude ALL ETFs AND archived symbols from Satellite candidate universe BEFORE ranking/pyramiding
+  const archivedSet = new Set(Array.from(archivedSymbols ?? []).map((s) => s.toUpperCase()));
+  const individuals = top50.filter((p) => {
+    const sym = p.symbol.toUpperCase();
+    return !NON_SATELLITE_ETF_SET.has(sym) && !archivedSet.has(sym);
+  });
+
+  const hasValidPrice = (p: SeasonalTop50Pick): boolean => {
+    const px = Number(p.last_price);
+    return Number.isFinite(px) && px > 0;
+  };
 
   const compositeRank = (p: SeasonalTop50Pick) => {
     const base = Number(p.quality_momentum_score ?? p.all_year_score ?? 50);
@@ -869,8 +968,9 @@ export function selectPersonalizedSatellites(params: {
       .sort((a, b) => b[1].pnlPct - a[1].pnlPct);
 
     for (const [sym] of openWinners) {
+      if (archivedSet.has(sym.toUpperCase())) continue;
       const match = ranked.find((r) => r.symbol.toUpperCase() === sym.toUpperCase());
-      if (!match) continue;
+      if (!match || !hasValidPrice(match)) continue;
       const rsi = match.rsi_14 ?? 50;
       const mom = match.momentum_12_1_pct ?? 0;
       const room = maxAllowedForSymbol(sym);
@@ -886,6 +986,13 @@ export function selectPersonalizedSatellites(params: {
     if (chosen.length >= count) break;
     const sym = p.symbol.toUpperCase();
     if (chosen.some((c) => c.symbol.toUpperCase() === sym)) continue;
+    // E20: Never allocate budget to a Satellite with missing/zero/non-finite live price!
+    if (!hasValidPrice(p)) {
+      if (waitPicks.length < 4) {
+        waitPicks.push({ symbol: sym, reason: "Missing live market price — skipped until quote refreshes" });
+      }
+      continue;
+    }
     const rsi = p.rsi_14 ?? 50;
     const mom = p.momentum_12_1_pct ?? 0;
     const macroSector = normalizeMacroSector(p.sector, sym);

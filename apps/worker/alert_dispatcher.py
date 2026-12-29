@@ -525,11 +525,13 @@ class AlertDispatcher:
         event_date: str | None = None,
     ) -> dict[str, Any]:
         """Trigger #2: Regular-hours drop <= -5% OR pre/after-hours drop <= -3%."""
-        if prev_close <= 0:
-            return {"dispatched": False, "reason": "invalid_prev_close"}
+        if prev_close <= 0 or current_price <= 0:
+            return {"dispatched": False, "reason": "invalid_price_or_prev_close"}
 
         session = market_session or classify_market_session()
-        pct_change = round(((current_price - prev_close) / prev_close) * 100.0, 2)
+        # E19: Compare raw unrounded percentage so -4.996% NEVER rounds to -5.0% and fires early!
+        raw_pct_change = ((current_price - prev_close) / prev_close) * 100.0
+        pct_change = round(raw_pct_change, 2)
 
         if session == "regular":
             threshold = REGULAR_DROP_THRESHOLD_PCT
@@ -540,7 +542,7 @@ class AlertDispatcher:
         else:
             return {"dispatched": False, "reason": "market_closed", "pct_change": pct_change}
 
-        if pct_change > threshold:
+        if raw_pct_change > threshold:
             return {
                 "dispatched": False,
                 "reason": "above_threshold",

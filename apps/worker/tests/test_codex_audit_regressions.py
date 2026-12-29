@@ -584,3 +584,189 @@ async def test_m3_future_bars_rejected_and_m5_stale_top50_pruned() -> None:
     syms = [r["symbol"] for r in db.tables["seasonal_top50_picks"]]
     assert "STALE_OLD" not in syms
     assert "MSFT" in syms
+
+
+@pytest.mark.asyncio
+async def test_e13_zero_dollar_quote_never_triggers_stop_or_sandbox_closure() -> None:
+    db = _AuditFakeDB()
+    db.tables["shared_tickers"] = [{"symbol": "NVDA", "status": "active", "last_price": 0.0}]
+    db.tables["portfolio_lots"] = [
+        {"id": "l1", "symbol": "NVDA", "sleeve": "satellite", "shares": 2, "entry_price": 100.0, "stop_loss_pct": 15.0, "status": "open"}
+    ]
+    db.tables["virtual_trades"] = [
+        {"id": "vt1", "symbol": "NVDA", "entry_price": 100.0, "profit_target_pct": 15.0, "stop_loss_pct": 8.0, "status": "open"}
+    ]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+
+    res = await monitor.check_positions(price_overrides={"NVDA": 0.0}, market_session="regular")
+    assert res["portfolio_lot_alerts"] == []
+    assert res["sandbox_alerts"] == []
+    assert db.tables["virtual_trades"][0]["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_e14_out_of_order_ws_trades_never_overwrite_newer_price() -> None:
+    db = _AuditFakeDB()
+    db.tables["shared_tickers"] = [{"symbol": "NVDA", "status": "active", "last_price": 100.0}]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    ws = FinnhubWebSocketClient(WorkerSettings(), db, dispatcher, write_throttle_seconds=0.0)  # type: ignore[arg-type]
+
+    # Newer trade at t=2000 ($100) followed by late older trade at t=1000 ($80)
+    await ws._consume_message('{"type": "trade", "data": [{"s": "NVDA", "p": 100.0, "t": 2000}]}')
+    await ws._consume_message('{"type": "trade", "data": [{"s": "NVDA", "p": 80.0, "t": 1000}]}')
+    assert ws._last_trade_ts_ms["NVDA"] == 2000
+    assert db.tables["shared_tickers"][0]["last_price"] == 100.0
+
+
+@pytest.mark.asyncio
+async def test_e15_stale_extended_hours_quote_never_triggers_alert() -> None:
+    from datetime import timedelta, timezone
+
+    db = _AuditFakeDB()
+    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=8)).isoformat()
+    db.tables["shared_tickers"] = [
+        {"symbol": "NVDA", "status": "active", "last_price": 100.0, "extended_price": 70.0, "updated_at": stale_ts}
+    ]
+    db.tables["portfolio_lots"] = [
+        {"id": "l1", "symbol": "NVDA", "sleeve": "satellite", "shares": 2, "entry_price": 100.0, "stop_loss_pct": 15.0, "status": "open"}
+    ]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+
+    res = await monitor.check_positions(market_session="after_hours")
+    assert res["portfolio_lot_alerts"] == []
+    assert db.tables["validation_log"] == []
+
+
+@pytest.mark.asyncio
+async def test_e16_24_monthly_lots_consolidate_into_one_notification() -> None:
+    db = _AuditFakeDB()
+    db.tables["shared_tickers"] = [{"symbol": "NVDA", "status": "active", "last_price": 80.0}]
+    db.tables["portfolio_lots"] = [
+        {
+            "id": f"lot-{i}",
+            "symbol": "NVDA",
+            "sleeve": "satellite",
+            "shares": 1.0,
+            "entry_price": 100.0,
+            "stop_loss_pct": 15.0,
+            "status": "open",
+        }
+        for i in range(24)
+    ]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+
+    res = await monitor.check_positions(market_session="regular")
+    assert len(res["portfolio_lot_alerts"]) == 1
+    assert len(db.tables["validation_log"]) == 1
+    details = db.tables["validation_log"][0]["details"]
+    assert details["affected_lot_count"] == 24
+    assert len(details["affected_lot_ids"]) == 24
+
+
+@pytest.mark.asyncio
+async def test_e17_restart_safe_reclaim_never_resends_succeeded_email() -> None:
+    class _ReclaimMockDB(_AuditFakeDB):
+        @property
+        def configured(self) -> bool:
+            return True
+
+        async def rpc(self, fn_name: str, payload: dict[str, Any] | None = None) -> Any:
+            assert fn_name == "claim_alert_outbox"
+            key = (payload or {})["p_dedupe_key"]
+            existing = next((r for r in self.tables["alert_outbox"] if r["dedupe_key"] == key), None)
+            if existing is None:
+                return {"claimed": True, "reason": "new_claim", "channels_delivered": {}}
+            return {
+                "claimed": True,
+                "reason": "reclaimed_retry",
+                "channels_delivered": dict(existing.get("channels_delivered") or {}),
+            }
+
+    class _Http:
+        def __init__(self) -> None:
+            self.fail_discord = True
+            self.discord_calls = 0
+            self.resend_calls = 0
+
+        async def post(self, url: str, json: dict[str, Any], headers: Any = None, timeout: float = 15.0) -> Any:
+            if "discord" in url:
+                self.discord_calls += 1
+                if self.fail_discord:
+                    raise RuntimeError("Discord down")
+            elif "resend" in url:
+                self.resend_calls += 1
+
+            class _Ok:
+                def raise_for_status(self) -> None:
+                    return None
+
+            return _Ok()
+
+    db = _ReclaimMockDB()
+    http = _Http()
+    settings = WorkerSettings(
+        discord_webhook_url="https://discord.com/api/webhooks/1/secret",
+        resend_api_key="re_secret_123456789",
+        alert_email_to="owner@example.com",
+    )
+
+    # Worker process #1: Discord fails, Email succeeds
+    worker1 = AlertDispatcher(settings, db, http_client=http)  # type: ignore[arg-type]
+    r1 = await worker1.dispatch_alert(
+        dedupe_key="restart:NVDA:1",
+        symbol="NVDA",
+        event_type="urgent_risk_news",
+        trigger_source="test",
+        market_session="regular",
+        title="Risk",
+        body="Body",
+        details={},
+    )
+    assert r1["delivery_failed"] is True
+    assert http.resend_calls == 1
+
+    # Worker process #2 (brand new instance simulating restart): Discord recovers -> ONLY Discord sent, Email stays 1!
+    http.fail_discord = False
+    worker2 = AlertDispatcher(settings, db, http_client=http)  # type: ignore[arg-type]
+    r2 = await worker2.dispatch_alert(
+        dedupe_key="restart:NVDA:1",
+        symbol="NVDA",
+        event_type="urgent_risk_news",
+        trigger_source="test",
+        market_session="regular",
+        title="Risk",
+        body="Body",
+        details={},
+    )
+    assert r2["dispatched"] is True
+    assert http.discord_calls == 2
+    assert http.resend_calls == 1  # NEVER resent after restart!
+
+
+@pytest.mark.asyncio
+async def test_e19_4_996_pct_regular_drop_does_not_fire_5_pct_alert() -> None:
+    db = _AuditFakeDB()
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    # -4.996% drop (95.004 / 100.0) rounds to -5.00% at 2dp, MUST NOT trigger -5.0% alert!
+    r_under = await dispatcher.evaluate_price_drop(
+        symbol="NVDA",
+        current_price=95.004,
+        prev_close=100.0,
+        market_session="regular",
+        event_date="2027-01-15",
+    )
+    assert r_under["dispatched"] is False
+    assert r_under["reason"] == "above_threshold"
+
+    # True -5.00% drop (95.00 / 100.0) MUST trigger!
+    r_hit = await dispatcher.evaluate_price_drop(
+        symbol="NVDA",
+        current_price=95.0,
+        prev_close=100.0,
+        market_session="regular",
+        event_date="2027-01-15",
+    )
+    assert r_hit["dispatched"] is True

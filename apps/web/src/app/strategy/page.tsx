@@ -64,6 +64,8 @@ export default async function StrategyPage() {
           .filter((r) => String(r.status || "").toLowerCase() === "archived")
           .map((r) => r.symbol.toUpperCase())
       );
+      // E4: Exclude archived symbols from Top 50 candidate universe BEFORE ranking/order generation!
+      top50 = top50.filter((p) => !archivedSymbols.has((p.symbol || "").toUpperCase()));
       const activeWatchRows = watchRows.filter((r) =>
         ["active", "hydrating"].includes(String(r.status || "").toLowerCase())
       );
@@ -100,12 +102,13 @@ export default async function StrategyPage() {
             .select("*")
             .neq("status", "closed")
             .order("purchase_date", { ascending: false }),
+          // E5: Query ALL sell transactions in 45-day wash-sale window directly (unpaginated — never displaced by dividends!)
           supabase
             .from("transactions")
             .select("id,symbol,action,shares,price,total_amount,realized_pnl,executed_at,notes")
+            .eq("action", "sell")
             .gte("executed_at", fortyFiveDaysAgo)
-            .order("executed_at", { ascending: false })
-            .limit(100),
+            .order("executed_at", { ascending: false }),
         ]);
         ownerLots = (lotsRes.data as PortfolioLot[] | null) ?? [];
         recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];

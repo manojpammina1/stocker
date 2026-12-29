@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -346,6 +347,7 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
 async def health() -> dict[str, Any]:
     return {
         "status": "ok",
+        "git_sha": os.getenv("STOCKER_GIT_SHA", "unknown"),
         "max_active_tickers": MAX_ACTIVE_TICKERS,
         "ws_connected": finnhub_ws.connected,
         "finnhub_calls_last_min": market_data.finnhub_limiter.recent_call_count,

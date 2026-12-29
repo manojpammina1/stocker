@@ -6,18 +6,54 @@ Fires profit-target and stop-loss alerts via AlertDispatcher and logs to validat
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
+import math
 from typing import Any
 
-from alert_dispatcher import AlertDispatcher, classify_market_session
+from alert_dispatcher import ET_TZ, AlertDispatcher, classify_market_session
 from db import SupabaseWorkerDB
 from playbooks_engine import classify_market_regime
 from redaction import redact_exc
 from scoring_engine import compute_risk_reward
 
-import logging
-
 logger = logging.getLogger(__name__)
 RESERVE_SYMBOLS = {"SGOV", "SHV", "BIL", "USFR", "TFLO"}
+MAX_EXTENDED_QUOTE_AGE_SECONDS = 2 * 3600
+MAX_REGULAR_QUOTE_AGE_SECONDS = 24 * 3600
+
+
+def _valid_positive_price(val: Any) -> float | None:
+    """E13: Reject null, boolean, zero, negative, NaN, and Inf prices."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        px = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(px) or px <= 0:
+        return None
+    return px
+
+
+def _is_quote_fresh(updated_at: Any, session: str, now_utc: datetime) -> bool:
+    """E15: Reject stale extended-hours (>2h) or stale regular (>24h) quotes when timestamp is present."""
+    if not updated_at:
+        return True
+    try:
+        dt = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return True
+    age_sec = (now_utc - dt).total_seconds()
+    if age_sec < -300:  # Reject absurd future-dated timestamps (>5 min ahead)
+        return False
+    max_age = (
+        MAX_EXTENDED_QUOTE_AGE_SECONDS
+        if session in ("pre_market", "after_hours")
+        else MAX_REGULAR_QUOTE_AGE_SECONDS
+    )
+    return age_sec <= max_age
 
 
 class PositionMonitor:
@@ -47,7 +83,9 @@ class PositionMonitor:
 
         all_tickers = await self.db.select(
             "shared_tickers",
-            params={"select": "symbol,status,last_price,extended_price,rsi_14,ma_50,ma_200,high_52w"},
+            params={
+                "select": "symbol,status,last_price,extended_price,updated_at,rsi_14,ma_50,ma_200,high_52w"
+            },
         )
         # C2: Identify archived symbols FIRST so Top 50 cache can NEVER reintroduce them!
         archived_symbols = {
@@ -57,16 +95,23 @@ class PositionMonitor:
         }
         tickers = [r for r in all_tickers if str(r.get("status") or "active").lower() == "active"]
 
+        now_utc = datetime.now(timezone.utc)
         prices: dict[str, float] = {}
         try:
             top50 = await self.db.select(
                 "seasonal_top50_picks",
-                params={"select": "symbol,last_price"},
+                params={"select": "symbol,last_price,updated_at"},
             )
             for row in top50:
                 sym = str(row.get("symbol") or "").upper()
-                if sym and sym not in archived_symbols and row.get("last_price") is not None:
-                    prices[sym] = float(row["last_price"])
+                px = _valid_positive_price(row.get("last_price"))
+                if (
+                    sym
+                    and sym not in archived_symbols
+                    and px is not None
+                    and _is_quote_fresh(row.get("updated_at"), session, now_utc)
+                ):
+                    prices[sym] = px
         except Exception:
             pass
 
@@ -75,18 +120,29 @@ class PositionMonitor:
             sym = str(row["symbol"]).upper()
             if sym == "SPY":
                 spy_row = row
+            if not _is_quote_fresh(row.get("updated_at"), session, now_utc):
+                # E15: Stale quote -> do NOT consume stale regular or extended-hours price!
+                prices.pop(sym, None)
+                continue
             if session in ("pre_market", "after_hours"):
-                p = row.get("extended_price") or row.get("last_price")
+                p = _valid_positive_price(row.get("extended_price")) or _valid_positive_price(
+                    row.get("last_price")
+                )
             else:
-                p = row.get("last_price")
+                p = _valid_positive_price(row.get("last_price"))
             if p is not None:
-                prices[sym] = float(p)
+                prices[sym] = p
         # C2: Guarantee no archived symbol price survives from any shared source
         for arch_sym in archived_symbols:
             prices.pop(arch_sym, None)
         if price_overrides:
             for sym, p in price_overrides.items():
-                prices[sym.upper()] = float(p)
+                valid_p = _valid_positive_price(p)
+                if valid_p is not None:
+                    prices[sym.upper()] = valid_p
+                else:
+                    # E13: Explicit zero/invalid override removes any stale fallback price rather than triggering $0 stop!
+                    prices.pop(sym.upper(), None)
 
         regime_alert = await self._check_systemic_regime(spy_row, prices.get("SPY"), session)
         dip_alerts = (
@@ -284,29 +340,33 @@ class PositionMonitor:
         ]
         archived = archived_symbols or set()
         private_quotes: dict[str, float] = {}
-        results: list[dict[str, Any]] = []
+        # E16: Consolidate triggered lots by (symbol, event_type) so 24 monthly lots = 1 clean alert!
+        grouped_triggers: dict[tuple[str, str], list[dict[str, Any]]] = {}
+
         for lot in open_lots:
             sym = str(lot["symbol"]).upper()
             if str(lot.get("sleeve") or "").lower() == "reserve" or sym in RESERVE_SYMBOLS:
                 continue  # H6: Reserve T-Bills (SGOV/SHV/BIL) never trigger equity stop/target alerts
             if sym in archived:
                 continue  # C2: Never trigger alerts from archived watchlist symbols
-            live = prices.get(sym)
+            live = _valid_positive_price(prices.get(sym))
             if live is None and self.market_data is not None:
                 # Private quote lookup for owner-only holdings without publishing to shared_tickers (H1)
                 if sym not in private_quotes:
                     try:
                         q = await self.market_data.fetch_quote(sym)
-                        px = q.get("last_price") if isinstance(q, dict) else None
-                        if px is not None and float(px) > 0:
-                            private_quotes[sym] = float(px)
+                        px = _valid_positive_price(q.get("last_price") if isinstance(q, dict) else None)
+                        if px is not None:
+                            private_quotes[sym] = px
                     except Exception as exc:
                         logger.warning("Private quote lookup failed for %s: %s", sym, redact_exc(exc))
                 live = private_quotes.get(sym)
             if live is None:
                 continue
 
-            entry = float(lot["entry_price"])
+            entry = _valid_positive_price(lot.get("entry_price"))
+            if entry is None:
+                continue
             tp_pct = lot.get("profit_target_pct")
             sl_pct = lot.get("stop_loss_pct")
             if tp_pct is None and sl_pct is None:
@@ -327,24 +387,55 @@ class PositionMonitor:
             if not event_type:
                 continue
 
-            lot_id = str(lot["id"])
+            shares = float(lot.get("shares") or 0.0)
             pct = round(((live - entry) / entry) * 100.0, 2)
+            grouped_triggers.setdefault((sym, event_type), []).append(
+                {
+                    "lot_id": str(lot["id"]),
+                    "sleeve": lot.get("sleeve"),
+                    "shares": shares,
+                    "entry_price": entry,
+                    "live_price": live,
+                    "pnl_pct": pct,
+                }
+            )
+
+        day_et = datetime.now(ET_TZ).date().isoformat()
+        results: list[dict[str, Any]] = []
+        for (sym, event_type), items in grouped_triggers.items():
+            live = items[0]["live_price"]
+            lot_count = len(items)
+            total_shares = sum(i["shares"] for i in items)
+            weighted_entry = (
+                sum(i["entry_price"] * max(i["shares"], 1e-8) for i in items)
+                / sum(max(i["shares"], 1e-8) for i in items)
+            )
+            agg_pct = round(((live - weighted_entry) / weighted_entry) * 100.0, 2)
+            lot_ids = [i["lot_id"] for i in items]
+
+            lot_summary = (
+                f"Your {sym} shares"
+                if lot_count == 1
+                else f"{lot_count} of your {sym} lots ({total_shares:.4g} shares, avg entry ${weighted_entry:.2f})"
+            )
+
             if event_type == "portfolio_profit_target":
-                title = f"📈 PROFIT MILESTONE: Your {sym} is UP {pct:+.1f}% (${live:.2f})"
+                title = f"📈 PROFIT MILESTONE: Your {sym} is UP {agg_pct:+.1f}% (${live:.2f})"
                 body = (
-                    f"What happened: Your {sym} shares rose from ${entry:.2f} to ${live:.2f} ({pct:+.1f}%).\n"
+                    f"What happened: {lot_summary} rose from ${weighted_entry:.2f} to ${live:.2f} ({agg_pct:+.1f}%).\n"
                     "What to do: Great job! Don't rush to sell winners early — hold at least 366 days for lower taxes, "
                     "and only trim if this one stock grows past 15% of your total Robinhood account."
                 )
             else:
-                title = f"⚠️ BIG DIP CHECK: Your {sym} is DOWN {pct:+.1f}% (${live:.2f})"
+                title = f"⚠️ BIG DIP CHECK: Your {sym} is DOWN {agg_pct:+.1f}% (${live:.2f})"
                 body = (
-                    f"What happened: Your {sym} shares dropped from ${entry:.2f} to ${live:.2f} ({pct:+.1f}%).\n"
+                    f"What happened: {lot_summary} dropped from ${weighted_entry:.2f} to ${live:.2f} ({agg_pct:+.1f}%).\n"
                     "What to do: Check the News tab for 10 seconds. If it's just a normal market dip with no company scandal, "
                     "stay calm and HOLD (don't panic-sell!). If there's real bad business news (fraud/broken company), review selling."
                 )
+
             res = await self.alert_dispatcher.dispatch_alert(
-                dedupe_key=f"lot:{lot_id}:{event_type}",
+                dedupe_key=f"lot_group:{sym}:{event_type}:{session}:{day_et}",
                 symbol=sym,
                 event_type=event_type,
                 trigger_source="position_monitor",
@@ -352,12 +443,15 @@ class PositionMonitor:
                 title=title,
                 body=body,
                 owner_only=True,
+                trading_date_et=day_et,
                 details={
-                    "portfolio_lot_id": lot_id,
-                    "sleeve": lot.get("sleeve"),
-                    "entry_price": entry,
+                    "portfolio_lot_id": lot_ids[0],
+                    "affected_lot_ids": lot_ids,
+                    "affected_lot_count": lot_count,
+                    "sleeve": items[0]["sleeve"],
+                    "entry_price": round(weighted_entry, 4),
                     "live_price": live,
-                    "pnl_pct": pct,
+                    "pnl_pct": agg_pct,
                 },
             )
             results.append(res)

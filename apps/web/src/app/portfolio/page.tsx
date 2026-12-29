@@ -30,12 +30,13 @@ export default async function PortfolioPage() {
           .order("purchase_date", { ascending: false }),
         supabase.from("shared_tickers").select("symbol, status, last_price"),
         supabase.from("seasonal_top50_picks").select("symbol, last_price"),
+        // E5: Query ALL sell transactions in 45-day wash-sale window directly (unpaginated)
         supabase
           .from("transactions")
           .select("id,symbol,action,shares,price,total_amount,realized_pnl,executed_at,notes")
+          .eq("action", "sell")
           .gte("executed_at", fortyFiveDaysAgo)
-          .order("executed_at", { ascending: false })
-          .limit(100),
+          .order("executed_at", { ascending: false }),
       ]);
       lots = (lotsRes.data as PortfolioLot[] | null) ?? [];
       recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];

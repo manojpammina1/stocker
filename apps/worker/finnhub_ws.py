@@ -54,6 +54,7 @@ class FinnhubWebSocketClient:
         self._subscribed: set[str] = set()
         self._prev_close_cache: dict[str, float] = {}
         self._last_write_ts: dict[str, float] = {}
+        self._last_trade_ts_ms: dict[str, int] = {}
         self._ws: Any = None
 
     def stop(self) -> None:
@@ -95,6 +96,8 @@ class FinnhubWebSocketClient:
     ) -> dict[str, Any]:
         """Process a single Finnhub trade tick: update Supabase Realtime & check drop alerts."""
         clean = symbol.strip().upper()
+        if isinstance(price, bool) or not math.isfinite(float(price)) or float(price) <= 0:
+            return {"symbol": clean, "price": price, "wrote": False, "rejected": True}
         session = market_session or classify_market_session()
         now_mono = time.monotonic()
 
@@ -135,8 +138,8 @@ class FinnhubWebSocketClient:
         if not isinstance(data, list):
             return
 
-        # Keep latest valid trade per symbol within each WS batch frame (M11: reject malformed frames safely).
-        latest_by_symbol: dict[str, float] = {}
+        # Keep latest valid trade per symbol within each WS batch frame (M11 & E14: reject malformed & out-of-order frames).
+        latest_by_symbol: dict[str, tuple[int | None, float]] = {}
         for item in data:
             if not isinstance(item, dict):
                 continue
@@ -150,9 +153,33 @@ class FinnhubWebSocketClient:
                 continue
             if not math.isfinite(price) or price <= 0:
                 continue
-            latest_by_symbol[sym.strip().upper()] = price
+            clean_sym = sym.strip().upper()
 
-        for sym, price in latest_by_symbol.items():
+            raw_t = item.get("t")
+            trade_ts_ms: int | None = None
+            if raw_t is not None and not isinstance(raw_t, bool):
+                try:
+                    t_val = int(raw_t)
+                    if t_val > 0:
+                        trade_ts_ms = t_val
+                except (TypeError, ValueError, OverflowError):
+                    trade_ts_ms = None
+
+            # E14: Ignore older out-of-order trade ticks arriving after a newer timestamp!
+            prev_global_ts = self._last_trade_ts_ms.get(clean_sym)
+            if trade_ts_ms is not None and prev_global_ts is not None and trade_ts_ms < prev_global_ts:
+                continue
+
+            existing = latest_by_symbol.get(clean_sym)
+            if existing is not None:
+                prev_batch_ts = existing[0]
+                if trade_ts_ms is not None and prev_batch_ts is not None and trade_ts_ms < prev_batch_ts:
+                    continue
+            latest_by_symbol[clean_sym] = (trade_ts_ms, price)
+
+        for sym, (ts_ms, price) in latest_by_symbol.items():
+            if ts_ms is not None:
+                self._last_trade_ts_ms[sym] = max(self._last_trade_ts_ms.get(sym, 0), ts_ms)
             await self.handle_trade_tick(sym, price)
 
     async def run_forever(self) -> None:

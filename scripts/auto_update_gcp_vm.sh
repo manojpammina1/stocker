@@ -68,6 +68,7 @@ fi
 
 run_container() {
   local img="$1"
+  local sha_env="${2:-unknown}"
   sudo docker rm -f stocker-worker >/dev/null 2>&1 || true
   sudo docker run -d \
     --name stocker-worker \
@@ -78,6 +79,7 @@ run_container() {
     --log-opt max-size=10m \
     --log-opt max-file=3 \
     --env-file "${ENV_FILE}" \
+    -e "STOCKER_GIT_SHA=${sha_env}" \
     -p 127.0.0.1:8000:8000 \
     "${img}" >> "${LOG_FILE}" 2>&1
 }
@@ -93,7 +95,7 @@ wait_healthy() {
 }
 
 # H13 & N8: Catch BOTH docker run failures AND /health failures so rollback always executes!
-if run_container "${NEW_TAG}" && wait_healthy; then
+if run_container "${NEW_TAG}" "${REMOTE_SHA}" && wait_healthy; then
   sudo docker tag "${NEW_TAG}" stocker-worker:latest
   echo "${REMOTE_SHA}" > "${DEPLOYED_SHA_FILE}"
   HEALTH="$(curl -fsS http://127.0.0.1:8000/health || echo 'OK')"
@@ -112,7 +114,7 @@ if run_container "${NEW_TAG}" && wait_healthy; then
 else
   echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR: ${NEW_TAG} failed startup/health check! Rolling back to stocker-worker:previous..." >> "${LOG_FILE}"
   if sudo docker image inspect stocker-worker:previous >/dev/null 2>&1; then
-    if run_container "stocker-worker:previous" && wait_healthy; then
+    if run_container "stocker-worker:previous" "${DEPLOYED_SHA:-previous}" && wait_healthy; then
       echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Rollback SUCCESS (stocker-worker:previous healthy)." >> "${LOG_FILE}"
     else
       echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] CRITICAL: Rollback container also failed health check!" >> "${LOG_FILE}"

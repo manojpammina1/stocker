@@ -74,9 +74,12 @@ export default async function PlaybookPage() {
           .map((r) => r.symbol.toUpperCase())
       );
 
+      // E4: Exclude archived symbols from Top 50 candidate universe BEFORE ranking/order generation!
+      top50 = top50.filter((row) => !archivedSymbols.has((row.symbol || "").toUpperCase()));
+
       for (const row of top50) {
         const sym = row.symbol?.toUpperCase();
-        if (sym && !archivedSymbols.has(sym) && row.last_price != null) {
+        if (sym && !archivedSymbols.has(sym) && row.last_price != null && Number(row.last_price) > 0) {
           livePrices[sym] = Number(row.last_price);
         }
       }
@@ -105,12 +108,13 @@ export default async function PlaybookPage() {
             .select("*")
             .neq("status", "closed")
             .order("purchase_date", { ascending: false }),
+          // E5: Query ALL sell transactions in 45-day wash-sale window directly (unpaginated — never displaced by dividends!)
           supabase
             .from("transactions")
             .select("id,symbol,action,shares,price,total_amount,realized_pnl,executed_at,notes")
+            .eq("action", "sell")
             .gte("executed_at", fortyFiveDaysAgo)
-            .order("executed_at", { ascending: false })
-            .limit(100),
+            .order("executed_at", { ascending: false }),
         ]);
         ownerLots = (lotsRes.data as PortfolioLot[] | null) ?? [];
         recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];
