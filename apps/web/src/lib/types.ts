@@ -193,6 +193,7 @@ export interface NewsEvent {
   source: string | null;
   url: string | null;
   published_at: string;
+  created_at?: string | null;
   category: "noise" | "catalyst" | "urgent_risk";
   severity_score: number;
   ai_summary: string | null;

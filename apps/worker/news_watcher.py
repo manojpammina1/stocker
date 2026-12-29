@@ -151,8 +151,60 @@ class NewsWatcher:
             },
         )
 
+    async def poll_breaking_market_wire(
+        self,
+        *,
+        existing_external_ids: set[str] | None = None,
+        max_age_hours: int = 3,
+        max_items: int = 6,
+    ) -> dict[str, int]:
+        """Fast 5-min breaking market-wide wire (Finnhub /news?category=general).
+
+        Reuters/CNBC/MarketWatch wire updates far faster than Yahoo ETF syndication.
+        Only triages fresh headlines published within `max_age_hours` to protect free Gemini quota.
+        """
+        seen_ids = existing_external_ids
+        if seen_ids is None:
+            existing_rows = await self.db.select("news_events", params={"select": "external_id"})
+            seen_ids = {str(r["external_id"]) for r in existing_rows if r.get("external_id")}
+
+        processed = 0
+        alerts_fired = 0
+        cutoff_ts = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).timestamp()
+
+        try:
+            wire_items = await self.market_data.fetch_general_market_news("general")
+        except Exception as exc:
+            logger.warning("Breaking market wire poll failed: %s", exc)
+            return {"processed": 0, "alerts_fired": 0}
+
+        fresh_candidates = [
+            item
+            for item in wire_items
+            if isinstance(item.get("datetime"), (int, float))
+            and float(item["datetime"]) >= cutoff_ts
+            and item.get("headline")
+        ][:max_items]
+
+        for item in fresh_candidates:
+            raw_id = str(item.get("id") or item.get("external_id") or "").strip()
+            if not raw_id:
+                continue
+            wire_item = dict(item)
+            wire_item["id"] = f"wire-{raw_id}"
+            try:
+                res = await self.process_news_item("SPY", wire_item, existing_external_ids=seen_ids)
+                if res.get("processed"):
+                    processed += 1
+                if (res.get("alert") or {}).get("dispatched"):
+                    alerts_fired += 1
+            except Exception as exc:
+                logger.warning("Breaking wire item processing failed: %s", exc)
+
+        return {"processed": processed, "alerts_fired": alerts_fired}
+
     async def poll_all_tickers(self) -> dict[str, int]:
-        """15-minute scheduled job: poll Finnhub news for all active shared tickers."""
+        """5-minute scheduled job: poll Finnhub breaking wire + company news for active tickers."""
         tickers = await self.db.select(
             "shared_tickers",
             params={"select": "symbol", "status": "eq.active"},
@@ -160,8 +212,10 @@ class NewsWatcher:
         existing_rows = await self.db.select("news_events", params={"select": "external_id"})
         seen_ids = {str(r["external_id"]) for r in existing_rows if r.get("external_id")}
 
-        processed = 0
-        alerts_fired = 0
+        wire_res = await self.poll_breaking_market_wire(existing_external_ids=seen_ids)
+        processed = wire_res["processed"]
+        alerts_fired = wire_res["alerts_fired"]
+
         for row in tickers:
             sym = str(row["symbol"]).upper()
             try:

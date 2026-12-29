@@ -19,7 +19,7 @@ for _env_file in (REPO_ROOT / ".env", Path(__file__).resolve().parent / ".env"):
 
 MAX_ACTIVE_TICKERS = 50
 FINNHUB_MAX_REST_CALLS_PER_MIN = 60
-NEWS_POLL_INTERVAL_MINUTES = 15
+NEWS_POLL_INTERVAL_MINUTES = 5
 DEFAULT_GEMINI_MODEL = "gemini-flash-lite-latest"
 
 

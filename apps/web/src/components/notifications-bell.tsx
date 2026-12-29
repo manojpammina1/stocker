@@ -94,8 +94,8 @@ export function NotificationsBell({ previewMode }: NotificationsBellProps) {
             Live News &amp; Risk Notifications
           </DialogTitle>
           <DialogDescription>
-            Real-time catalysts and high-severity risks triaged every 15 minutes by the Stocker
-            background worker (Finnhub + Gemini Flash-Lite).
+            Breaking market wire &amp; ticker risks triaged every 5 minutes (Finnhub Live Wire +
+            Gemini Flash-Lite), plus real-time WebSocket price-drop alerts.
           </DialogDescription>
         </DialogHeader>
 
@@ -137,9 +137,19 @@ export function NotificationsBell({ previewMode }: NotificationsBellProps) {
                     </Badge>
                     {item.alert_sent && <Badge variant="warning">Alert Sent</Badge>}
                   </div>
-                  <span className="text-[11px] text-slate-400">
-                    {new Date(item.published_at).toLocaleString()}
-                  </span>
+                  <div className="text-right text-[11px] text-slate-400">
+                    <div>Published: {new Date(item.published_at).toLocaleString()}</div>
+                    {item.created_at &&
+                      Math.abs(
+                        new Date(item.created_at).getTime() - new Date(item.published_at).getTime()
+                      ) >
+                        5 * 60 * 1000 && (
+                        <div className="text-[10px] text-slate-500">
+                          {item.alert_sent ? "Alerted" : "Detected"}:{" "}
+                          {new Date(item.created_at).toLocaleTimeString()}
+                        </div>
+                      )}
+                  </div>
                 </div>
                 <p className="font-medium text-slate-100">{item.headline}</p>
                 {item.ai_summary && (

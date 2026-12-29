@@ -107,7 +107,24 @@ class MarketDataClient:
             "/company-news",
             {"symbol": symbol.upper(), "from": start.isoformat(), "to": today.isoformat()},
         )
-        return data if isinstance(data, list) else []
+        if not isinstance(data, list):
+            return []
+        return sorted(
+            (item for item in data if isinstance(item, dict)),
+            key=lambda x: float(x.get("datetime") or 0),
+            reverse=True,
+        )
+
+    async def fetch_general_market_news(self, category: str = "general") -> list[dict[str, Any]]:
+        """Fetch fast breaking market-wide wire (Reuters, CNBC, MarketWatch) via Finnhub /news."""
+        data = await self._finnhub_get("/news", {"category": category})
+        if not isinstance(data, list):
+            return []
+        return sorted(
+            (item for item in data if isinstance(item, dict)),
+            key=lambda x: float(x.get("datetime") or 0),
+            reverse=True,
+        )
 
     async def fetch_next_earnings_date(self, symbol: str) -> str | None:
         today = date.today()

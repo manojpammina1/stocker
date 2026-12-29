@@ -237,3 +237,55 @@ async def test_earnings_48h_and_daily_health_check() -> None:
     )
     assert health["dispatched"] is True
     assert len(db.tables["validation_log"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_breaking_market_wire_alerts_fresh_and_skips_stale() -> None:
+    import time
+
+    settings = WorkerSettings(discord_webhook_url="https://discord.example/webhook")
+    db = InMemoryWorkerDB()
+    http = RecordingHttpClient()
+    dispatcher = AlertDispatcher(settings, db, http_client=http)  # type: ignore[arg-type]
+
+    now_ts = int(time.time())
+
+    class StubWireMarketData(MarketDataClient):
+        async def fetch_general_market_news(self, category: str = "general") -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "88001",
+                    "headline": "Fed Announces Emergency Inter-Meeting Rate Cut Amid Bank Stress",
+                    "summary": "Markets react sharply to emergency Fed liquidity facility.",
+                    "source": "Reuters",
+                    "url": "https://example.com/fed-breaking",
+                    "datetime": now_ts - 120,  # 2 minutes ago (fresh)
+                },
+                {
+                    "id": "88002",
+                    "headline": "Old Yesterday Headline Should Be Ignored",
+                    "summary": "Stale story from 8 hours ago.",
+                    "source": "Yahoo",
+                    "url": "https://example.com/old",
+                    "datetime": now_ts - (8 * 3600),  # 8 hours ago (stale > 3h)
+                },
+            ]
+
+    watcher = NewsWatcher(
+        db=db,  # type: ignore[arg-type]
+        market_data=StubWireMarketData(settings),
+        ai_cache=StubAIClient(settings),
+        alert_dispatcher=dispatcher,
+    )
+
+    first = await watcher.poll_breaking_market_wire(max_age_hours=3)
+    assert first["processed"] == 1
+    assert first["alerts_fired"] == 1
+    assert len(http.calls) == 1
+    assert db.tables["news_events"][0]["external_id"] == "wire-88001"
+
+    # Second run must deduplicate cleanly
+    second = await watcher.poll_breaking_market_wire(max_age_hours=3)
+    assert second["processed"] == 0
+    assert second["alerts_fired"] == 0
+    assert len(http.calls) == 1
