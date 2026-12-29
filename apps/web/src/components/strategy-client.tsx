@@ -27,6 +27,7 @@ import { createBrowserSupabaseClient } from "@/lib/supabase/client";
 import {
   computePersonalizedNextMonthPlan,
   computeSystemicMarketRegime,
+  getTodayNewYorkIso,
   selectPersonalizedSatellites,
   type SqlWashSaleLock,
   type TransactionRecord,
@@ -44,12 +45,15 @@ interface StrategyClientProps {
   ownerLots?: PortfolioLot[];
   recentTransactions?: TransactionRecord[];
   sqlWashSaleLocks?: SqlWashSaleLock[];
+  washSaleUnavailable?: boolean;
+  ledgerLoadError?: string | null;
   top50: SeasonalTop50Pick[];
   holdings: SuperInvestorHolding[];
   corePrices: Record<string, number>;
   spyPrice: number;
   spyMa200?: number | null;
   spyHigh52w?: number | null;
+  spyQuoteStale?: boolean;
   watchlistSymbols: string[];
   previewMode: boolean;
 }
@@ -261,16 +265,20 @@ export function StrategyClient({
   ownerLots = [],
   recentTransactions = [],
   sqlWashSaleLocks = [],
+  washSaleUnavailable = false,
+  ledgerLoadError = null,
   top50,
   holdings,
   corePrices,
   spyPrice,
   spyMa200 = null,
   spyHigh52w = null,
+  spyQuoteStale = false,
   watchlistSymbols,
   previewMode,
 }: StrategyClientProps) {
   const router = useRouter();
+  const todayEt = getTodayNewYorkIso();
   const [monthlyBudget, setMonthlyBudget] = useState<number>(500);
   const [corePct, setCorePct] = useState<number>(70);
   const [coreBasket, setCoreBasket] = useState<CoreBasketKey>("growth_3etf");
@@ -282,18 +290,22 @@ export function StrategyClient({
   const [watchBusy, setWatchBusy] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
-  const safeBudget = Math.max(0, Math.round(Number(monthlyBudget) || 0));
+  const ordersPausedForSafety = Boolean(
+    isOwner && !previewMode && (washSaleUnavailable || ledgerLoadError)
+  );
+  const safeBudget = ordersPausedForSafety ? 0 : Math.max(0, Math.round(Number(monthlyBudget) || 0));
   const activeBasket = CORE_BASKETS[coreBasket];
 
-  // H4, H5, M2: Unified holdings-aware & regime-aware engine (100% identical to Quick View!)
+  // H4, H5, M2, R4b: Unified holdings-aware & regime-aware engine (100% identical to Quick View!)
   const marketRegime = useMemo(
     () =>
       computeSystemicMarketRegime({
         spyPrice,
         spyMa200,
         spyHigh52w,
+        spyQuoteStale,
       }),
-    [spyPrice, spyMa200, spyHigh52w]
+    [spyPrice, spyMa200, spyHigh52w, spyQuoteStale]
   );
 
   const personalPlan = useMemo(
@@ -305,6 +317,7 @@ export function StrategyClient({
         livePrices: corePrices,
         monthlyBudget: safeBudget,
         coreTargetPct: corePct,
+        asOfDateStr: todayEt,
         coreSpecs: activeBasket.slices.map((s) => ({
           symbol: s.symbol,
           name: s.name,
@@ -313,7 +326,17 @@ export function StrategyClient({
           targetPctOfCore: s.weightOfCore,
         })),
       }),
-    [isOwner, ownerLots, recentTransactions, sqlWashSaleLocks, corePrices, safeBudget, corePct, activeBasket]
+    [
+      isOwner,
+      ownerLots,
+      recentTransactions,
+      sqlWashSaleLocks,
+      corePrices,
+      safeBudget,
+      corePct,
+      todayEt,
+      activeBasket,
+    ]
   );
 
   const coreUsd = personalPlan.recommendedCoreUsd;
@@ -717,7 +740,9 @@ export function StrategyClient({
                     <div className="flex items-center justify-between text-[11px] text-slate-400">
                       <span>{etf.name}</span>
                       <span>
-                        ~{etf.estShares.toFixed(3)} sh @ {formatCurrency(etf.price)}
+                        {etf.price > 0
+                          ? `~${etf.estShares.toFixed(3)} sh @ ${formatCurrency(etf.price)}`
+                          : "Quote unavailable"}
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-500">{etf.role}</div>
@@ -725,9 +750,24 @@ export function StrategyClient({
                 ))}
               </div>
 
+              {ordersPausedForSafety && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  <span>
+                    <strong>Safety Fail-Closed:</strong> {ledgerLoadError || "Wash-sale locks could not be verified."} Recommendations paused.
+                  </span>
+                  <Button type="button" size="sm" variant="outline" onClick={() => router.refresh()}>
+                    Retry
+                  </Button>
+                </div>
+              )}
+
               {personalPlan.lockedCoreReserveUsd > 0 && (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                  All Core ETFs are under 30-day Wash-Sale Lock — {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in SGOV Reserve.
+                  All Core ETFs are under 30-day Wash-Sale Lock —{" "}
+                  {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in{" "}
+                  {personalPlan.reserveSymbol === "CASH"
+                    ? "Robinhood Brokerage Cash (SGOV & SHV locked)"
+                    : `${personalPlan.reserveSymbol} Reserve`}.
                 </div>
               )}
 
@@ -753,7 +793,11 @@ export function StrategyClient({
               {unallocatedReserveUsd > 0 && (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                   {reserveRoutingNote ||
-                    `${formatCurrency(unallocatedReserveUsd, 0)} routed to SGOV Reserve to enforce the 15% single-stock limit.`}
+                    `${formatCurrency(unallocatedReserveUsd, 0)} routed to ${
+                      personalPlan.reserveSymbol === "CASH"
+                        ? "Brokerage Cash (SGOV & SHV wash-sale locked)"
+                        : `${personalPlan.reserveSymbol} Reserve`
+                    } to enforce the 15% single-stock limit.`}
                 </div>
               )}
 

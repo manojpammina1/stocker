@@ -20,8 +20,11 @@ export default async function StrategyPage() {
     ? { VOO: 680.68, VXUS: 78.5, SCHD: 34.82, QQQM: 280.38, GLD: 400.0, SGOV: 100.4, SPY: 740.23 }
     : {};
   let spyPrice = previewMode ? 740.23 : 0;
-  let spyMa200: number | null = null;
-  let spyHigh52w: number | null = null;
+  let spyMa200: number | null = previewMode ? 680.0 : null;
+  let spyHigh52w: number | null = previewMode ? 750.0 : null;
+  let spyQuoteStale = false;
+  let washSaleUnavailable = false;
+  let ledgerLoadError: string | null = null;
 
   if (!previewMode) {
     const supabase = await createServerSupabaseClient();
@@ -39,7 +42,7 @@ export default async function StrategyPage() {
           .limit(150),
         supabase
           .from("shared_tickers")
-          .select("symbol,status,last_price,ma_200,high_52w"),
+          .select("symbol,status,last_price,ma_200,high_52w,updated_at"),
       ]);
 
       top50 = (top50Res.data as SeasonalTop50Pick[] | null) ?? [];
@@ -52,6 +55,7 @@ export default async function StrategyPage() {
               last_price: number | null;
               ma_200: number | null;
               high_52w: number | null;
+              updated_at?: string | null;
             }[]
           | null) ?? [];
       const archivedSymbols = new Set(
@@ -82,13 +86,20 @@ export default async function StrategyPage() {
           if (r.last_price != null && Number(r.last_price) > 0) spyPrice = Number(r.last_price);
           if (r.ma_200 != null) spyMa200 = Number(r.ma_200);
           if (r.high_52w != null) spyHigh52w = Number(r.high_52w);
+          if (r.updated_at) {
+            const ageMs = Date.now() - Date.parse(r.updated_at);
+            if (Number.isNaN(ageMs) || ageMs > 5 * 24 * 60 * 60 * 1000) {
+              spyQuoteStale = true;
+            }
+          }
         }
       }
       for (const archSym of archivedSymbols) {
         delete corePrices[archSym];
       }
 
-      // H4, H5, H7: Fetch owner-only holdings, sell transactions, and SQL lot-level wash-sale locks
+      // H4, H5, H7, R4d: Fetch owner-only holdings, sell transactions, and SQL lot-level wash-sale locks;
+      // distinguish empty success from failed RPC!
       if (isOwner) {
         const fortyFiveDaysAgo = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
         const [lotsRes, txRes, washRes] = await Promise.all([
@@ -105,10 +116,21 @@ export default async function StrategyPage() {
             .order("executed_at", { ascending: false }),
           supabase.rpc("get_active_wash_sale_locks"),
         ]);
+        if (lotsRes.error || txRes.error || washRes.error) {
+          washSaleUnavailable = Boolean(washRes.error || txRes.error);
+          ledgerLoadError =
+            washRes.error?.message ||
+            lotsRes.error?.message ||
+            txRes.error?.message ||
+            "Could not load authoritative owner holdings or wash-sale locks.";
+        }
         ownerLots = (lotsRes.data as PortfolioLot[] | null) ?? [];
         recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];
         sqlWashSaleLocks = (washRes.data as SqlWashSaleLock[] | null) ?? [];
       }
+    } else if (isOwner) {
+      washSaleUnavailable = true;
+      ledgerLoadError = "Supabase server client unavailable; automated recommendations paused.";
     }
   }
 
@@ -129,12 +151,15 @@ export default async function StrategyPage() {
         ownerLots={ownerLots}
         recentTransactions={recentTransactions}
         sqlWashSaleLocks={sqlWashSaleLocks}
+        washSaleUnavailable={washSaleUnavailable}
+        ledgerLoadError={ledgerLoadError}
         top50={top50}
         holdings={holdings}
         corePrices={corePrices}
         spyPrice={spyPrice}
         spyMa200={spyMa200}
         spyHigh52w={spyHigh52w}
+        spyQuoteStale={spyQuoteStale}
         watchlistSymbols={watchlistSymbols}
         previewMode={previewMode}
       />

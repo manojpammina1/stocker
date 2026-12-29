@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -84,6 +84,8 @@ class AlertDispatcher:
         self._dedupe_hydrated: bool = False
         self._inflight_locks: dict[str, asyncio.Lock] = {}
         self._channel_delivery_cache: dict[str, dict[str, Any]] = {}
+        # R6a: Fail-closed deferred claims during transient DB outages (replayed on next retry poll)
+        self._deferred_claims: dict[str, dict[str, Any]] = {}
 
     @staticmethod
     def _iso_to_et_date(raw: Any) -> str:
@@ -307,6 +309,7 @@ class AlertDispatcher:
             db_configured = bool(getattr(self.db, "configured", False))
 
             prior_channels: dict[str, Any] = dict(self._channel_delivery_cache.get(dedupe_key) or {})
+            prior_attempts = 0
             claimed_via_rpc = False
 
             if db_configured and hasattr(self.db, "rpc"):
@@ -321,35 +324,78 @@ class AlertDispatcher:
                             "p_daily_limit": daily_limit,
                         },
                     )
-                    if isinstance(claim, dict):
-                        claimed_via_rpc = True
-                        if isinstance(claim.get("channels_delivered"), dict):
-                            prior_channels = dict(claim["channels_delivered"])
-                        if not claim.get("claimed"):
-                            reason = str(claim.get("reason") or "already_sent")
-                            if reason == "already_sent":
-                                self._sent_keys.add(dedupe_key)
-                                return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
-                            if reason == "daily_quota_reached":
-                                return {
-                                    "dispatched": False,
-                                    "deduplicated": False,
-                                    "quota_exceeded": True,
-                                    "dedupe_key": dedupe_key,
-                                }
+                    if not isinstance(claim, dict):
+                        raise RuntimeError(f"Unexpected claim_alert_outbox response: {type(claim).__name__}")
+                    claimed_via_rpc = True
+                    if isinstance(claim.get("channels_delivered"), dict):
+                        prior_channels = dict(claim["channels_delivered"])
+                    prior_attempts = int(claim.get("attempts") or 0)
+                    if not claim.get("claimed"):
+                        reason = str(claim.get("reason") or "already_sent")
+                        if reason == "already_sent":
+                            self._sent_keys.add(dedupe_key)
+                            self._deferred_claims.pop(dedupe_key, None)
+                            return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
+                        if reason == "daily_quota_reached":
+                            self._deferred_claims.pop(dedupe_key, None)
                             return {
                                 "dispatched": False,
-                                "deduplicated": True,
-                                "in_flight": True,
+                                "deduplicated": False,
+                                "quota_exceeded": True,
                                 "dedupe_key": dedupe_key,
                             }
+                        return {
+                            "dispatched": False,
+                            "deduplicated": True,
+                            "in_flight": True,
+                            "dedupe_key": dedupe_key,
+                        }
                 except Exception as exc:
-                    logger.warning("claim_alert_outbox RPC fallback for %s: %s", dedupe_key, redact_exc(exc))
+                    # R6a: FAIL CLOSED! Never deliver to external Discord/Email/Push without a durable DB claim!
+                    logger.warning(
+                        "claim_alert_outbox unavailable for %s; failing closed and deferring delivery: %s",
+                        dedupe_key,
+                        redact_exc(exc),
+                    )
+                    self._deferred_claims[dedupe_key] = {
+                        "dedupe_key": dedupe_key,
+                        "symbol": symbol,
+                        "event_type": event_type,
+                        "trigger_source": trigger_source,
+                        "market_session": market_session,
+                        "title": title,
+                        "body": body,
+                        "details": details,
+                        "owner_only": owner_only,
+                        "trading_date_et": et_day,
+                        "daily_limit": daily_limit,
+                    }
+                    return {
+                        "dispatched": False,
+                        "deduplicated": False,
+                        "delivery_failed": True,
+                        "deferred": True,
+                        "reason": "outbox_claim_unavailable",
+                        "dedupe_key": dedupe_key,
+                    }
 
             if not claimed_via_rpc:
                 if await self._is_already_sent_in_db(dedupe_key):
                     return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
                 prior_channels = dict(self._channel_delivery_cache.get(dedupe_key) or prior_channels)
+                try:
+                    existing_outbox = await self.db.select(
+                        "alert_outbox",
+                        params={"select": "attempts,channels_delivered", "dedupe_key": f"eq.{dedupe_key}"},
+                    )
+                    if existing_outbox:
+                        prior_attempts = int(existing_outbox[0].get("attempts") or 0)
+                        if isinstance(existing_outbox[0].get("channels_delivered"), dict):
+                            for k, v in existing_outbox[0]["channels_delivered"].items():
+                                if v and not prior_channels.get(k):
+                                    prior_channels[k] = v
+                except Exception:
+                    pass
                 if daily_limit is not None:
                     if await self.count_sent_today(event_type, et_day) >= daily_limit:
                         return {
@@ -417,7 +463,15 @@ class AlertDispatcher:
 
             delivery_failed = channels_configured and len(failed_channels) > 0
 
-            # Record durable state + retry payload in alert_outbox (H9: retryable even after closed sandbox trade!)
+            # Record durable state + retry payload + exponential backoff in alert_outbox (R6a & R6b)
+            next_attempts = prior_attempts + 1
+            now_utc = datetime.now(timezone.utc)
+            backoff_seconds = min(3600, 30 * (2 ** min(max(0, next_attempts - 1), 7)))
+            next_retry_iso = (
+                (now_utc + timedelta(seconds=backoff_seconds)).isoformat()
+                if delivery_failed
+                else None
+            )
             retry_payload = (
                 {
                     "title": title,
@@ -431,6 +485,7 @@ class AlertDispatcher:
                 if delivery_failed
                 else None
             )
+            outbox_persisted = False
             try:
                 await self.db.insert(
                     "alert_outbox",
@@ -440,18 +495,25 @@ class AlertDispatcher:
                         "symbol": symbol,
                         "trading_date_et": et_day,
                         "status": "failed" if delivery_failed else "sent",
+                        "attempts": next_attempts,
                         "channels_delivered": merged_channels,
                         "payload": retry_payload,
+                        "next_retry_at": next_retry_iso,
                         "last_error": (
                             f"Failed channels: {', '.join(failed_channels)}" if delivery_failed else None
                         ),
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "updated_at": now_utc.isoformat(),
                     },
                     upsert=True,
                     on_conflict="dedupe_key",
                 )
+                outbox_persisted = True
             except Exception as exc:
                 logger.warning("Could not write alert_outbox for %s: %s", dedupe_key, redact_exc(exc))
+                if not delivery_failed:
+                    self._sent_keys.add(dedupe_key)
+
+            self._deferred_claims.pop(dedupe_key, None)
 
             if delivery_failed:
                 return {
@@ -459,6 +521,7 @@ class AlertDispatcher:
                     "deduplicated": False,
                     "delivery_failed": True,
                     "failed_channels": failed_channels,
+                    "outbox_persisted": outbox_persisted,
                     "dedupe_key": dedupe_key,
                     "channels": merged_channels,
                 }
@@ -466,7 +529,7 @@ class AlertDispatcher:
             self._sent_keys.add(dedupe_key)
 
             log_row = {
-                "event_time": datetime.now(timezone.utc).isoformat(),
+                "event_time": now_utc.isoformat(),
                 "market_session": market_session,
                 "symbol": symbol,
                 "event_type": event_type,
@@ -480,11 +543,15 @@ class AlertDispatcher:
                 "expected_vs_actual": None,
                 "accuracy_verified": False,
             }
-            await self.db.insert("validation_log", log_row)
+            try:
+                await self.db.insert("validation_log", log_row)
+            except Exception as exc:
+                logger.warning("Could not insert validation_log for %s: %s", dedupe_key, redact_exc(exc))
 
             return {
                 "dispatched": True,
                 "deduplicated": False,
+                "outbox_persisted": outbox_persisted,
                 "dedupe_key": dedupe_key,
                 "channels": merged_channels,
                 "validation_log": log_row,
@@ -593,23 +660,62 @@ class AlertDispatcher:
             },
         )
 
-    async def retry_failed_outbox(self, limit: int = 20) -> dict[str, int]:
-        """H9: Durable background retry worker for any failed/partial alert_outbox rows."""
+    async def retry_failed_outbox(self, limit: int = 20, *, ignore_backoff: bool = False) -> dict[str, int]:
+        """R6a & R6b: Starvation-free background retry worker (filters exhausted/payload-less jobs BEFORE LIMIT!)."""
         retried = 0
         succeeded = 0
+        now_utc = datetime.now(timezone.utc)
+
+        # 1. First retry any fail-closed deferred alerts from transient DB claim outages
+        for deferred_key in list(self._deferred_claims.keys())[:limit]:
+            item = self._deferred_claims.get(deferred_key)
+            if not item:
+                continue
+            retried += 1
+            res = await self.dispatch_alert(**item)
+            if res.get("dispatched"):
+                succeeded += 1
+
+        remaining_limit = max(0, limit - retried)
+        if remaining_limit == 0:
+            return {"retried": retried, "succeeded": succeeded}
+
+        rows: list[dict[str, Any]] = []
+        db_configured = bool(getattr(self.db, "configured", False))
         try:
-            rows = await self.db.select(
-                "alert_outbox",
-                params={
-                    "select": "dedupe_key,event_type,symbol,trading_date_et,attempts,payload",
-                    "status": "eq.failed",
-                    "order": "updated_at.asc",
-                    "limit": str(limit),
-                },
-            )
+            if db_configured and hasattr(self.db, "rpc") and not ignore_backoff:
+                rpc_rows = await self.db.rpc("get_retryable_alert_outbox", {"p_limit": remaining_limit})
+                if isinstance(rpc_rows, list):
+                    rows = rpc_rows
+            else:
+                all_failed = await self.db.select(
+                    "alert_outbox",
+                    params={
+                        "select": "dedupe_key,event_type,symbol,trading_date_et,attempts,payload,next_retry_at,updated_at",
+                        "status": "eq.failed",
+                        "order": "updated_at.asc",
+                    },
+                )
+                eligible: list[dict[str, Any]] = []
+                for r in all_failed:
+                    attempts = int(r.get("attempts") or 0)
+                    payload = r.get("payload")
+                    if attempts >= 10 or not isinstance(payload, dict) or not payload.get("title"):
+                        continue
+                    if not ignore_backoff and r.get("next_retry_at"):
+                        try:
+                            nr = datetime.fromisoformat(str(r["next_retry_at"]).replace("Z", "+00:00"))
+                            if nr.tzinfo is None:
+                                nr = nr.replace(tzinfo=timezone.utc)
+                            if nr > now_utc:
+                                continue
+                        except (ValueError, TypeError):
+                            pass
+                    eligible.append(r)
+                rows = eligible[:remaining_limit]
         except Exception as exc:
-            logger.warning("Could not query failed alert_outbox rows: %s", redact_exc(exc))
-            return {"retried": 0, "succeeded": 0}
+            logger.warning("Could not query retryable alert_outbox rows: %s", redact_exc(exc))
+            return {"retried": retried, "succeeded": succeeded}
 
         for row in rows:
             attempts = int(row.get("attempts") or 0)

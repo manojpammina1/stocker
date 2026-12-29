@@ -85,7 +85,7 @@ class PositionMonitor:
         all_tickers = await self.db.select(
             "shared_tickers",
             params={
-                "select": "symbol,status,last_price,extended_price,updated_at,rsi_14,ma_50,ma_200,high_52w"
+                "select": "symbol,status,last_price,extended_price,regular_price_updated_at,extended_price_updated_at,updated_at,rsi_14,ma_50,ma_200,high_52w"
             },
         )
         # C2: Identify archived symbols FIRST so Top 50 cache can NEVER reintroduce them!
@@ -121,18 +121,33 @@ class PositionMonitor:
             sym = str(row["symbol"]).upper()
             if sym == "SPY":
                 spy_row = row
-            if not _is_quote_fresh(row.get("updated_at"), session, now_utc):
-                # E15: Stale quote -> do NOT consume stale regular or extended-hours price!
-                prices.pop(sym, None)
-                continue
+
+            # R5: Check regular and extended-hours freshness using INDEPENDENT observation timestamps!
+            # A regular quote refresh or hydration MUST NEVER make an old extended_price look fresh!
+            reg_ts = row.get("regular_price_updated_at")
+            if reg_ts is None:
+                reg_ts = row.get("updated_at")
+            reg_fresh = _is_quote_fresh(reg_ts, "regular", now_utc)
+            reg_px = _valid_positive_price(row.get("last_price")) if reg_fresh else None
+
             if session in ("pre_market", "after_hours"):
-                p = _valid_positive_price(row.get("extended_price")) or _valid_positive_price(
-                    row.get("last_price")
-                )
+                ext_ts = row.get("extended_price_updated_at")
+                # Backward-compat only when neither new timestamp column exists on legacy fixture rows
+                if ext_ts is None and "extended_price_updated_at" not in row and "regular_price_updated_at" not in row:
+                    ext_ts = row.get("updated_at")
+                ext_fresh = _is_quote_fresh(ext_ts, session, now_utc)
+                ext_px = _valid_positive_price(row.get("extended_price")) if ext_fresh else None
+                if ext_px is not None:
+                    prices[sym] = ext_px
+                elif reg_px is not None and _is_quote_fresh(reg_ts, session, now_utc):
+                    prices[sym] = reg_px
+                else:
+                    prices.pop(sym, None)
             else:
-                p = _valid_positive_price(row.get("last_price"))
-            if p is not None:
-                prices[sym] = p
+                if reg_px is not None:
+                    prices[sym] = reg_px
+                else:
+                    prices.pop(sym, None)
         # C2: Guarantee no archived symbol price survives from any shared source
         for arch_sym in archived_symbols:
             prices.pop(arch_sym, None)

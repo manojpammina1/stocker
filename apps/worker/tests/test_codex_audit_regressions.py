@@ -888,7 +888,7 @@ async def test_h9_outbox_retry_replays_failed_sandbox_alert() -> None:
 
     # Discord recovers -> scheduled retry_failed_outbox() replays and succeeds!
     http.fail = False
-    retry_res = await dispatcher.retry_failed_outbox(limit=10)
+    retry_res = await dispatcher.retry_failed_outbox(limit=10, ignore_backoff=True)
     assert retry_res["succeeded"] == 1
     assert db.tables["alert_outbox"][0]["status"] == "sent"
     assert len(db.tables["validation_log"]) == 1

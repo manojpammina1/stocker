@@ -27,6 +27,7 @@ import {
   computeLiveMacroHedgeSignal,
   computePersonalizedNextMonthPlan,
   computeSystemicMarketRegime,
+  getTodayNewYorkIso,
   selectPersonalizedSatellites,
   type SqlWashSaleLock,
   type TransactionRecord,
@@ -53,9 +54,12 @@ interface PlaybookClientProps {
   livePrices: Record<string, number>;
   spyMa200: number | null;
   spyHigh52w: number | null;
+  spyQuoteStale?: boolean;
   initialOwnerLots: PortfolioLot[];
   recentTransactions: TransactionRecord[];
   sqlWashSaleLocks?: SqlWashSaleLock[];
+  washSaleUnavailable?: boolean;
+  ledgerLoadError?: string | null;
   recentUrgentAlerts: {
     symbol: string;
     headline: string;
@@ -168,21 +172,31 @@ export function PlaybookClient({
   livePrices,
   spyMa200,
   spyHigh52w,
+  spyQuoteStale = false,
   initialOwnerLots,
-  recentTransactions,
-  sqlWashSaleLocks = [],
+  recentTransactions: initialTransactions,
+  sqlWashSaleLocks: initialWashLocks = [],
+  washSaleUnavailable: initialWashUnavailable = false,
+  ledgerLoadError: initialLedgerError = null,
   recentUrgentAlerts,
 }: PlaybookClientProps) {
   const router = useRouter();
+  const todayEt = getTodayNewYorkIso();
   const [viewTab, setViewTab] = useState<"everyday" | "playbook">("everyday");
   const [phase, setPhase] = useState<"jan_apr" | "may_ramp">("jan_apr");
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [ownerLots, setOwnerLots] = useState<PortfolioLot[]>(initialOwnerLots);
+  const [recentTransactions, setRecentTransactions] =
+    useState<TransactionRecord[]>(initialTransactions);
+  const [sqlWashSaleLocks, setSqlWashSaleLocks] = useState<SqlWashSaleLock[]>(initialWashLocks);
+  const [washSaleUnavailable, setWashSaleUnavailable] = useState<boolean>(initialWashUnavailable);
+  const [ledgerLoadError, setLedgerLoadError] = useState<string | null>(initialLedgerError);
+  const [retryingLedger, setRetryingLedger] = useState(false);
   const [logBusy, setLogBusy] = useState(false);
   const [logMessage, setLogMessage] = useState<string | null>(null);
   const [fillModalOpen, setFillModalOpen] = useState(false);
   const [fillsConfirmed, setFillsConfirmed] = useState(false);
-  const [fillDate, setFillDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [fillDate, setFillDate] = useState<string>(todayEt);
   const [draftFills, setDraftFills] = useState<
     {
       symbol: string;
@@ -217,6 +231,50 @@ export function PlaybookClient({
     });
   }
 
+  async function refreshOwnerLedger() {
+    if (!isOwner || previewMode) return;
+    const supabase = createBrowserSupabaseClient();
+    if (!supabase) return;
+    setRetryingLedger(true);
+    try {
+      const fortyFiveDaysAgo = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
+      const [lotsRes, txRes, washRes] = await Promise.all([
+        supabase
+          .from("portfolio_lots")
+          .select("*")
+          .neq("status", "closed")
+          .order("purchase_date", { ascending: false }),
+        supabase
+          .from("transactions")
+          .select("id,symbol,action,shares,price,total_amount,realized_pnl,executed_at,notes")
+          .eq("action", "sell")
+          .gte("executed_at", fortyFiveDaysAgo)
+          .order("executed_at", { ascending: false }),
+        supabase.rpc("get_active_wash_sale_locks"),
+      ]);
+      if (lotsRes.error || txRes.error || washRes.error) {
+        setWashSaleUnavailable(Boolean(washRes.error || txRes.error));
+        setLedgerLoadError(
+          washRes.error?.message ||
+            lotsRes.error?.message ||
+            txRes.error?.message ||
+            "Could not refresh owner holdings or wash-sale locks."
+        );
+        return;
+      }
+      setOwnerLots((lotsRes.data as PortfolioLot[] | null) ?? []);
+      setRecentTransactions((txRes.data as TransactionRecord[] | null) ?? []);
+      setSqlWashSaleLocks((washRes.data as SqlWashSaleLock[] | null) ?? []);
+      setWashSaleUnavailable(false);
+      setLedgerLoadError(null);
+    } finally {
+      setRetryingLedger(false);
+    }
+  }
+
+  const ordersPausedForSafety = Boolean(
+    isOwner && !previewMode && (washSaleUnavailable || ledgerLoadError)
+  );
   const monthlyBudget = phase === "jan_apr" ? 500 : 1000;
   // H5: Consistent Top 2 Concentrated Balanced Boost policy across $500 and $1,000
   const satCount = 2;
@@ -227,8 +285,9 @@ export function PlaybookClient({
         spyPrice: livePrices.SPY || 0,
         spyMa200,
         spyHigh52w,
+        spyQuoteStale,
       }),
-    [livePrices.SPY, spyMa200, spyHigh52w]
+    [livePrices.SPY, spyMa200, spyHigh52w, spyQuoteStale]
   );
 
   const personalPlan = useMemo(
@@ -238,10 +297,20 @@ export function PlaybookClient({
         recentTransactions: isOwner ? recentTransactions : [],
         sqlWashSaleLocks: isOwner ? sqlWashSaleLocks : [],
         livePrices,
-        monthlyBudget,
+        monthlyBudget: ordersPausedForSafety ? 0 : monthlyBudget,
         coreTargetPct: 70,
+        asOfDateStr: todayEt,
       }),
-    [isOwner, ownerLots, recentTransactions, sqlWashSaleLocks, livePrices, monthlyBudget]
+    [
+      isOwner,
+      ownerLots,
+      recentTransactions,
+      sqlWashSaleLocks,
+      livePrices,
+      monthlyBudget,
+      ordersPausedForSafety,
+      todayEt,
+    ]
   );
 
   const blockedSatelliteSymbols = useMemo(() => {
@@ -291,21 +360,25 @@ export function PlaybookClient({
     [top50, recentUrgentAlerts]
   );
 
-  // Dynamic Launch Checklist always synchronized with live Balanced Boost orders (L1 & N4)
+  // Dynamic Launch Checklist always synchronized with live Balanced Boost orders & reserveSymbol (L1, N4, R12)
   const dynamicChecklist = useMemo(() => {
     const activeCoreOrders = personalPlan.coreOrders.filter((c) => c.recommendedUsd > 0);
     const activeCoreTotal = activeCoreOrders.reduce((s, c) => s + c.recommendedUsd, 0);
     const activeSatTotal = satelliteOrders.reduce((s, o) => s + o.usd, 0);
     const totalReserveOverflow = unallocatedReserveUsd + personalPlan.lockedCoreReserveUsd;
+    const reserveDest =
+      personalPlan.reserveSymbol === "CASH"
+        ? "Robinhood Brokerage Cash (SGOV & SHV wash-sale locked)"
+        : `${personalPlan.reserveSymbol} (0–3M U.S. T-Bills)`;
 
     const coreSummary =
       activeCoreOrders.length > 0
         ? activeCoreOrders.map((c) => `${c.symbol} ($${c.recommendedUsd})`).join(" · ")
-        : `All Core ETFs wash-sale locked → parked in SGOV ($${personalPlan.lockedCoreReserveUsd})`;
+        : `All Core ETFs wash-sale locked → parked in ${reserveDest} ($${personalPlan.lockedCoreReserveUsd})`;
     const satSummary =
       satelliteOrders.length > 0
         ? satelliteOrders.map((s) => `${s.symbol} ($${s.usd})`).join(" · ")
-        : `Paused into SGOV ($${unallocatedReserveUsd})`;
+        : `Paused into ${reserveDest} ($${unallocatedReserveUsd})`;
 
     return ROBINHOOD_CHECKLIST.map((item) => {
       if (item.id === "rh_month1_core") {
@@ -322,11 +395,28 @@ export function PlaybookClient({
           detail: `Use Buy in Dollars: ${satSummary}.`,
         };
       }
-      if (item.id === "rh_sgov_park" && totalReserveOverflow > 0) {
+      if (item.id === "rh_sgov_park") {
+        if (personalPlan.reserveSymbol === "CASH") {
+          return {
+            ...item,
+            title:
+              totalReserveOverflow > 0
+                ? `4. Hold Remaining Cash + $${totalReserveOverflow} Monthly Overflow in Brokerage Cash`
+                : "4. Hold Remaining Cash in Robinhood Brokerage Cash (SGOV & SHV Wash-Sale Locked)",
+            detail:
+              "Both SGOV and SHV are under 30-day wash-sale locks. Do NOT place a reserve ETF order until locks clear.",
+          };
+        }
         return {
           ...item,
-          title: `4. Park Remaining Cash + $${totalReserveOverflow} Overflow in SGOV (0–3M U.S. T-Bills)`,
-          detail: `Includes $${totalReserveOverflow} routed from this month's $${monthlyBudget} budget to respect 15% cap / wash-sale / regime guardrails.`,
+          title:
+            totalReserveOverflow > 0
+              ? `4. Park Optional Initial Reserve + $${totalReserveOverflow} Monthly Overflow in ${personalPlan.reserveSymbol}`
+              : `4. Park Optional Initial Idle Cash Reserve in ${personalPlan.reserveSymbol} (0–3M U.S. T-Bills)`,
+          detail:
+            totalReserveOverflow > 0
+              ? `Recurring monthly overflow: $${totalReserveOverflow} from this month's $${monthlyBudget} budget. Optional one-time $1,625 cash park is tracked separately.`
+              : `Optional one-time $1,625 cash reserve kept separate from your $${monthlyBudget}/mo recurring plan.`,
         };
       }
       if (item.id === "rh_log_stocker") {
@@ -342,6 +432,7 @@ export function PlaybookClient({
   }, [
     personalPlan.coreOrders,
     personalPlan.lockedCoreReserveUsd,
+    personalPlan.reserveSymbol,
     satelliteOrders,
     satCount,
     unallocatedReserveUsd,
@@ -377,7 +468,7 @@ export function PlaybookClient({
   ]);
 
   function openConfirmFillsModal() {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getTodayNewYorkIso();
     setFillDate(today);
     setFillsConfirmed(false);
     setFillError(null);
@@ -385,7 +476,8 @@ export function PlaybookClient({
     const resSym = personalPlan.reserveSymbol === "CASH" ? null : personalPlan.reserveSymbol;
     const resLivePx = resSym ? Number(livePrices[resSym] || 0) : 0;
 
-    // C3 & E20: NEVER populate fake fallback prices ($100 / $100.37) when a real live quote is missing!
+    // C3, E20, R12: NEVER populate fake fallback prices ($100 / $100.37) or create a ticker row for CASH!
+    // Keep recurring monthly overflow separate from optional one-time initial cash park.
     const rows: {
       symbol: string;
       sleeve: "core" | "satellite" | "reserve";
@@ -424,23 +516,32 @@ export function PlaybookClient({
             missingQuote: !hasPx,
           };
         }),
-      ...(resSym
+      ...(resSym && reserveTotal > 0
         ? [
             {
               symbol: resSym,
               sleeve: "reserve" as const,
-              shares:
-                resLivePx > 0
-                  ? ((reserveTotal > 0 ? reserveTotal : 1625) / resLivePx).toFixed(8)
-                  : "",
+              shares: resLivePx > 0 ? (reserveTotal / resLivePx).toFixed(8) : "",
               price: resLivePx > 0 ? resLivePx.toFixed(4) : "",
               fees: "0.00",
-              included: reserveTotal > 0,
+              included: true,
               missingQuote: resLivePx <= 0,
             },
           ]
         : []),
     ];
+    // R4d: When automated orders are paused, still allow manual entry of an independently verified fill!
+    if (rows.length === 0) {
+      rows.push({
+        symbol: "VOO",
+        sleeve: "core",
+        shares: "",
+        price: "",
+        fees: "0.00",
+        included: true,
+        missingQuote: true,
+      });
+    }
     setDraftFills(rows);
     setFillModalOpen(true);
   }
@@ -451,6 +552,16 @@ export function PlaybookClient({
     setLogBusy(true);
     setLogMessage(null);
     setFillError(null);
+
+    // R7: Reject future execution dates using America/New_York market calendar!
+    const currentEtDate = getTodayNewYorkIso();
+    if (!fillDate || fillDate > currentEtDate) {
+      setFillError(
+        `Execution date (${fillDate || "empty"}) cannot be in the future (today is ${currentEtDate} ET). Keep planned orders separate from confirmed fills.`
+      );
+      setLogBusy(false);
+      return;
+    }
 
     const includedRows = draftFills.filter((r) => r.included);
     if (includedRows.length === 0) {
@@ -543,15 +654,8 @@ export function PlaybookClient({
       });
       if (rpcErr) throw rpcErr;
 
-      const { data: refreshedLots } = await supabase
-        .from("portfolio_lots")
-        .select("*")
-        .neq("status", "closed")
-        .order("purchase_date", { ascending: false });
-
-      if (refreshedLots) {
-        setOwnerLots(refreshedLots as PortfolioLot[]);
-      }
+      // R3 & R4d: Refresh lots, recent sales, AND wash-sale locks together after confirmed fills!
+      await refreshOwnerLedger();
 
       const res = (rpcSummary ?? {}) as { inserted?: number; skipped?: number };
       setLogMessage(
@@ -585,7 +689,7 @@ export function PlaybookClient({
               variant={
                 marketRegime.regime === "systemic_crash"
                   ? "danger"
-                  : marketRegime.regime === "correction"
+                  : marketRegime.regime === "correction" || marketRegime.regime === "unknown"
                   ? "warning"
                   : "success"
               }
@@ -594,9 +698,27 @@ export function PlaybookClient({
                 ? "🔴 2008 / COVID CRASH MODE"
                 : marketRegime.regime === "correction"
                 ? "🟡 CORRECTION WARNING"
+                : marketRegime.regime === "unknown"
+                ? "⚪ REGIME DATA UNAVAILABLE"
                 : "🟢 BULL REGIME"}
             </Badge>
           </div>
+          {ordersPausedForSafety && (
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+              <span>
+                <strong>Safety Fail-Closed:</strong> {ledgerLoadError || "Wash-sale locks or holdings could not be verified."} Automated orders are paused until refreshed (independently verified fills can still be logged manually).
+              </span>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => void refreshOwnerLedger()}
+                disabled={retryingLedger}
+              >
+                {retryingLedger ? "Retrying..." : "Retry Tax & Ledger Check"}
+              </Button>
+            </div>
+          )}
           <h1 className="mt-2 text-2xl font-bold tracking-tight text-slate-100 sm:text-3xl">
             Stocker Quick View
           </h1>
@@ -813,8 +935,9 @@ export function PlaybookClient({
                         {formatCurrency(etf.recommendedUsd, 0)}
                       </div>
                       <div className="text-[10px] text-slate-500">
-                        ~{(etf.recommendedUsd / etf.price).toFixed(2)} sh @{" "}
-                        {formatCurrency(etf.price)}
+                        {etf.price > 0
+                          ? `~${(etf.recommendedUsd / etf.price).toFixed(2)} sh @ ${formatCurrency(etf.price)}`
+                          : "Quote unavailable — share estimate paused"}
                       </div>
                     </div>
                   </div>
@@ -823,34 +946,46 @@ export function PlaybookClient({
                 {personalPlan.lockedCoreReserveUsd > 0 && (
                   <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
                     All Core ETFs are under 30-day Wash-Sale Lock —{" "}
-                    {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in SGOV
-                    Reserve until lock clears.
+                    {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in{" "}
+                    {personalPlan.reserveSymbol === "CASH"
+                      ? "Robinhood Brokerage Cash (SGOV & SHV locked)"
+                      : `${personalPlan.reserveSymbol} Reserve`}{" "}
+                    until lock clears.
                   </div>
                 )}
 
-                {/* Month 1 Idle Cash Park in SGOV (Basic Robinhood earns 0% idle!) */}
+                {/* R12: Optional one-time $1,625 initial cash reserve (separate from recurring monthly overflow; honors SGOV -> SHV -> CASH!) */}
                 <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
-                      <Link
-                        href="/ticker/SGOV"
-                        className="text-base font-bold text-amber-200 hover:text-amber-100"
-                      >
-                        SGOV
-                      </Link>
+                      {personalPlan.reserveSymbol === "CASH" ? (
+                        <span className="text-base font-bold text-amber-200">BROKERAGE CASH</span>
+                      ) : (
+                        <Link
+                          href={`/ticker/${personalPlan.reserveSymbol}`}
+                          className="text-base font-bold text-amber-200 hover:text-amber-100"
+                        >
+                          {personalPlan.reserveSymbol}
+                        </Link>
+                      )}
                       <span className="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-medium text-amber-200">
-                        Cash Reserve + Dip Sniper
+                        Optional One-Time Cash Park
                       </span>
                     </div>
                     <div className="text-[11px] text-slate-300 truncate">
-                      $1,500 (Jan–Mar × $500) + $125 Dip Sniper · ~4–5% T-Bill yield
+                      {personalPlan.reserveSymbol === "CASH"
+                        ? "SGOV & SHV are wash-sale locked — keep idle cash uninvested until lock clears"
+                        : "Optional $1,500 (Jan–Mar) + $125 Dip Sniper · separate from monthly overflow"}
                     </div>
                   </div>
                   <div className="text-right shrink-0">
                     <div className="text-base font-bold text-amber-300">$1,625</div>
                     <div className="text-[10px] text-slate-400">
-                      ~{(1625 / (livePrices.SGOV || 100.37)).toFixed(2)} sh @{" "}
-                      {formatCurrency(livePrices.SGOV || 100.37)}
+                      {personalPlan.reserveSymbol === "CASH"
+                        ? "Hold as Cash (no ticker order)"
+                        : (livePrices[personalPlan.reserveSymbol] ?? 0) > 0
+                        ? `~${(1625 / livePrices[personalPlan.reserveSymbol]).toFixed(2)} sh @ ${formatCurrency(livePrices[personalPlan.reserveSymbol])}`
+                        : "Quote unavailable"}
                     </div>
                   </div>
                 </div>
@@ -1352,9 +1487,10 @@ export function PlaybookClient({
             </DialogHeader>
             <form onSubmit={submitConfirmedFills} className="space-y-3">
               <div className="flex items-center gap-3 text-xs">
-                <label className="text-slate-400 font-medium">Execution Date:</label>
+                <label className="text-slate-400 font-medium">Execution Date (ET):</label>
                 <Input
                   type="date"
+                  max={todayEt}
                   value={fillDate}
                   onChange={(e) => setFillDate(e.target.value)}
                   className="h-8 w-40 text-xs"

@@ -152,16 +152,28 @@ export function SandboxClient({
   const myTotalStake = myTrades.reduce((acc, t) => acc + t.stake_amount, 0);
   const myTotalPnl = myTrades.reduce((acc, t) => acc + t.pnlUsd, 0);
   const myReturnPct = myTotalStake > 0 ? (myTotalPnl / myTotalStake) * 100 : 0;
+  const spyTradesWithRef = myTrades.filter((t) => {
+    const snap = (t.factor_snapshot || {}) as { spy_exit_price?: number };
+    const spyRefPrice =
+      t.status === "open"
+        ? spyLivePrice
+        : typeof snap.spy_exit_price === "number" && snap.spy_exit_price > 0
+        ? snap.spy_exit_price
+        : null;
+    return Boolean(t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null);
+  });
+  const hasSpyBenchmark = spyTradesWithRef.length > 0 && myTotalStake > 0;
   const mySpyWeightedPnl = myTrades.reduce(
     (acc, t) => acc + (t.stake_amount * t.spyReturnPct) / 100,
     0
   );
-  const mySpyReturnPct = myTotalStake > 0 ? (mySpyWeightedPnl / myTotalStake) * 100 : 0;
-  const myAlphaVsSpy = myReturnPct - mySpyReturnPct;
-  // M12: Never compute a fake page-relative QQQ benchmark; use tracked QQQ sandbox trade or 0 when untracked
+  const mySpyReturnPct = hasSpyBenchmark ? (mySpyWeightedPnl / myTotalStake) * 100 : null;
+  const myAlphaVsSpy = mySpyReturnPct !== null ? myReturnPct - mySpyReturnPct : null;
+  // R14: Distinguish genuinely flat QQQ return (0.00%) from untracked/missing QQQ benchmark (null -> N/A)!
   const qqqTrade = myTrades.find((t) => t.symbol.toUpperCase() === "QQQ");
-  const myQqqReturnPct = qqqTrade ? qqqTrade.returnPct : 0;
-  const myAlphaVsQqq = myReturnPct - myQqqReturnPct;
+  const myQqqReturnPct: number | null = qqqTrade ? qqqTrade.returnPct : null;
+  const myAlphaVsQqq: number | null =
+    myQqqReturnPct !== null && myTotalStake > 0 ? myReturnPct - myQqqReturnPct : null;
 
   // Scientific 90-Day Prediction vs Actual & Factor Validation Scorecard
   const tradesWithPredictions = myTrades.filter(
@@ -336,13 +348,21 @@ export function SandboxClient({
             </CardTitle>
             <p className="text-[11px] text-slate-500">
               vs SPY:{" "}
-              <span className={myAlphaVsSpy >= 0 ? "text-emerald-400" : "text-amber-300"}>
-                {formatPercent(myAlphaVsSpy)}
-              </span>{" "}
+              {myAlphaVsSpy !== null ? (
+                <span className={myAlphaVsSpy >= 0 ? "text-emerald-400" : "text-amber-300"}>
+                  {formatPercent(myAlphaVsSpy)}
+                </span>
+              ) : (
+                <span className="text-slate-400">N/A</span>
+              )}{" "}
               · vs QQQ:{" "}
-              <span className={myAlphaVsQqq >= 0 ? "text-emerald-400" : "text-amber-300"}>
-                {formatPercent(myAlphaVsQqq)}
-              </span>
+              {myAlphaVsQqq !== null ? (
+                <span className={myAlphaVsQqq >= 0 ? "text-emerald-400" : "text-amber-300"}>
+                  {formatPercent(myAlphaVsQqq)}
+                </span>
+              ) : (
+                <span className="text-slate-400">N/A</span>
+              )}
               {spyReturn1yPct != null && qqqReturn1yPct != null && (
                 <span className="block text-[10px] text-slate-500 mt-0.5">
                   1Y Benchmarks: SPY {formatPercent(spyReturn1yPct)} · QQQ {formatPercent(qqqReturn1yPct)}

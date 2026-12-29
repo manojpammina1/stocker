@@ -279,6 +279,20 @@ const CASH_TRANSFER_CODES = new Set(["ACH", "RTP", "WIRE", "XFER", "DEP", "WDL",
  * - Blocks option codes (BTO/STC/etc.) & flags corporate actions/fees for review.
  * - Preserves signed dividend adjustments & 8-decimal fractional share precision.
  */
+/** R7: Current calendar date in America/New_York (NYSE market calendar). */
+export function getTodayNewYorkIso(now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(now);
+  const y = parts.find((p) => p.type === "year")?.value ?? "2026";
+  const m = parts.find((p) => p.type === "month")?.value ?? "01";
+  const d = parts.find((p) => p.type === "day")?.value ?? "01";
+  return `${y}-${m}-${d}`;
+}
+
 export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): RobinhoodCsvParseResult {
   const { records, unclosedQuote } = parseCsvRecords(csvText);
 
@@ -322,7 +336,7 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
     };
   }
 
-  const todayIso = asOfDateStr || new Date().toISOString().slice(0, 10);
+  const todayIso = asOfDateStr || getTodayNewYorkIso();
   const rows: ParsedRobinhoodRow[] = [];
   const errors: string[] = [];
   const reviewWarnings: string[] = [];
@@ -390,13 +404,8 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
 
     if (activityDate > todayIso) {
       errors.push(
-        `Row ${i + 1} (${symbol || "unknown"}): future activity date "${activityDate}" exceeds today (${todayIso}).`
+        `Row ${i + 1} (${symbol || "unknown"}): future activity date "${activityDate}" exceeds current market date (${todayIso} ET).`
       );
-      continue;
-    }
-
-    if (!symbol) {
-      skippedCount++;
       continue;
     }
 
@@ -408,10 +417,22 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
     } else if (transCode === "CDIV" || transCode === "DIV" || transCode === "DIVIDEND") {
       action = "dividend";
     } else {
+      if (!symbol) {
+        skippedCount++;
+        continue;
+      }
       reviewWarnings.push(
         `Row ${i + 1} (${symbol} · ${transCode}): Unrecognized transaction code skipped.`
       );
       skippedCount++;
+      continue;
+    }
+
+    // R13: Trade or dividend rows missing an Instrument symbol MUST fail validation (never silently skipped!)
+    if (!symbol) {
+      errors.push(
+        `Row ${i + 1} (${transCode}): Missing ticker Instrument symbol for ${action} transaction.`
+      );
       continue;
     }
 
@@ -445,25 +466,58 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
       const effectivePrice =
         price > 0 ? price : Number((Math.abs(rawAmount) / qty).toFixed(4));
       const gross = qty * effectivePrice;
-      const absAmt = Math.abs(rawAmount) > 0 ? Math.abs(rawAmount) : Number(gross.toFixed(2));
+      const hasExplicitAmount = idx.amount >= 0 && (cols[idx.amount] || "").trim().length > 0;
+      const absAmt = hasExplicitAmount ? Math.abs(rawAmount) : Number(gross.toFixed(2));
 
-      // Enforce reconciliation equation: Net cash = qty * price +- documented fees
-      const maxAllowedDiff = Math.max(5.0, gross * 0.05);
-      if (Math.abs(rawAmount) > 0 && Math.abs(absAmt - gross) > maxAllowedDiff) {
+      if (hasExplicitAmount && absAmt <= 0) {
         errors.push(
-          `Row ${i + 1} (${symbol} ${transCode}): Cash amount ($${absAmt.toFixed(2)}) materially disagrees with qty × price ($${gross.toFixed(2)}). Verify CSV before importing.`
+          `Row ${i + 1} (${symbol} ${transCode}): Net cash amount must be non-zero for a ${action} trade.`
         );
         continue;
       }
 
-      if (action === "sell" && absAmt > gross + 0.05) {
-        reviewWarnings.push(
-          `Row ${i + 1} (${symbol} SELL): Net proceeds ($${absAmt.toFixed(2)}) exceed qty × price ($${gross.toFixed(2)}); verify broker adjustment.`
-        );
+      // R13: Strict buy/sell cash reconciliation with documented $0.05 rounding tolerance!
+      // Buys CANNOT cost less than qty * price (negative fee); sells CANNOT yield more than qty * price.
+      const maxAllowedFee = Math.max(5.0, gross * 0.05);
+      if (action === "buy") {
+        if (hasExplicitAmount && absAmt < gross - 0.05) {
+          errors.push(
+            `Row ${i + 1} (${symbol} ${transCode}): Net purchase cash ($${absAmt.toFixed(2)}) is lower than qty × price ($${gross.toFixed(2)}) beyond $0.05 rounding tolerance. Reconcile manually.`
+          );
+          continue;
+        }
+        if (hasExplicitAmount && absAmt - gross > maxAllowedFee) {
+          errors.push(
+            `Row ${i + 1} (${symbol} ${transCode}): Cash amount ($${absAmt.toFixed(2)}) materially exceeds qty × price ($${gross.toFixed(2)}). Verify CSV before importing.`
+          );
+          continue;
+        }
+      } else {
+        if (hasExplicitAmount && absAmt > gross + 0.05) {
+          errors.push(
+            `Row ${i + 1} (${symbol} SELL): Net proceeds ($${absAmt.toFixed(2)}) exceed qty × price ($${gross.toFixed(2)}) beyond $0.05 rounding tolerance. Reconcile manually.`
+          );
+          continue;
+        }
+        if (hasExplicitAmount && gross - absAmt > maxAllowedFee) {
+          errors.push(
+            `Row ${i + 1} (${symbol} SELL): Net proceeds ($${absAmt.toFixed(2)}) are materially below qty × price ($${gross.toFixed(2)}). Verify CSV before importing.`
+          );
+          continue;
+        }
       }
+
       const rawFee =
         action === "buy" ? Math.max(0, absAmt - gross) : Math.max(0, gross - absAmt);
-      const fees = rawFee > 0.005 && rawFee <= maxAllowedDiff ? Number(rawFee.toFixed(4)) : 0;
+      const fees = rawFee > 0.005 && rawFee <= maxAllowedFee ? Number(rawFee.toFixed(4)) : 0;
+
+      const expectedCash = action === "buy" ? gross + fees : gross - fees;
+      if (hasExplicitAmount && Math.abs(absAmt - expectedCash) > 0.05) {
+        errors.push(
+          `Row ${i + 1} (${symbol} ${transCode}): Net cash ($${absAmt.toFixed(2)}) disagrees with expected ($${expectedCash.toFixed(2)}) beyond $0.05 rounding tolerance.`
+        );
+        continue;
+      }
 
       const roundedQty = Number(qty.toFixed(8));
       if (roundedQty <= 0) {
@@ -677,13 +731,25 @@ export function computePersonalizedNextMonthPlan(params: {
 
   const heldBySymbol: PersonalizedPlanSummary["heldBySymbol"] = {};
 
+  const todayEt = asOfDateStr || getTodayNewYorkIso();
+  const [ty, tm, td] = todayEt.split("-").map(Number);
+  const todayUtc = Date.UTC(ty, tm - 1, td);
+  const todayIso = todayEt;
+
   for (const lot of openLots) {
     if (lot.status === "closed") continue;
+    // R7: Exclude any future-dated acquisitions from current portfolio valuations!
+    if (lot.purchase_date && lot.purchase_date.slice(0, 10) > todayIso) continue;
     const sym = lot.symbol.toUpperCase();
-    const live = livePrices[sym] ?? Number(lot.entry_price);
+    const rawLive = livePrices[sym];
+    const live = Number.isFinite(rawLive) && rawLive > 0 ? rawLive : Number(lot.entry_price);
     const shares = Number(lot.shares);
     if (shares <= 0) continue;
-    const cost = shares * Number(lot.entry_price);
+    // R3: Include prorated acquisition fees in lot cost basis (matches SQL get_owner_portfolio_summary!)
+    const origShares = Math.max(shares, Number(lot.original_shares ?? shares));
+    const acqFees = Math.max(0, Number(lot.acquisition_fees ?? 0));
+    const proratedFee = origShares > 0 ? acqFees * (shares / origShares) : 0;
+    const cost = shares * Number(lot.entry_price) + proratedFee;
     const val = shares * live;
     const sleeve = classifySleeve(sym, lot.sleeve);
 
@@ -697,7 +763,7 @@ export function computePersonalizedNextMonthPlan(params: {
       totalCost += cost;
     }
 
-    if (sleeve !== "reserve" && computeTaxTimerDays(lot.purchase_date, asOfDateStr).isLongTerm) {
+    if (sleeve !== "reserve" && computeTaxTimerDays(lot.purchase_date, todayIso).isLongTerm) {
       longTermReadyCount++;
     }
 
@@ -728,9 +794,6 @@ export function computePersonalizedNextMonthPlan(params: {
   // H7: Merge SQL lot-level loss locks (catches mixed-lot losses inside profitable net sales!)
   // with recent sell transactions, always preserving the LATEST clearDate per symbol!
   const washClearBySymbol = new Map<string, string>();
-  const refNow = asOfDateStr ? new Date(`${asOfDateStr}T00:00:00Z`) : new Date();
-  const todayUtc = Date.UTC(refNow.getUTCFullYear(), refNow.getUTCMonth(), refNow.getUTCDate());
-  const todayIso = new Date(todayUtc).toISOString().slice(0, 10);
   const msPerDay = 1000 * 60 * 60 * 24;
 
   for (const lock of sqlWashSaleLocks) {
@@ -930,7 +993,7 @@ export function selectPersonalizedSatellites(params: {
   coreAllocatedUsd?: number;
   monthlyBudget?: number;
   reserveSymbol?: string;
-  marketRegime?: "bull" | "correction" | "systemic_crash";
+  marketRegime?: "bull" | "correction" | "systemic_crash" | "unknown";
   maxSingleStockPct?: number;
 }): {
   satelliteOrders: SatelliteOrderPick[];
@@ -961,14 +1024,16 @@ export function selectPersonalizedSatellites(params: {
   const reserveLabel =
     reserveSymbol === "CASH" ? "Brokerage Cash (SGOV/SHV wash-sale locked)" : `${reserveSymbol} Reserve`;
 
-  // M2: Enforce market regime directly on generated orders (not just a banner!)
-  if (marketRegime === "correction" || marketRegime === "systemic_crash") {
+  // M2 & R4b: Enforce market regime directly on generated orders — fail closed on UNKNOWN regime too!
+  if (marketRegime === "correction" || marketRegime === "systemic_crash" || marketRegime === "unknown") {
     return {
       satelliteOrders: [],
       waitPicks: [],
       unallocatedReserveUsd: safeSatUsd,
       reserveRoutingNote:
-        marketRegime === "systemic_crash"
+        marketRegime === "unknown"
+          ? `Regime Data Unavailable (missing/stale SPY quote or 200-MA/52W High): $${safeSatUsd} Satellite budget safely paused in ${reserveLabel} until SPY data refreshes.`
+          : marketRegime === "systemic_crash"
           ? `Crash Regime active: $${safeSatUsd} Satellite budget parked in ${reserveLabel} (deploy into VOO/QQQM in staged tranches).`
           : `Correction Regime active (SPY below 200-MA / -10%): $${safeSatUsd} Satellite budget auto-paused into ${reserveLabel}.`,
     };
@@ -1180,7 +1245,7 @@ export function selectPersonalizedSatellites(params: {
 }
 
 export interface SystemicMarketRegime {
-  regime: "bull" | "correction" | "systemic_crash";
+  regime: "bull" | "correction" | "systemic_crash" | "unknown";
   label: string;
   spyPrice: number;
   spyMa200: number | null;
@@ -1190,20 +1255,38 @@ export interface SystemicMarketRegime {
   actionSummary: string;
 }
 
-/** Deterministic Price-Action Systemic Crash Detector (2008 Housing / 2020 COVID / 2022 Rate Crash). */
+/** Deterministic Price-Action Systemic Crash Detector (2008 Housing / 2020 COVID / 2022 Rate Crash).
+ * R4b: Fails closed to UNKNOWN (pausing regime-dependent Satellite orders) when SPY price, 200-MA,
+ * or 52W High is missing, invalid, or flagged stale! */
 export function computeSystemicMarketRegime(params: {
   spyPrice: number;
   spyMa200: number | null;
   spyHigh52w: number | null;
+  spyQuoteStale?: boolean;
 }): SystemicMarketRegime {
-  const { spyPrice, spyMa200, spyHigh52w } = params;
+  const { spyPrice, spyMa200, spyHigh52w, spyQuoteStale = false } = params;
+  const hasValidSpy = Number.isFinite(spyPrice) && spyPrice > 0;
+  const hasValidMa200 = spyMa200 !== null && Number.isFinite(spyMa200) && spyMa200 > 0;
+  const hasValidHigh = spyHigh52w !== null && Number.isFinite(spyHigh52w) && spyHigh52w > 0;
+
+  if (!hasValidSpy || !hasValidMa200 || !hasValidHigh || spyQuoteStale) {
+    return {
+      regime: "unknown",
+      label: "REGIME DATA UNAVAILABLE — SATELLITE BUYS PAUSED",
+      spyPrice: hasValidSpy ? spyPrice : 0,
+      spyMa200: hasValidMa200 ? spyMa200 : null,
+      spyHigh52w: hasValidHigh ? spyHigh52w : null,
+      drawdownPct: 0,
+      belowMa200: false,
+      actionSummary:
+        "Safety Fail-Closed: Live SPY price, 200-day MA, or 52-week High is missing or stale. Regime-dependent Satellite buys are paused into Reserve until SPY market data refreshes.",
+    };
+  }
+
   // M2: Compare RAW unrounded drawdown before rounding for display ($90.04 on $100 = -9.96%, NOT -10%!)
-  const rawDdPct =
-    spyPrice > 0 && spyHigh52w && spyHigh52w > 0
-      ? ((spyPrice - spyHigh52w) / spyHigh52w) * 100
-      : 0;
+  const rawDdPct = ((spyPrice - spyHigh52w) / spyHigh52w) * 100;
   const ddPct = Number(rawDdPct.toFixed(1));
-  const belowMa200 = Boolean(spyPrice > 0 && spyMa200 && spyMa200 > 0 && spyPrice < spyMa200);
+  const belowMa200 = spyPrice < spyMa200;
 
   if (rawDdPct <= -20) {
     return {

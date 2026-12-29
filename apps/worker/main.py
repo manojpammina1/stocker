@@ -88,13 +88,16 @@ async def refresh_active_quotes_job() -> dict[str, int]:
             last_price = quote.get("last_price")
             prev_close = quote.get("prev_close") or row.get("prev_close")
             if last_price is not None and float(last_price) > 0:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                # R5: Update regular_price_updated_at ONLY; NEVER refresh extended_price_updated_at!
                 await db.update(
                     "shared_tickers",
                     {"symbol": f"eq.{sym}"},
                     {
                         "last_price": round(float(last_price), 4),
                         "prev_close": round(float(prev_close), 4) if prev_close else None,
-                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                        "regular_price_updated_at": now_iso,
+                        "updated_at": now_iso,
                     },
                 )
                 refreshed += 1
@@ -314,6 +317,7 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
     fundamentals["next_day_model"] = compute_next_day_model(bars, current_rsi=rsi_14)
     fundamentals["monthly_seasonality"] = compute_monthly_seasonality(bars)
 
+    now_iso = datetime.now(timezone.utc).isoformat()
     row: dict[str, Any] = {
         "symbol": clean,
         "status": "active",
@@ -330,25 +334,33 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         "beginner_card": beginner_card,
         "traffic_lights": traffic_lights,
         "fundamentals": fundamentals,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "regular_price_updated_at": now_iso if (last_price is not None and float(last_price) > 0) else None,
+        "updated_at": now_iso,
     }
 
-    # C2, H11, N7: Atomic Postgres row-locked upsert eliminates read-then-write hydration archive race!
-    if db.configured:
+    # C2, H11, N7, R5, R9: Atomic Postgres row-locked upsert enforces 50-ticker cap,
+    # requires prior reservation, skips archived rows, and preserves extended_price_updated_at!
+    if getattr(db, "configured", False):
         rpc_out = await db.rpc("upsert_hydrated_ticker", {"p_row": row})
         if isinstance(rpc_out, dict) and rpc_out.get("skipped_archived"):
             return {"symbol": clean, "status": "archived", "skipped_archived": True}
         return row
 
-    try:
-        cur_rows = await db.select(
-            "shared_tickers",
-            params={"select": "status", "symbol": f"eq.{clean}"},
-        )
-        if cur_rows and str(cur_rows[0].get("status") or "").lower() == "archived":
-            return {"symbol": clean, "status": "archived", "skipped_archived": True}
-    except Exception:
-        pass
+    cur_rows = await db.select(
+        "shared_tickers",
+        params={"select": "symbol,status"},
+    )
+    existing_match = next((r for r in cur_rows if str(r.get("symbol") or "").upper() == clean), None)
+    if existing_match and str(existing_match.get("status") or "").lower() == "archived":
+        return {"symbol": clean, "status": "archived", "skipped_archived": True}
+    if existing_match is None:
+        active_syms = [
+            str(r["symbol"]).upper()
+            for r in cur_rows
+            if r.get("symbol") and str(r.get("status") or "").lower() in ("active", "hydrating")
+        ]
+        enforce_ticker_cap(active_syms, clean, max_tickers=MAX_ACTIVE_TICKERS)
+        raise ValueError(f"Ticker {clean} must be reserved before hydration.")
 
     await db.insert("shared_tickers", row, upsert=True, on_conflict="symbol")
     return row
@@ -367,16 +379,32 @@ async def health() -> dict[str, Any]:
 
 
 @app.get("/ready")
-async def ready() -> dict[str, Any]:
-    """H13 & N8: Strict production readiness probe verifying config, live DB, scheduler, and Git SHA."""
+async def ready(expected_sha: str | None = None) -> dict[str, Any]:
+    """H13, N8 & R11: Strict fail-closed readiness probe verifying config, live DB, scheduler,
+    rate-limiter persistence, session-aware market feed health, and expected Git SHA."""
+    from alert_dispatcher import classify_market_session
+
+    rl_ok, rl_reason = market_data.finnhub_limiter.check_health()
+    session = classify_market_session()
+    git_sha = os.getenv("STOCKER_GIT_SHA", "unknown")
+    sha_ok = True if not expected_sha else (git_sha == expected_sha)
+
+    # Market feed health appropriate to the trading session:
+    # - Closed market (weekends/holidays/overnight): WS feed not required to be actively streaming.
+    # - Open/extended session: require live WS connection (bounded startup grace handled by wait_ready).
+    market_feed_ok = True if session == "closed" else bool(finnhub_ws.connected)
+
     checks = {
         "db_configured": db.configured,
         "worker_secret_configured": bool(settings.worker_internal_secret),
         "finnhub_configured": bool(settings.finnhub_api_key),
         "scheduler_running": bool(scheduler.running),
         "db_ok": False,
+        "rate_limiter_ok": rl_ok,
+        "market_feed_ok": market_feed_ok,
+        "git_sha_ok": sha_ok,
     }
-    if db.configured:
+    if getattr(db, "configured", False):
         try:
             await db.select("shared_tickers", params={"select": "symbol", "limit": "1"})
             checks["db_ok"] = True
@@ -386,8 +414,10 @@ async def ready() -> dict[str, Any]:
     all_ready = all(checks.values())
     payload = {
         "status": "ready" if all_ready else "not_ready",
-        "git_sha": os.getenv("STOCKER_GIT_SHA", "unknown"),
+        "git_sha": git_sha,
+        "market_session": session,
         "ws_connected": finnhub_ws.connected,
+        "rate_limiter_status": rl_reason,
         "checks": checks,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -412,7 +442,7 @@ async def add_ticker(
 
     # H10: Serialize admission & atomically enforce the 50-ticker cap via lock + PostgreSQL RPC (fail closed in prod!)
     async with _ticker_admission_lock:
-        if db.configured:
+        if getattr(db, "configured", False):
             try:
                 rpc_res = await db.rpc(
                     "reserve_shared_ticker_slot",

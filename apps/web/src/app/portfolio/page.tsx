@@ -16,8 +16,12 @@ export default async function PortfolioPage() {
   let sqlWashSaleLocks: SqlWashSaleLock[] = [];
   let sqlSummary: SqlPortfolioSummaryRow[] = [];
   const livePrices: Record<string, number> = {};
-  let spyMa200: number | null = null;
-  let spyHigh52w: number | null = null;
+  let spyMa200: number | null = previewMode ? 680.0 : null;
+  let spyHigh52w: number | null = previewMode ? 750.0 : null;
+  let spyQuoteStale = false;
+  let washSaleUnavailable = false;
+  let summaryUnavailable = false;
+  let ledgerLoadError: string | null = null;
 
   if (previewMode) {
     lots = PREVIEW_PORTFOLIO_LOTS;
@@ -33,7 +37,7 @@ export default async function PortfolioPage() {
           .from("portfolio_lots")
           .select("*")
           .order("purchase_date", { ascending: false }),
-        supabase.from("shared_tickers").select("symbol, status, last_price, ma_200, high_52w"),
+        supabase.from("shared_tickers").select("symbol, status, last_price, ma_200, high_52w, updated_at"),
         supabase
           .from("seasonal_top50_picks")
           .select("*")
@@ -49,6 +53,14 @@ export default async function PortfolioPage() {
         // H7: Authoritative SQL lot-level wash-sale locks
         supabase.rpc("get_active_wash_sale_locks"),
       ]);
+      if (lotsRes.error || txRes.error || washRes.error) {
+        washSaleUnavailable = Boolean(washRes.error || txRes.error);
+        ledgerLoadError =
+          washRes.error?.message ||
+          lotsRes.error?.message ||
+          txRes.error?.message ||
+          "Could not load authoritative owner ledger or wash-sale locks.";
+      }
       lots = (lotsRes.data as PortfolioLot[] | null) ?? [];
       recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];
       sqlWashSaleLocks = (washRes.data as SqlWashSaleLock[] | null) ?? [];
@@ -60,6 +72,7 @@ export default async function PortfolioPage() {
               last_price: number | null;
               ma_200: number | null;
               high_52w: number | null;
+              updated_at?: string | null;
             }[]
           | null) ?? [];
       const archivedSymbols = new Set(
@@ -87,17 +100,31 @@ export default async function PortfolioPage() {
         if (sym === "SPY") {
           if (row.ma_200 != null) spyMa200 = Number(row.ma_200);
           if (row.high_52w != null) spyHigh52w = Number(row.high_52w);
+          if (row.updated_at) {
+            const ageMs = Date.now() - Date.parse(row.updated_at);
+            if (Number.isNaN(ageMs) || ageMs > 5 * 24 * 60 * 60 * 1000) {
+              spyQuoteStale = true;
+            }
+          }
         }
       }
       for (const archSym of archivedSymbols) {
         delete livePrices[archSym];
       }
 
-      // M9: Deterministic PostgreSQL lot-level P&L and IRS tax timers
-      const { data: sumRows } = await supabase.rpc("get_owner_portfolio_summary", {
+      // M9 & R3: Deterministic PostgreSQL lot-level P&L and IRS tax timers
+      const { data: sumRows, error: sumErr } = await supabase.rpc("get_owner_portfolio_summary", {
         p_live_prices: livePrices,
       });
+      if (sumErr) {
+        summaryUnavailable = true;
+        ledgerLoadError = ledgerLoadError || sumErr.message;
+      }
       sqlSummary = (sumRows as SqlPortfolioSummaryRow[] | null) ?? [];
+    } else {
+      washSaleUnavailable = true;
+      summaryUnavailable = true;
+      ledgerLoadError = "Supabase server client unavailable; portfolio calculations paused.";
     }
   }
 
@@ -119,8 +146,12 @@ export default async function PortfolioPage() {
         recentTransactions={recentTransactions}
         sqlWashSaleLocks={sqlWashSaleLocks}
         sqlPortfolioSummary={sqlSummary}
+        washSaleUnavailable={washSaleUnavailable}
+        summaryUnavailable={summaryUnavailable}
+        ledgerLoadError={ledgerLoadError}
         spyMa200={spyMa200}
         spyHigh52w={spyHigh52w}
+        spyQuoteStale={spyQuoteStale}
         livePrices={livePrices}
         previewMode={previewMode}
       />

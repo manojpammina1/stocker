@@ -66,8 +66,11 @@ if sudo docker image inspect stocker-worker:latest >/dev/null 2>&1; then
   sudo docker tag stocker-worker:latest stocker-worker:previous || true
 fi
 
-STATE_DIR="/tmp/stocker-worker-state"
-mkdir -p "${STATE_DIR}"
+STATE_DIR="/var/lib/stocker-worker-state"
+sudo mkdir -p "${STATE_DIR}"
+# R10: Ensure non-root container user (worker, UID 1000) can atomically write Finnhub rate-limit state!
+sudo chown -R 1000:1000 "${STATE_DIR}"
+sudo chmod 0755 "${STATE_DIR}"
 
 run_container() {
   local img="$1"
@@ -91,10 +94,11 @@ run_container() {
 
 wait_ready() {
   local expected_sha="$1"
-  for _ in 1 2 3 4 5 6 7 8 9 10; do
+  # R11: Bounded 30s startup grace period verifying HTTP 200, "status":"ready", AND matching git_sha!
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
     sleep 2
     local body
-    body="$(curl -fsS --max-time 4 http://127.0.0.1:8000/ready 2>/dev/null || true)"
+    body="$(curl -fsS --max-time 4 "http://127.0.0.1:8000/ready?expected_sha=${expected_sha}" 2>/dev/null || true)"
     if echo "${body}" | grep -q '"status":"ready"' && echo "${body}" | grep -q "\"git_sha\":\"${expected_sha}\""; then
       return 0
     fi

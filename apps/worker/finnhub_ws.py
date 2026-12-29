@@ -104,13 +104,17 @@ class FinnhubWebSocketClient:
         wrote = False
         if force_write or (now_mono - self._last_write_ts.get(clean, 0.0)) >= self.write_throttle_seconds:
             self._last_write_ts[clean] = now_mono
+            now_iso = datetime.now(timezone.utc).isoformat()
             payload: dict[str, Any] = {
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": now_iso,
             }
+            # R5: Maintain independent regular vs extended-hours observation timestamps!
             if session == "regular":
                 payload["last_price"] = round(price, 4)
+                payload["regular_price_updated_at"] = now_iso
             else:
                 payload["extended_price"] = round(price, 4)
+                payload["extended_price_updated_at"] = now_iso
             await self.db.update("shared_tickers", {"symbol": f"eq.{clean}"}, payload)
             wrote = True
 

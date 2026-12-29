@@ -35,10 +35,18 @@ fi
 echo "==> [2/5] Building stocker-worker Docker image..."
 sudo docker build -t stocker-worker:latest "${REPO_DIR}/apps/worker"
 
-echo "==> [3/5] Starting 24/7 stocker-worker container (auto-restart + log rotation + memory cap)..."
+echo "==> [3/6] Starting 24/7 stocker-worker container (auto-restart + log rotation + memory cap)..."
 CURRENT_SHA="$(git -C "${REPO_DIR}" rev-parse HEAD)"
-STATE_DIR="/tmp/stocker-worker-state"
-mkdir -p "${STATE_DIR}"
+STATE_DIR="/var/lib/stocker-worker-state"
+sudo mkdir -p "${STATE_DIR}"
+# R10: Ensure non-root container user (worker, UID 1000) can atomically write Finnhub rate-limit state!
+sudo chown -R 1000:1000 "${STATE_DIR}"
+sudo chmod 0755 "${STATE_DIR}"
+
+if sudo docker image inspect stocker-worker:latest >/dev/null 2>&1; then
+  sudo docker tag stocker-worker:latest stocker-worker:previous || true
+fi
+
 sudo docker rm -f stocker-worker >/dev/null 2>&1 || true
 sudo docker run -d \
   --name stocker-worker \
@@ -54,7 +62,6 @@ sudo docker run -d \
   -e "STOCKER_GIT_SHA=${CURRENT_SHA}" \
   -p 127.0.0.1:8000:8000 \
   stocker-worker:latest
-echo "${CURRENT_SHA}" > "${HOME}/.stocker_deployed_sha"
 
 echo "==> [4/5] Configuring automatic HTTPS via Caddy + sslip.io..."
 PUBLIC_IP="$(curl -s -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip || curl -s https://api.ipify.org)"
@@ -101,12 +108,31 @@ EOF
 sudo systemctl daemon-reload
 sudo systemctl enable --now stocker-auto-update.timer
 
-echo "==> [6/6] Waiting 5s and verifying health endpoint..."
-sleep 5
-curl -fsS "http://127.0.0.1:8000/health" && echo ""
+echo "==> [6/6] Verifying strict /ready + expected Git SHA (up to 30s)..."
+READY_OK=0
+READY_BODY=""
+for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+  sleep 2
+  READY_BODY="$(curl -fsS --max-time 4 "http://127.0.0.1:8000/ready?expected_sha=${CURRENT_SHA}" 2>/dev/null || true)"
+  if echo "${READY_BODY}" | grep -q '"status":"ready"' && echo "${READY_BODY}" | grep -q "\"git_sha\":\"${CURRENT_SHA}\""; then
+    READY_OK=1
+    break
+  fi
+done
+
+if [ "${READY_OK}" -ne 1 ]; then
+  echo "ERROR: stocker-worker failed strict /ready verification for SHA ${CURRENT_SHA}!"
+  echo "Last response: ${READY_BODY:-<unreachable>}"
+  echo "Refusing to record ${HOME}/.stocker_deployed_sha."
+  exit 1
+fi
+
+# R11: Write deployed SHA ONLY AFTER strict readiness + SHA match succeeds!
+echo "${CURRENT_SHA}" > "${HOME}/.stocker_deployed_sha"
+echo "${READY_BODY}"
 echo ""
 echo "================================================================"
-echo "SUCCESS! Stocker 24/7 Worker is LIVE (with 5-min auto-updates)!"
+echo "SUCCESS! Stocker 24/7 Worker is READY (SHA ${CURRENT_SHA:0:7}, 5-min auto-updates)!"
 echo "Copy this HTTPS URL and paste it to connect Vercel:"
 echo "  https://${DOMAIN}"
 echo "================================================================"

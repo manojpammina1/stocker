@@ -44,6 +44,7 @@ class MarketDataClient:
             max_calls=FINNHUB_MAX_REST_CALLS_PER_MIN,
             period_seconds=60.0,
             state_file=state_file,
+            require_persistence=bool(state_file),
         )
         self.twelve_data_limiter = SlidingWindowRateLimiter(max_calls=7, period_seconds=62.0)
         self._spy_bars_cache: tuple[float, list[dict[str, Any]]] | None = None

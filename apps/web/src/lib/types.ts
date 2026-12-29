@@ -226,7 +226,9 @@ export interface PortfolioLot {
   symbol: string;
   sleeve: "core" | "satellite" | "reserve";
   shares: number;
+  original_shares?: number | null;
   entry_price: number;
+  acquisition_fees?: number | null;
   purchase_date: string;
   target_weight_pct: number | null;
   profit_target_pct: number | null;
