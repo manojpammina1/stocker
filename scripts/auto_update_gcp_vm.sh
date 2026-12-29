@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # Hands-free 5-minute auto-updater for Stocker 24/7 Worker on Google Cloud VM.
-# Checks GitHub origin/main; if apps/worker/ changed, rebuilds & restarts the container cleanly
-# and prunes dangling Docker layers so the 20GB Always-Free disk stays lean.
+# Fixes Audit Finding H13:
+# - Tracks DEPLOYED_SHA separately from Git HEAD (failed builds ALWAYS retry).
+# - Builds immutable SHA-tagged images while preserving stocker-worker:previous.
+# - Verifies /health readiness (20s timeout); automatically rolls back to previous image on failure.
+# - Enforces bounded Docker log rotation & memory caps for 1GB e2-micro VMs.
 
 set -euo pipefail
 
 REPO_DIR="${HOME}/stocker"
 ENV_FILE="${REPO_DIR}/.env"
+DEPLOYED_SHA_FILE="${HOME}/.stocker_deployed_sha"
 LOCK_FILE="/tmp/stocker-auto-update.lock"
 LOG_FILE="${HOME}/stocker-auto-update.log"
 
@@ -18,36 +22,78 @@ fi
 cd "${REPO_DIR}"
 git fetch --quiet origin main
 
-LOCAL_SHA="$(git rev-parse HEAD)"
 REMOTE_SHA="$(git rev-parse origin/main)"
+DEPLOYED_SHA="$(cat "${DEPLOYED_SHA_FILE}" 2>/dev/null || echo '')"
+LOCAL_SHA="$(git rev-parse HEAD)"
 
-if [ "${LOCAL_SHA}" = "${REMOTE_SHA}" ]; then
+if [ "${DEPLOYED_SHA}" = "${REMOTE_SHA}" ] && [ "${LOCAL_SHA}" = "${REMOTE_SHA}" ]; then
   exit 0
 fi
 
-WORKER_CHANGED="$(git diff --name-only "${LOCAL_SHA}" "${REMOTE_SHA}" -- apps/worker/ || true)"
-echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Updating ${LOCAL_SHA:0:7} -> ${REMOTE_SHA:0:7}" >> "${LOG_FILE}"
+BASE_DIFF_SHA="${DEPLOYED_SHA:-${LOCAL_SHA}}"
+WORKER_CHANGED="$(git diff --name-only "${BASE_DIFF_SHA}" "${REMOTE_SHA}" -- apps/worker/ 2>/dev/null || echo 'apps/worker/')"
+echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Syncing ${BASE_DIFF_SHA:0:7} -> ${REMOTE_SHA:0:7}" >> "${LOG_FILE}"
 
 git pull --ff-only origin main >> "${LOG_FILE}" 2>&1
 
 if [ -z "${WORKER_CHANGED}" ]; then
+  echo "${REMOTE_SHA}" > "${DEPLOYED_SHA_FILE}"
   echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Frontend/docs only change; skipping worker restart." >> "${LOG_FILE}"
   exit 0
 fi
 
-echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Worker files changed; rebuilding Docker container..." >> "${LOG_FILE}"
-sudo docker build -t stocker-worker:latest "${REPO_DIR}/apps/worker" >> "${LOG_FILE}" 2>&1
-sudo docker rm -f stocker-worker >/dev/null 2>&1 || true
-sudo docker run -d \
-  --name stocker-worker \
-  --restart unless-stopped \
-  --env-file "${ENV_FILE}" \
-  -p 127.0.0.1:8000:8000 \
-  stocker-worker:latest >> "${LOG_FILE}" 2>&1
+NEW_TAG="stocker-worker:${REMOTE_SHA:0:12}"
+echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Worker changed; building ${NEW_TAG}..." >> "${LOG_FILE}"
 
-sleep 5
-HEALTH="$(curl -fsS http://127.0.0.1:8000/health || echo 'HEALTH_CHECK_FAILED')"
-echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Restart complete. Health: ${HEALTH}" >> "${LOG_FILE}"
+if ! timeout 600 sudo docker build -t "${NEW_TAG}" "${REPO_DIR}/apps/worker" >> "${LOG_FILE}" 2>&1; then
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR: Docker build failed; keeping running container untouched and will retry." >> "${LOG_FILE}"
+  exit 1
+fi
 
-# Keep Always-Free 20GB disk tidy by pruning old unused layers
-sudo docker image prune -f >/dev/null 2>&1 || true
+# Preserve current working image for automatic rollback
+if sudo docker image inspect stocker-worker:latest >/dev/null 2>&1; then
+  sudo docker tag stocker-worker:latest stocker-worker:previous || true
+fi
+
+run_container() {
+  local img="$1"
+  sudo docker rm -f stocker-worker >/dev/null 2>&1 || true
+  sudo docker run -d \
+    --name stocker-worker \
+    --restart unless-stopped \
+    --memory=650m \
+    --memory-swap=1g \
+    --log-driver json-file \
+    --log-opt max-size=10m \
+    --log-opt max-file=3 \
+    --env-file "${ENV_FILE}" \
+    -p 127.0.0.1:8000:8000 \
+    "${img}" >> "${LOG_FILE}" 2>&1
+}
+
+wait_healthy() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 2
+    if curl -fsS --max-time 4 http://127.0.0.1:8000/health | grep -q '"status":"ok"'; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+run_container "${NEW_TAG}"
+
+if wait_healthy; then
+  sudo docker tag "${NEW_TAG}" stocker-worker:latest
+  echo "${REMOTE_SHA}" > "${DEPLOYED_SHA_FILE}"
+  HEALTH="$(curl -fsS http://127.0.0.1:8000/health || echo 'OK')"
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Deploy SUCCESS (${NEW_TAG}). Health: ${HEALTH}" >> "${LOG_FILE}"
+  sudo docker image prune -f >/dev/null 2>&1 || true
+else
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR: ${NEW_TAG} failed health check! Rolling back to stocker-worker:previous..." >> "${LOG_FILE}"
+  if sudo docker image inspect stocker-worker:previous >/dev/null 2>&1; then
+    run_container "stocker-worker:previous"
+    echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Rollback complete." >> "${LOG_FILE}"
+  fi
+  exit 1
+fi

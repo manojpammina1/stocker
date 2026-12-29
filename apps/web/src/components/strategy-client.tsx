@@ -24,7 +24,7 @@ import {
   YAxis,
 } from "recharts";
 import { createBrowserSupabaseClient } from "@/lib/supabase/client";
-import { normalizeMacroSector } from "@/lib/robinhood-sync";
+import { selectPersonalizedSatellites } from "@/lib/robinhood-sync";
 import type { Profile, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -186,8 +186,6 @@ const SPLIT_PRESETS = [
   { key: "60_40", label: "60% Core / 40% Satellite (Growth Tilt)", corePct: 60 },
 ];
 
-const ETF_SYMBOLS = new Set(["SPY", "VOO", "QQQ", "QQQM", "VXUS", "SCHD"]);
-
 function daysUntilDate(isoDate: string | null | undefined): number | null {
   if (!isoDate) return null;
   const parsed = Date.parse(`${isoDate}T00:00:00Z`);
@@ -289,82 +287,20 @@ export function StrategyClient({
     });
   }, [activeBasket, coreUsd, corePrices, corePct]);
 
-  // Smart Satellite Selection (matches Quick View exact Price-Action + Volatility Guard + Macro Sector cap):
-  const { topSatellites, waitList } = useMemo(() => {
-    const individuals = top50.filter((p) => !ETF_SYMBOLS.has(p.symbol.toUpperCase()));
-    const compositeRank = (p: SeasonalTop50Pick) => {
-      const base = Number(p.quality_momentum_score ?? p.all_year_score ?? 50);
-      const worst90 = Number(p.stress_worst_90d_pct ?? -20);
-      const crashPenalty = worst90 < -35 ? (Math.abs(worst90) - 35) * 0.8 : 0;
-      return base - crashPenalty;
-    };
-    const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
+  // Unified Balanced Boost Satellite Allocator (100% identical to Quick View — fixes H4/H5/H6):
+  const { topSatellites, waitList, unallocatedReserveUsd } = useMemo(() => {
+    const res = selectPersonalizedSatellites({
+      top50,
+      count: 2,
+      satelliteUsd,
+      blockedSymbols: new Set<string>(),
+      currentInvestedTotal: 0,
+      monthlyBudget: safeBudget,
+      marketRegime: "bull",
+      maxSingleStockPct: 15,
+    });
 
-    const targetCount = safeBudget >= 1000 ? 3 : 2;
-    const chosen: SeasonalTop50Pick[] = [];
-    const seenSectors = new Set<string>();
-    const waiting: { pick: SeasonalTop50Pick; waitReason: string }[] = [];
-
-    for (const p of ranked) {
-      const rsi = p.rsi_14 ?? 50;
-      const mom = p.momentum_12_1_pct ?? 0;
-      const sectorKey = normalizeMacroSector(p.sector, p.symbol);
-
-      if (rsi > 68) {
-        if (waiting.length < 3) {
-          waiting.push({
-            pick: p,
-            waitReason: `Overheated RSI ${rsi.toFixed(0)} — wait for pullback under 65`,
-          });
-        }
-        continue;
-      }
-
-      if (mom < 0) {
-        if ((p.superinvestor_count ?? 0) >= 2 && waiting.length < 4) {
-          waiting.push({
-            pick: p,
-            waitReason: `${p.superinvestor_count}/6 Legends own it, but 12–1 Mom is ${mom.toFixed(1)}% — wait for uptrend flip`,
-          });
-        }
-        continue;
-      }
-
-      if (seenSectors.has(sectorKey)) {
-        continue;
-      }
-
-      chosen.push(p);
-      seenSectors.add(sectorKey);
-      if (chosen.length >= targetCount) break;
-    }
-
-    // Fallback if strict filter returned fewer than targetCount
-    if (chosen.length < targetCount) {
-      for (const p of ranked) {
-        if (!chosen.some((c) => c.symbol === p.symbol)) {
-          chosen.push(p);
-          if (chosen.length >= targetCount) break;
-        }
-      }
-    }
-
-    // Ensure high-consensus 13F stocks with negative momentum (like GOOGL 4/6 legends) show up in Wait Radar
-    for (const p of ranked) {
-      if (
-        (p.superinvestor_count ?? 0) >= 3 &&
-        !chosen.some((c) => c.symbol === p.symbol) &&
-        !waiting.some((w) => w.pick.symbol === p.symbol)
-      ) {
-        waiting.push({
-          pick: p,
-          waitReason: `${p.superinvestor_count}/6 Legends own it, but 12–1 Mom is ${(p.momentum_12_1_pct ?? 0).toFixed(1)}% — watch for momentum turn`,
-        });
-      }
-    }
-
-    const perStock = chosen.length > 0 ? Math.round(satelliteUsd / chosen.length) : 0;
-    const enriched = chosen.map((p) => {
+    const enriched = res.satelliteOrders.map((p) => {
       const earnDays = daysUntilDate(p.next_earnings_date);
       const rsi = p.rsi_14 ?? 50;
       let entryBadge: { label: string; variant: "success" | "warning" } = {
@@ -379,14 +315,21 @@ export function StrategyClient({
 
       return {
         ...p,
-        allocUsd: perStock,
-        estShares: p.last_price && p.last_price > 0 ? perStock / p.last_price : 0,
+        allocUsd: p.usd,
+        estShares: p.last_price && p.last_price > 0 ? p.usd / p.last_price : 0,
         earnDays,
         entryBadge,
       };
     });
 
-    return { topSatellites: enriched, waitList: waiting.slice(0, 4) };
+    return {
+      topSatellites: enriched,
+      waitList: res.waitPicks.map((w) => ({
+        pick: { symbol: w.symbol } as SeasonalTop50Pick,
+        waitReason: w.reason,
+      })),
+      unallocatedReserveUsd: res.unallocatedReserveUsd,
+    };
   }, [top50, safeBudget, satelliteUsd]);
 
   const dcaSeries = useMemo(() => simulateDcaSeries(safeBudget, corePct), [safeBudget, corePct]);
@@ -728,6 +671,12 @@ export function StrategyClient({
                   {formatCurrency(satelliteUsd, 0)}/mo
                 </span>
               </div>
+
+              {unallocatedReserveUsd > 0 && (
+                <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                  {formatCurrency(unallocatedReserveUsd, 0)} routed to SGOV Reserve to enforce the 15% single-stock limit.
+                </div>
+              )}
 
               <div className="grid gap-2.5 sm:grid-cols-2">
                 {topSatellites.map((pick) => (

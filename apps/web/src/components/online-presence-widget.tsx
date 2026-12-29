@@ -104,11 +104,8 @@ export function OnlinePresenceWidget({ profile, previewMode }: OnlinePresenceWid
           await channel.track({
             sessionId: sid,
             role: profile.role,
-            label:
-              profile.role === "owner"
-                ? profile.display_name || "Owner (You)"
-                : "Friend Guest",
-            page: pathname || "/playbook",
+            label: profile.role === "owner" ? "Owner" : "Friend Guest",
+            page: profile.role === "owner" ? "/active" : pathname || "/playbook",
             joinedAt: joinedAtRef.current,
           } satisfies PresencePayload);
         }
@@ -128,11 +125,8 @@ export function OnlinePresenceWidget({ profile, previewMode }: OnlinePresenceWid
     channel.track({
       sessionId: sessionIdRef.current,
       role: profile.role,
-      label:
-        profile.role === "owner"
-          ? profile.display_name || "Owner (You)"
-          : "Friend Guest",
-      page: pathname || "/playbook",
+      label: profile.role === "owner" ? "Owner" : "Friend Guest",
+      page: profile.role === "owner" ? "/active" : pathname || "/playbook",
       joinedAt: joinedAtRef.current,
     } satisfies PresencePayload);
   }, [pathname, previewMode, profile.role, profile.display_name]);

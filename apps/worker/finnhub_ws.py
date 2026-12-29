@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import random
 import time
 from datetime import datetime, timezone
@@ -21,6 +22,7 @@ import websockets
 from alert_dispatcher import AlertDispatcher, classify_market_session
 from config import MAX_ACTIVE_TICKERS, WorkerSettings
 from db import SupabaseWorkerDB
+from redaction import redact_exc
 
 logger = logging.getLogger(__name__)
 
@@ -126,16 +128,29 @@ class FinnhubWebSocketClient:
             payload = json.loads(raw_message)
         except json.JSONDecodeError:
             return
-        if payload.get("type") != "trade":
+        if not isinstance(payload, dict) or payload.get("type") != "trade":
             return
 
-        # Keep latest trade per symbol within each WS batch frame.
+        data = payload.get("data")
+        if not isinstance(data, list):
+            return
+
+        # Keep latest valid trade per symbol within each WS batch frame (M11: reject malformed frames safely).
         latest_by_symbol: dict[str, float] = {}
-        for item in payload.get("data") or []:
+        for item in data:
+            if not isinstance(item, dict):
+                continue
             sym = item.get("s")
-            price = item.get("p")
-            if sym and price is not None:
-                latest_by_symbol[str(sym).upper()] = float(price)
+            raw_price = item.get("p")
+            if not isinstance(sym, str) or not sym.strip() or raw_price is None:
+                continue
+            try:
+                price = float(raw_price)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(price) or price <= 0:
+                continue
+            latest_by_symbol[sym.strip().upper()] = price
 
         for sym, price in latest_by_symbol.items():
             await self.handle_trade_tick(sym, price)
@@ -178,10 +193,12 @@ class FinnhubWebSocketClient:
                 self.connected = False
                 self._ws = None
                 attempt += 1
-                backoff = min(self.max_backoff_seconds, self.base_backoff_seconds * (2 ** (attempt - 1)))
+                # M11: Bound exponent so long outages never overflow float power
+                exponent = min(attempt - 1, 10)
+                backoff = min(self.max_backoff_seconds, self.base_backoff_seconds * (2 ** exponent))
                 jitter = random.uniform(0.0, min(1.5, backoff * 0.25))
                 delay = backoff + jitter
-                logger.warning("Finnhub WS disconnected (%s); reconnecting in %.2fs", exc, delay)
+                logger.warning("Finnhub WS disconnected (%s); reconnecting in %.2fs", redact_exc(exc), delay)
                 try:
                     await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
                 except asyncio.TimeoutError:

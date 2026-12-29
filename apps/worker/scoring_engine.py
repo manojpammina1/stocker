@@ -7,7 +7,7 @@ and 366-day tax timers are computed strictly in deterministic Python/SQL—never
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
-from datetime import date
+from datetime import date, timedelta
 from typing import Any
 
 WEIGHTS: dict[str, float] = {
@@ -189,14 +189,26 @@ def compute_traffic_lights(
 
 
 def compute_tax_timer(purchase_date: date, as_of: date | None = None) -> dict[str, Any]:
-    """Deterministic 366-day long-term capital gains holding clock."""
+    """IRS-accurate long-term capital gains holding clock (leap-year safe).
+
+    IRS Pub 550 requires holding MORE than 1 full calendar year (strictly after the
+    1-year calendar anniversary; e.g. Mar 1, 2027 -> eligible Mar 2, 2028).
+    """
     reference = as_of or date.today()
     days_held = max(0, (reference - purchase_date).days)
-    days_remaining = max(0, 366 - days_held)
+    # 1-year calendar anniversary (Feb 29 -> Mar 1 in non-leap years)
+    try:
+        anniversary = date(purchase_date.year + 1, purchase_date.month, purchase_date.day)
+    except ValueError:
+        anniversary = date(purchase_date.year + 1, 3, 1)
+    eligible_date = anniversary + timedelta(days=1)
+    is_long_term = reference >= eligible_date
+    days_remaining = 0 if is_long_term else max(1, (eligible_date - reference).days)
     return {
         "days_held": days_held,
         "days_remaining": days_remaining,
-        "is_long_term": days_remaining == 0,
+        "is_long_term": is_long_term,
+        "eligible_date": eligible_date.isoformat(),
     }
 
 

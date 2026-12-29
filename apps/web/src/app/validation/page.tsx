@@ -15,11 +15,13 @@ export default async function ValidationPage() {
   } else {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
+      const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
       const { data } = await supabase
         .from("validation_log")
         .select("*")
+        .gte("event_time", ninetyDaysAgo)
         .order("event_time", { ascending: false })
-        .limit(200);
+        .limit(500);
       logs = (data as ValidationLogRow[] | null) ?? [];
     }
   }

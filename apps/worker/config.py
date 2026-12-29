@@ -40,7 +40,7 @@ class WorkerSettings:
     alert_email_to: str = ""
     vapid_private_key: str = ""
     vapid_claims_sub: str = "mailto:alerts@example.com"
-    worker_internal_secret: str = "dev-worker-secret"
+    worker_internal_secret: str = ""
     port: int = 8000
 
     @classmethod
@@ -64,6 +64,6 @@ class WorkerSettings:
             alert_email_to=os.getenv("ALERT_EMAIL_TO", ""),
             vapid_private_key=os.getenv("VAPID_PRIVATE_KEY", ""),
             vapid_claims_sub=os.getenv("VAPID_CLAIMS_SUB", "mailto:alerts@example.com"),
-            worker_internal_secret=os.getenv("WORKER_INTERNAL_SECRET", "dev-worker-secret"),
+            worker_internal_secret=os.getenv("WORKER_INTERNAL_SECRET", "").strip(),
             port=int(os.getenv("PORT", "8000")),
         )

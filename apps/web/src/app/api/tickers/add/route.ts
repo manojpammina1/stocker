@@ -23,23 +23,33 @@ export async function POST(request: Request) {
     );
   }
 
-  let userId: string | null = null;
-  if (isSupabaseServerConfigured()) {
-    const supabase = await createServerSupabaseClient();
-    if (!supabase) {
-      return NextResponse.json({ error: "Supabase client unavailable." }, { status: 500 });
-    }
-    const {
-      data: { user },
-    } = await supabase.auth.getUser();
-    if (!user) {
-      return NextResponse.json({ error: "Authentication required." }, { status: 401 });
-    }
-    userId = user.id;
+  if (!isSupabaseServerConfigured()) {
+    return NextResponse.json(
+      { error: "Authentication service is not configured." },
+      { status: 503 }
+    );
   }
 
-  const workerUrl = (process.env.WORKER_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
-  const workerSecret = process.env.WORKER_INTERNAL_SECRET || "dev-worker-secret";
+  const supabase = await createServerSupabaseClient();
+  if (!supabase) {
+    return NextResponse.json({ error: "Supabase client unavailable." }, { status: 503 });
+  }
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
+    return NextResponse.json({ error: "Authentication required." }, { status: 401 });
+  }
+  const userId = user.id;
+
+  const workerUrl = (process.env.WORKER_API_URL || "").trim().replace(/\/$/, "");
+  const workerSecret = (process.env.WORKER_INTERNAL_SECRET || "").trim();
+  if (!workerUrl || !workerSecret) {
+    return NextResponse.json(
+      { error: "Worker connection is not configured." },
+      { status: 503 }
+    );
+  }
 
   try {
     const upstream = await fetch(`${workerUrl}/api/tickers/add`, {

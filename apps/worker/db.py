@@ -119,3 +119,25 @@ class SupabaseWorkerDB:
             )
             resp.raise_for_status()
             return resp.json()
+
+    async def rpc(self, fn_name: str, payload: dict[str, Any] | None = None) -> Any:
+        if not self.configured:
+            return None
+        url = f"{self.settings.supabase_url}/rest/v1/rpc/{fn_name}"
+        if self._http is not None:
+            resp = await self._http.post(
+                url,
+                json=payload or {},
+                headers=self._headers(),
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            return resp.json()
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                url,
+                json=payload or {},
+                headers=self._headers(),
+            )
+            resp.raise_for_status()
+            return resp.json()

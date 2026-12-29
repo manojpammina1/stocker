@@ -224,7 +224,7 @@ export interface PortfolioLot {
   id: string;
   user_id: string;
   symbol: string;
-  sleeve: "core" | "satellite";
+  sleeve: "core" | "satellite" | "reserve";
   shares: number;
   entry_price: number;
   purchase_date: string;

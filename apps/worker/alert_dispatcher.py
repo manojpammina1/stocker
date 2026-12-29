@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -16,6 +16,7 @@ import httpx
 
 from config import WorkerSettings
 from db import SupabaseWorkerDB
+from redaction import redact_exc, redact_text
 
 logger = logging.getLogger(__name__)
 ET_TZ = ZoneInfo("America/New_York")
@@ -23,19 +24,45 @@ ET_TZ = ZoneInfo("America/New_York")
 REGULAR_DROP_THRESHOLD_PCT = -5.0
 EXTENDED_DROP_THRESHOLD_PCT = -3.0
 
+# NYSE/NASDAQ full-day market holidays (2026-2028) & 1:00 PM ET early-close dates (Fixes M7)
+US_MARKET_HOLIDAYS: set[date] = {
+    # 2026
+    date(2026, 1, 1), date(2026, 1, 19), date(2026, 2, 16), date(2026, 4, 3),
+    date(2026, 5, 25), date(2026, 6, 19), date(2026, 7, 3), date(2026, 9, 7),
+    date(2026, 11, 26), date(2026, 12, 25),
+    # 2027
+    date(2027, 1, 1), date(2027, 1, 18), date(2027, 2, 15), date(2027, 3, 26),
+    date(2027, 5, 31), date(2027, 6, 18), date(2027, 7, 5), date(2027, 9, 6),
+    date(2027, 11, 25), date(2027, 12, 24),
+    # 2028
+    date(2028, 1, 17), date(2028, 2, 21), date(2028, 4, 14), date(2028, 5, 29),
+    date(2028, 6, 19), date(2028, 7, 4), date(2028, 9, 4), date(2028, 11, 23),
+    date(2028, 12, 25),
+}
+
+US_EARLY_CLOSE_DATES: set[date] = {
+    date(2026, 11, 27), date(2026, 12, 24),
+    date(2027, 11, 26),
+    date(2028, 7, 3), date(2028, 11, 24),
+}
+
 
 def classify_market_session(now: datetime | None = None) -> str:
-    """Classify US equity market session in America/New_York."""
+    """Classify US equity market session in America/New_York respecting NYSE holidays & early closes."""
     current = (now or datetime.now(timezone.utc)).astimezone(ET_TZ)
-    if current.weekday() >= 5:
+    d = current.date()
+    if current.weekday() >= 5 or d in US_MARKET_HOLIDAYS:
         return "closed"
 
     minutes = current.hour * 60 + current.minute
+    regular_close = 13 * 60 if d in US_EARLY_CLOSE_DATES else 16 * 60
+    after_hours_close = 17 * 60 if d in US_EARLY_CLOSE_DATES else 20 * 60
+
     if 4 * 60 <= minutes < 9 * 60 + 30:
         return "pre_market"
-    if 9 * 60 + 30 <= minutes < 16 * 60:
+    if 9 * 60 + 30 <= minutes < regular_close:
         return "regular"
-    if 16 * 60 <= minutes < 20 * 60:
+    if regular_close <= minutes < after_hours_close:
         return "after_hours"
     return "closed"
 
@@ -62,22 +89,74 @@ class AlertDispatcher:
         self._sent_keys.clear()
         self._dedupe_hydrated = True
 
-    async def _hydrate_dedupe_keys_from_db(self) -> None:
-        """Load recent dedupe keys from PostgreSQL validation_log so restarts never re-send alerts."""
-        if self._dedupe_hydrated:
-            return
-        self._dedupe_hydrated = True
+    async def _is_already_sent_in_db(self, dedupe_key: str) -> bool:
+        """Check durable alert_outbox first (unbounded history), falling back to validation_log."""
+        try:
+            outbox = await self.db.select(
+                "alert_outbox",
+                params={"select": "dedupe_key,status", "dedupe_key": f"eq.{dedupe_key}"},
+            )
+            if any(
+                str(r.get("dedupe_key")) == dedupe_key and str(r.get("status")) == "sent"
+                for r in outbox
+            ):
+                self._sent_keys.add(dedupe_key)
+                return True
+        except Exception:
+            pass
+
+        # Hydrate recent validation_log entries once if not yet hydrated
+        if not self._dedupe_hydrated:
+            try:
+                rows = await self.db.select(
+                    "validation_log",
+                    params={"select": "details", "order": "event_time.desc", "limit": "250"},
+                )
+                for row in rows:
+                    details = row.get("details")
+                    if isinstance(details, dict) and details.get("dedupe_key"):
+                        self._sent_keys.add(str(details["dedupe_key"]))
+                self._dedupe_hydrated = True
+            except Exception as exc:
+                logger.warning("Could not hydrate dedupe keys: %s", redact_exc(exc))
+        return dedupe_key in self._sent_keys
+
+    async def count_sent_today(self, event_type: str, trading_date_et: str | None = None) -> int:
+        """Persistent Eastern-Time daily alert quota counter (Fixes H12 across 30m polls & restarts)."""
+        day = trading_date_et or datetime.now(ET_TZ).date().isoformat()
         try:
             rows = await self.db.select(
-                "validation_log",
-                params={"select": "details", "order": "event_time.desc", "limit": "250"},
+                "alert_outbox",
+                params={
+                    "select": "dedupe_key,status",
+                    "event_type": f"eq.{event_type}",
+                    "trading_date_et": f"eq.{day}",
+                },
             )
-            for row in rows:
-                details = row.get("details")
-                if isinstance(details, dict) and details.get("dedupe_key"):
-                    self._sent_keys.add(str(details["dedupe_key"]))
-        except Exception as exc:
-            logger.warning("Could not hydrate alert dedupe keys from validation_log: %s", exc)
+            sent_rows = [
+                r
+                for r in rows
+                if str(r.get("event_type")) == event_type
+                and str(r.get("trading_date_et") or "")[:10] == day
+                and str(r.get("status")) == "sent"
+            ]
+            if sent_rows:
+                return len(sent_rows)
+        except Exception:
+            pass
+        # Fallback to validation_log when alert_outbox is empty/mocked in unit tests
+        try:
+            vrows = await self.db.select(
+                "validation_log",
+                params={"select": "event_time,event_type", "event_type": f"eq.{event_type}"},
+            )
+            return sum(
+                1
+                for r in vrows
+                if str(r.get("event_time") or "")[:10] == day
+            )
+        except Exception:
+            return 0
 
     async def _post_json(
         self,
@@ -95,7 +174,7 @@ class AlertDispatcher:
                 resp.raise_for_status()
                 return True
         except Exception as exc:
-            logger.warning("Alert HTTP delivery failed (%s): %s", url, exc)
+            logger.warning("Alert HTTP delivery failed (%s): %s", redact_text(url), redact_exc(exc))
             return False
 
     async def _send_discord(self, title: str, body: str) -> bool:
@@ -121,7 +200,7 @@ class AlertDispatcher:
         }
         return await self._post_json("https://api.resend.com/emails", payload, headers=headers)
 
-    async def _send_web_push(self, title: str, body: str) -> int:
+    async def _send_web_push(self, title: str, body: str, *, owner_only: bool = False) -> int:
         if not self.settings.vapid_private_key:
             return 0
         try:
@@ -129,9 +208,25 @@ class AlertDispatcher:
         except Exception:
             return 0
 
+        owner_ids: set[str] | None = None
+        if owner_only:
+            try:
+                owner_rows = await self.db.select(
+                    "profiles",
+                    params={"select": "id,role", "role": "eq.owner"},
+                )
+                owner_ids = {str(r["id"]) for r in owner_rows if r.get("id")}
+            except Exception as exc:
+                logger.warning("Owner lookup failed for private Web Push; suppressing delivery: %s", redact_exc(exc))
+                return 0
+            if not owner_ids:
+                return 0
+
         subs = await self.db.select("web_push_subscriptions", params={"select": "*"})
         delivered = 0
         for sub in subs:
+            if owner_only and str(sub.get("user_id") or "") not in (owner_ids or set()):
+                continue  # H1: Never send private portfolio alerts to friend subscriptions!
             try:
                 webpush(
                     subscription_info={
@@ -144,7 +239,7 @@ class AlertDispatcher:
                 )
                 delivered += 1
             except Exception as exc:
-                logger.warning("Web Push delivery failed: %s", exc)
+                logger.warning("Web Push delivery failed: %s", redact_exc(exc))
         return delivered
 
     async def dispatch_alert(
@@ -158,17 +253,65 @@ class AlertDispatcher:
         title: str,
         body: str,
         details: dict[str, Any],
+        owner_only: bool = False,
+        trading_date_et: str | None = None,
     ) -> dict[str, Any]:
-        """Deliver alert across configured channels and insert into validation_log once per dedupe_key."""
-        await self._hydrate_dedupe_keys_from_db()
-        if dedupe_key in self._sent_keys:
+        """Deliver alert via durable outbox; never drops failed deliveries or repeats sent ones."""
+        if dedupe_key in self._sent_keys or await self._is_already_sent_in_db(dedupe_key):
             return {"dispatched": False, "deduplicated": True, "dedupe_key": dedupe_key}
 
-        self._sent_keys.add(dedupe_key)
+        et_day = trading_date_et or datetime.now(ET_TZ).date().isoformat()
+        channels_configured = bool(
+            self.settings.discord_webhook_url
+            or (self.settings.resend_api_key and self.settings.alert_email_to)
+            or self.settings.vapid_private_key
+        )
 
         discord_ok = await self._send_discord(title, body)
         resend_ok = await self._send_resend_email(title, body)
-        push_count = await self._send_web_push(title, body)
+        push_count = await self._send_web_push(title, body, owner_only=owner_only)
+
+        any_delivered = bool(discord_ok or resend_ok or push_count > 0)
+        delivery_failed = channels_configured and not any_delivered
+
+        # Record durable state in alert_outbox (failed stays retryable; sent is permanently deduplicated!)
+        try:
+            await self.db.insert(
+                "alert_outbox",
+                {
+                    "dedupe_key": dedupe_key,
+                    "event_type": event_type,
+                    "symbol": symbol,
+                    "trading_date_et": et_day,
+                    "status": "failed" if delivery_failed else "sent",
+                    "channels_delivered": {
+                        "discord": discord_ok,
+                        "resend": resend_ok,
+                        "web_push_count": push_count,
+                    },
+                    "last_error": "All configured alert channels failed" if delivery_failed else None,
+                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                },
+                upsert=True,
+                on_conflict="dedupe_key",
+            )
+        except Exception as exc:
+            logger.warning("Could not write alert_outbox for %s: %s", dedupe_key, redact_exc(exc))
+
+        if delivery_failed:
+            return {
+                "dispatched": False,
+                "deduplicated": False,
+                "delivery_failed": True,
+                "dedupe_key": dedupe_key,
+                "channels": {
+                    "discord": discord_ok,
+                    "resend": resend_ok,
+                    "web_push_count": push_count,
+                },
+            }
+
+        self._sent_keys.add(dedupe_key)
 
         log_row = {
             "event_time": datetime.now(timezone.utc).isoformat(),
@@ -179,6 +322,7 @@ class AlertDispatcher:
             "details": {
                 **details,
                 "dedupe_key": dedupe_key,
+                "owner_only": owner_only,
                 "channels": {
                     "discord": discord_ok,
                     "resend": resend_ok,
@@ -309,6 +453,7 @@ class AlertDispatcher:
         symbol: str,
         earnings_date: str,
         source_scope: str,
+        owner_only: bool = False,
     ) -> dict[str, Any]:
         """Trigger #3: Earnings within 48 hours on held or sandbox tickers."""
         return await self.dispatch_alert(
@@ -322,6 +467,7 @@ class AlertDispatcher:
                 f"What's coming: {symbol.upper()} announces its quarterly profits on {earnings_date} (watched in {source_scope}).\n"
                 "What to know: Stock prices often swing big overnight after earnings. Avoid buying brand-new shares right before the report."
             ),
+            owner_only=owner_only,
             details={"earnings_date": earnings_date, "source_scope": source_scope},
         )
 

@@ -34,6 +34,14 @@ import type { PortfolioLot, SeasonalTop50Pick } from "@/lib/types";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { formatCurrency, formatPercent } from "@/lib/utils";
 
 interface PlaybookClientProps {
@@ -169,6 +177,18 @@ export function PlaybookClient({
   const [ownerLots, setOwnerLots] = useState<PortfolioLot[]>(initialOwnerLots);
   const [logBusy, setLogBusy] = useState(false);
   const [logMessage, setLogMessage] = useState<string | null>(null);
+  const [fillModalOpen, setFillModalOpen] = useState(false);
+  const [fillDate, setFillDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [draftFills, setDraftFills] = useState<
+    {
+      symbol: string;
+      sleeve: "core" | "satellite" | "reserve";
+      shares: string;
+      price: string;
+      fees: string;
+      included: boolean;
+    }[]
+  >([]);
 
   useEffect(() => {
     try {
@@ -192,7 +212,18 @@ export function PlaybookClient({
   }
 
   const monthlyBudget = phase === "jan_apr" ? 500 : 1000;
-  const satCount = phase === "jan_apr" ? 2 : 3;
+  // H5: Consistent Top 2 Concentrated Balanced Boost policy across $500 and $1,000
+  const satCount = 2;
+
+  const marketRegime = useMemo(
+    () =>
+      computeSystemicMarketRegime({
+        spyPrice: livePrices.SPY || 738.58,
+        spyMa200,
+        spyHigh52w,
+      }),
+    [livePrices.SPY, spyMa200, spyHigh52w]
+  );
 
   const personalPlan = useMemo(
     () =>
@@ -213,7 +244,7 @@ export function PlaybookClient({
     return s;
   }, [personalPlan.overweightSymbols, personalPlan.washSaleLocked]);
 
-  const { satelliteOrders, waitPicks } = useMemo(
+  const { satelliteOrders, waitPicks, unallocatedReserveUsd, reserveRoutingNote } = useMemo(
     () =>
       selectPersonalizedSatellites({
         top50,
@@ -221,8 +252,22 @@ export function PlaybookClient({
         satelliteUsd: personalPlan.recommendedSatUsd,
         blockedSymbols: blockedSatelliteSymbols,
         heldBySymbol: isOwner ? personalPlan.heldBySymbol : undefined,
+        currentInvestedTotal: isOwner ? personalPlan.totalValue : 0,
+        monthlyBudget,
+        marketRegime: marketRegime.regime,
+        maxSingleStockPct: 15,
       }),
-    [top50, satCount, personalPlan.recommendedSatUsd, blockedSatelliteSymbols, isOwner, personalPlan.heldBySymbol]
+    [
+      top50,
+      satCount,
+      personalPlan.recommendedSatUsd,
+      personalPlan.heldBySymbol,
+      personalPlan.totalValue,
+      blockedSatelliteSymbols,
+      isOwner,
+      monthlyBudget,
+      marketRegime.regime,
+    ]
   );
 
   const macroSignal = useMemo(
@@ -230,64 +275,129 @@ export function PlaybookClient({
     [top50, recentUrgentAlerts]
   );
 
-  const marketRegime = useMemo(
-    () =>
-      computeSystemicMarketRegime({
-        spyPrice: livePrices.SPY || 738.58,
-        spyMa200,
-        spyHigh52w,
-      }),
-    [livePrices.SPY, spyMa200, spyHigh52w]
-  );
+  // Dynamic Launch Checklist always synchronized with live Balanced Boost orders
+  const dynamicChecklist = useMemo(() => {
+    const coreSummary = personalPlan.coreOrders
+      .filter((c) => c.recommendedUsd > 0)
+      .map((c) => `${c.symbol} ($${c.recommendedUsd})`)
+      .join(" · ");
+    const satSummary =
+      satelliteOrders.length > 0
+        ? satelliteOrders.map((s) => `${s.symbol} ($${s.usd})`).join(" · ")
+        : `Paused into SGOV ($${unallocatedReserveUsd})`;
+    return ROBINHOOD_CHECKLIST.map((item) => {
+      if (item.id === "rh_month1_core" && coreSummary) {
+        return { ...item, detail: `Use Buy in Dollars: ${coreSummary}.` };
+      }
+      if (item.id === "rh_month1_sats") {
+        return { ...item, detail: `Use Buy in Dollars: ${satSummary}.` };
+      }
+      if (item.id === "rh_log_stocker") {
+        return {
+          ...item,
+          title: "5. Confirm Your Actual Robinhood Fills in Stocker",
+          detail:
+            "Enter your real filled prices/shares (or import CSV on Portfolio) so tax timers & Month 2 rebalancing stay exact.",
+        };
+      }
+      return item;
+    });
+  }, [personalPlan.coreOrders, satelliteOrders, unallocatedReserveUsd]);
 
-  async function logThisMonthsRobinhoodOrders() {
-    if (!isOwner) return;
-    setLogBusy(true);
-    setLogMessage(null);
-
+  function openConfirmFillsModal() {
     const today = new Date().toISOString().slice(0, 10);
-    const stamp = Date.now();
-
-    const orderItems = [
+    setFillDate(today);
+    const rows: {
+      symbol: string;
+      sleeve: "core" | "satellite" | "reserve";
+      shares: string;
+      price: string;
+      fees: string;
+      included: boolean;
+    }[] = [
       ...personalPlan.coreOrders
         .filter((c) => c.recommendedUsd > 0 && c.price > 0)
         .map((c) => ({
           symbol: c.symbol,
           sleeve: "core" as const,
-          usd: c.recommendedUsd,
-          price: c.price,
-          shares: Number((c.recommendedUsd / c.price).toFixed(6)),
-          stopLoss: 20,
+          shares: (c.recommendedUsd / c.price).toFixed(6),
+          price: c.price.toFixed(2),
+          fees: "0.00",
+          included: true,
         })),
       ...satelliteOrders
         .filter((s) => s.usd > 0 && s.last_price && s.last_price > 0)
         .map((s) => ({
           symbol: s.symbol.toUpperCase(),
           sleeve: "satellite" as const,
-          usd: s.usd,
-          price: Number(s.last_price),
-          shares: Number((s.usd / Number(s.last_price)).toFixed(6)),
-          stopLoss: 15,
+          shares: (s.usd / Number(s.last_price)).toFixed(6),
+          price: Number(s.last_price).toFixed(2),
+          fees: "0.00",
+          included: true,
         })),
+      {
+        symbol: "SGOV",
+        sleeve: "reserve",
+        shares: (
+          (unallocatedReserveUsd > 0 ? unallocatedReserveUsd : 1625) /
+          (livePrices.SGOV || 100.37)
+        ).toFixed(6),
+        price: (livePrices.SGOV || 100.37).toFixed(2),
+        fees: "0.00",
+        included: unallocatedReserveUsd > 0,
+      },
     ];
+    setDraftFills(rows);
+    setFillModalOpen(true);
+  }
+
+  async function submitConfirmedFills(e: React.FormEvent) {
+    e.preventDefault();
+    if (!isOwner) return;
+    setLogBusy(true);
+    setLogMessage(null);
+
+    const activeRows = draftFills
+      .filter((r) => r.included)
+      .map((r, idx) => ({
+        symbol: r.symbol.trim().toUpperCase(),
+        sleeve: r.sleeve,
+        purchaseDate: fillDate,
+        shares: Number(r.shares),
+        price: Number(r.price),
+        fees: Math.max(0, Number(r.fees) || 0),
+        externalRef: `manual:${fillDate}:${r.symbol.trim().toUpperCase()}:${idx}`,
+      }))
+      .filter((r) => r.symbol && r.shares > 0 && r.price > 0);
+
+    if (activeRows.length === 0) {
+      setLogMessage("Enter at least one valid fill with positive shares and price.");
+      setLogBusy(false);
+      return;
+    }
+
+    const totalFilledUsd = activeRows.reduce((sum, r) => sum + r.shares * r.price + r.fees, 0);
 
     if (previewMode) {
-      const localLots: PortfolioLot[] = orderItems.map((item, idx) => ({
-        id: `local-rh-${stamp}-${idx}`,
+      const localLots: PortfolioLot[] = activeRows.map((item, idx) => ({
+        id: `local-rh-${Date.now()}-${idx}`,
         user_id: userId,
         symbol: item.symbol,
         sleeve: item.sleeve,
         shares: item.shares,
         entry_price: item.price,
-        purchase_date: today,
-        target_weight_pct: item.sleeve === "core" ? 25 : 10,
-        profit_target_pct: 25,
-        stop_loss_pct: item.stopLoss,
+        purchase_date: item.purchaseDate,
+        target_weight_pct: item.sleeve === "core" ? 25 : item.sleeve === "reserve" ? 0 : 10,
+        profit_target_pct: item.sleeve === "reserve" ? null : 25,
+        stop_loss_pct: item.sleeve === "reserve" ? null : item.sleeve === "core" ? 20 : 15,
         status: "open",
-        notes: "Logged via 1-Click Robinhood Quick View",
+        notes: "Confirmed Robinhood execution",
       }));
       setOwnerLots((prev) => [...localLots, ...prev]);
-      setLogMessage(`Preview mode: Logged ${localLots.length} Robinhood orders.`);
+      setLogMessage(
+        `Preview mode: Logged ${localLots.length} confirmed fills (${formatCurrency(totalFilledUsd)}).`
+      );
+      setFillModalOpen(false);
       setLogBusy(false);
       return;
     }
@@ -299,55 +409,41 @@ export function PlaybookClient({
     }
 
     try {
-      const lotPayloads = orderItems.map((item) => ({
-        user_id: userId,
-        symbol: item.symbol,
-        sleeve: item.sleeve,
-        shares: item.shares,
-        entry_price: item.price,
-        purchase_date: today,
-        target_weight_pct: item.sleeve === "core" ? 25 : 10,
-        profit_target_pct: 25,
-        stop_loss_pct: item.stopLoss,
-        status: "open",
-        notes: `Logged from Robinhood Quick View (${formatCurrency(item.usd, 0)} order)`,
-      }));
+      // C3: Atomic idempotent PostgreSQL RPC for confirmed actual execution fills
+      const { data: rpcSummary, error: rpcErr } = await supabase.rpc("record_confirmed_fills", {
+        p_fills: activeRows,
+      });
+      if (rpcErr) throw rpcErr;
 
-      const { data: insertedLots, error: lotErr } = await supabase
+      const { data: refreshedLots } = await supabase
         .from("portfolio_lots")
-        .insert(lotPayloads)
-        .select("*");
+        .select("*")
+        .neq("status", "closed")
+        .order("purchase_date", { ascending: false });
 
-      if (lotErr) throw lotErr;
+      if (refreshedLots) {
+        setOwnerLots(refreshedLots as PortfolioLot[]);
+      }
 
-      const txPayloads = (insertedLots as PortfolioLot[]).map((lot) => ({
-        user_id: userId,
-        lot_id: lot.id,
-        symbol: lot.symbol,
-        action: "buy",
-        shares: lot.shares,
-        price: lot.entry_price,
-        total_amount: Number((Number(lot.shares) * Number(lot.entry_price)).toFixed(2)),
-        notes: "1-Click Robinhood Quick View monthly execution",
-      }));
-
-      await supabase.from("transactions").insert(txPayloads);
-
-      setOwnerLots((prev) => [...(insertedLots as PortfolioLot[]), ...prev]);
+      const res = (rpcSummary ?? {}) as { inserted?: number; skipped?: number };
       setLogMessage(
-        `Logged ${insertedLots.length} Robinhood orders (${formatCurrency(monthlyBudget, 0)} total) to your private 2027 Portfolio! Next month's rebalance math updated live.`
+        `Confirmed ${res.inserted ?? 0} fills (${formatCurrency(totalFilledUsd)} actual total` +
+          `${(res.skipped ?? 0) > 0 ? `, ${res.skipped} already recorded` : ""}). Rebalance math updated live.`
       );
+      setFillModalOpen(false);
       router.refresh();
     } catch (err) {
       setLogMessage(
-        `Could not log orders: ${err instanceof Error ? err.message : "Unknown error"}`
+        `Could not record fills (rolled back cleanly): ${
+          err instanceof Error ? err.message : "Unknown error"
+        }`
       );
     } finally {
       setLogBusy(false);
     }
   }
 
-  const completedCount = ROBINHOOD_CHECKLIST.filter((c) => checked[c.id]).length;
+  const completedCount = dynamicChecklist.filter((c) => checked[c.id]).length;
 
   return (
     <div className="space-y-5">
@@ -458,9 +554,9 @@ export function PlaybookClient({
                       <Lock className="mr-1 h-3 w-3" />
                       MY ROBINHOOD (OWNER ONLY)
                     </Badge>
-                    {personalPlan.hasHoldings ? (
+                    {personalPlan.hasHoldings || personalPlan.reserveValue > 0 ? (
                       <span className="text-xs text-slate-200">
-                        Value <strong>{formatCurrency(personalPlan.totalValue)}</strong> (
+                        Invested <strong>{formatCurrency(personalPlan.totalValue)}</strong> (
                         <span
                           className={
                             personalPlan.totalPnlUsd >= 0 ? "text-emerald-400" : "text-rose-400"
@@ -471,13 +567,17 @@ export function PlaybookClient({
                         ) · Split{" "}
                         <strong>
                           {personalPlan.corePct.toFixed(0)}/{personalPlan.satPct.toFixed(0)}
-                        </strong>{" "}
+                        </strong>
+                        {personalPlan.reserveValue > 0
+                          ? ` · Reserve ${formatCurrency(personalPlan.reserveValue, 0)}`
+                          : ""}{" "}
                         · {ownerLots.length} lots ({personalPlan.longTermReadyCount} LT)
                       </span>
                     ) : (
                       <span className="text-xs text-slate-300">
-                        Cash ready? Place your 5 buys below (+ SGOV cash park) in Robinhood, then click{" "}
-                        <strong className="text-emerald-300">Log Orders</strong> for tax-free Month 2 rebalancing.
+                        Place your buys in Robinhood, then click{" "}
+                        <strong className="text-emerald-300">Confirm Actual Fills</strong> (or import
+                        CSV) to record exact execution prices.
                       </span>
                     )}
                   </div>
@@ -489,13 +589,13 @@ export function PlaybookClient({
                       <FileSpreadsheet className="h-3.5 w-3.5" />
                       Import CSV
                     </Link>
-                    <Button size="sm" onClick={logThisMonthsRobinhoodOrders} disabled={logBusy}>
+                    <Button size="sm" onClick={openConfirmFillsModal} disabled={logBusy}>
                       {logBusy ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <CheckCircle2 className="h-3.5 w-3.5" />
                       )}
-                      Log These {personalPlan.coreOrders.length + satelliteOrders.length} Orders
+                      Confirm Actual Fills
                     </Button>
                   </div>
                 </div>
@@ -638,6 +738,11 @@ export function PlaybookClient({
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
+                {reserveRoutingNote && (
+                  <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
+                    {reserveRoutingNote}
+                  </div>
+                )}
                 <div className="grid gap-2.5 sm:grid-cols-2">
                   {satelliteOrders.map((pick) => {
                     const existingHeld = personalPlan.heldBySymbol[pick.symbol.toUpperCase()];
@@ -845,13 +950,13 @@ export function PlaybookClient({
                     <BookmarkCheck className="h-4 w-4 text-emerald-400" />
                     Robinhood Launch Checklist
                   </CardTitle>
-                  <Badge variant={completedCount === ROBINHOOD_CHECKLIST.length ? "success" : "secondary"}>
-                    {completedCount}/{ROBINHOOD_CHECKLIST.length} Done
+                  <Badge variant={completedCount === dynamicChecklist.length ? "success" : "secondary"}>
+                    {completedCount}/{dynamicChecklist.length} Done
                   </Badge>
                 </div>
               </CardHeader>
               <CardContent className="space-y-2">
-                {ROBINHOOD_CHECKLIST.map((item) => {
+                {dynamicChecklist.map((item) => {
                   const isDone = !!checked[item.id];
                   return (
                     <button
@@ -1097,6 +1202,126 @@ export function PlaybookClient({
             </CardContent>
           </Card>
         </div>
+      )}
+
+      {isOwner && (
+        <Dialog open={fillModalOpen} onOpenChange={setFillModalOpen}>
+          <DialogContent className="max-w-2xl bg-slate-950 border-slate-800 text-slate-100">
+            <DialogHeader>
+              <DialogTitle>Confirm Actual Robinhood Executed Fills</DialogTitle>
+              <DialogDescription className="text-xs text-slate-400">
+                Enter your real filled shares, execution prices, and fees from Robinhood. Saved
+                atomically with idempotent references that auto-reconcile with future CSV imports.
+              </DialogDescription>
+            </DialogHeader>
+            <form onSubmit={submitConfirmedFills} className="space-y-3">
+              <div className="flex items-center gap-3 text-xs">
+                <label className="text-slate-400 font-medium">Execution Date:</label>
+                <Input
+                  type="date"
+                  value={fillDate}
+                  onChange={(e) => setFillDate(e.target.value)}
+                  className="h-8 w-40 text-xs"
+                  required
+                />
+              </div>
+
+              <div className="max-h-72 overflow-y-auto space-y-2">
+                {draftFills.map((row, idx) => (
+                  <div
+                    key={`${row.symbol}-${idx}`}
+                    className="grid grid-cols-12 items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2 text-xs"
+                  >
+                    <label className="col-span-3 flex items-center gap-2 font-bold text-slate-100">
+                      <input
+                        type="checkbox"
+                        checked={row.included}
+                        onChange={(e) =>
+                          setDraftFills((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, included: e.target.checked } : item
+                            )
+                          )
+                        }
+                      />
+                      {row.symbol}
+                      <span className="text-[10px] font-normal text-slate-400">({row.sleeve})</span>
+                    </label>
+                    <div className="col-span-3">
+                      <div className="text-[10px] text-slate-500">Filled Shares</div>
+                      <Input
+                        type="number"
+                        step="0.000001"
+                        min="0"
+                        value={row.shares}
+                        disabled={!row.included}
+                        onChange={(e) =>
+                          setDraftFills((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, shares: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <div className="text-[10px] text-slate-500">Fill Price ($)</div>
+                      <Input
+                        type="number"
+                        step="0.0001"
+                        min="0"
+                        value={row.price}
+                        disabled={!row.included}
+                        onChange={(e) =>
+                          setDraftFills((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, price: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                    <div className="col-span-3">
+                      <div className="text-[10px] text-slate-500">Fees ($)</div>
+                      <Input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        value={row.fees}
+                        disabled={!row.included}
+                        onChange={(e) =>
+                          setDraftFills((prev) =>
+                            prev.map((item, i) =>
+                              i === idx ? { ...item, fees: e.target.value } : item
+                            )
+                          )
+                        }
+                        className="h-7 text-xs"
+                      />
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setFillModalOpen(false)}
+                >
+                  Cancel
+                </Button>
+                <Button type="submit" size="sm" disabled={logBusy}>
+                  {logBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  Save Confirmed Fills
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
       )}
 
       {!isOwner && (

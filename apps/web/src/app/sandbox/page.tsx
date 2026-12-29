@@ -24,15 +24,26 @@ export default async function SandboxPage() {
   } else {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
-      const [tradesRes, tickersRes, top50Res] = await Promise.all([
+      const [tradesRes, tickersRes, top50Res, namesRes] = await Promise.all([
         supabase
           .from("virtual_trades")
-          .select("*, profiles(display_name, email)")
+          .select("*")
           .order("opened_at", { ascending: false }),
-        supabase.from("shared_tickers").select("symbol, last_price"),
+        supabase.from("shared_tickers").select("symbol, last_price").eq("status", "active"),
         supabase.from("seasonal_top50_picks").select("symbol, last_price, return_1y_pct"),
+        supabase.rpc("get_public_display_names"),
       ]);
-      trades = (tradesRes.data as VirtualTrade[] | null) ?? [];
+      const nameMap = new Map<string, string>();
+      for (const p of (namesRes.data as { id: string; display_name: string }[] | null) ?? []) {
+        if (p.id) nameMap.set(p.id, p.display_name || "Investor");
+      }
+      trades = ((tradesRes.data as VirtualTrade[] | null) ?? []).map((t) => ({
+        ...t,
+        profiles: {
+          display_name: nameMap.get(t.user_id) || "Investor",
+          email: "",
+        },
+      }));
       for (const row of top50Res.data ?? []) {
         if (row.symbol && row.last_price != null) {
           prices[row.symbol] = Number(row.last_price);

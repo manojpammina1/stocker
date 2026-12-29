@@ -34,9 +34,9 @@ interface PortfolioClientProps {
 }
 
 const STARTING_CAPITAL = 2000;
-const CORE_TARGET_MIN = 70;
-const CORE_TARGET_MAX = 80;
-const CORE_IDEAL = 75;
+const CORE_TARGET_MIN = 65;
+const CORE_TARGET_MAX = 75;
+const CORE_IDEAL = 70;
 
 const BEFORE_YOU_BUY_QUESTIONS = [
   "Can I explain how this company makes money in 2 plain sentences?",
@@ -66,8 +66,8 @@ export function PortfolioClient({
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "shared_tickers" },
         (payload) => {
-          const row = payload.new as { symbol?: string; last_price?: number | null };
-          if (row.symbol && row.last_price != null) {
+          const row = payload.new as { symbol?: string; status?: string; last_price?: number | null };
+          if (row.symbol && row.status === "active" && row.last_price != null) {
             setLivePrices((prev) => ({ ...prev, [row.symbol!]: Number(row.last_price) }));
           }
         }
@@ -95,6 +95,7 @@ export function PortfolioClient({
   const metrics = useMemo(() => {
     let coreValue = 0;
     let satValue = 0;
+    let reserveValue = 0;
     let totalCost = 0;
 
     const rows = openLots.map((lot) => {
@@ -105,9 +106,13 @@ export function PortfolioClient({
       const pnlPct = costBasis > 0 ? (pnlUsd / costBasis) * 100 : 0;
       const tax = computeTaxTimerDays(lot.purchase_date);
 
-      totalCost += costBasis;
-      if (lot.sleeve === "core") coreValue += marketValue;
-      else satValue += marketValue;
+      if (lot.sleeve === "reserve" || lot.symbol.toUpperCase() === "SGOV") {
+        reserveValue += marketValue;
+      } else {
+        totalCost += costBasis;
+        if (lot.sleeve === "core") coreValue += marketValue;
+        else satValue += marketValue;
+      }
 
       return { ...lot, live, costBasis, marketValue, pnlUsd, pnlPct, tax };
     });
@@ -122,6 +127,7 @@ export function PortfolioClient({
       rows,
       coreValue,
       satValue,
+      reserveValue,
       totalCost,
       totalValue,
       corePct,
@@ -131,7 +137,7 @@ export function PortfolioClient({
     };
   }, [openLots, livePrices]);
 
-  // Monthly Cash Allocator toward 75% Core / 25% Satellite target
+  // Monthly Cash Allocator toward 70% Core / 30% Satellite Balanced Boost target
   const deposit = Math.max(0, Number(monthlyCash) || 0);
   const allocator = useMemo(() => {
     const newTotal = metrics.totalValue + deposit;
@@ -139,7 +145,7 @@ export function PortfolioClient({
     const coreNeed = Math.max(0, desiredCore - metrics.coreValue);
     const addToCore = Math.min(deposit, coreNeed);
     const addToSat = Math.max(0, deposit - addToCore);
-    const projectedCorePct = newTotal > 0 ? ((metrics.coreValue + addToCore) / newTotal) * 100 : 75;
+    const projectedCorePct = newTotal > 0 ? ((metrics.coreValue + addToCore) / newTotal) * 100 : 70;
     const projectedSatPct = 100 - projectedCorePct;
     return { addToCore, addToSat, projectedCorePct, projectedSatPct };
   }, [metrics.totalValue, metrics.coreValue, deposit]);

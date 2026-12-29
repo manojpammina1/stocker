@@ -25,7 +25,7 @@ export default async function PortfolioPage() {
           .from("portfolio_lots")
           .select("*")
           .order("purchase_date", { ascending: false }),
-        supabase.from("shared_tickers").select("symbol, last_price"),
+        supabase.from("shared_tickers").select("symbol, last_price").eq("status", "active"),
         supabase.from("seasonal_top50_picks").select("symbol, last_price"),
       ]);
       lots = (lotsRes.data as PortfolioLot[] | null) ?? [];

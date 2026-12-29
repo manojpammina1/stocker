@@ -40,7 +40,10 @@ export default async function PlaybookPage() {
           .select("*")
           .order("rank", { ascending: true })
           .limit(50),
-        supabase.from("shared_tickers").select("symbol,last_price,ma_200,high_52w"),
+        supabase
+          .from("shared_tickers")
+          .select("symbol,last_price,ma_200,high_52w")
+          .eq("status", "active"),
         supabase
           .from("news_events")
           .select("symbol,headline,severity_score,published_at")

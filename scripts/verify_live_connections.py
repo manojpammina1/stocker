@@ -23,6 +23,7 @@ from ai_cache import GeminiFlashLiteClient  # noqa: E402
 from config import WorkerSettings  # noqa: E402
 from db import SupabaseWorkerDB  # noqa: E402
 from market_data import MarketDataClient  # noqa: E402
+from redaction import redact_exc  # noqa: E402
 
 
 async def run_checks() -> int:
@@ -38,7 +39,7 @@ async def run_checks() -> int:
             rows = await db.select("shared_tickers", params={"select": "symbol"})
             results.append(("Supabase (service_role)", True, f"Connected ({len(rows)} shared_tickers rows)"))
         except Exception as exc:
-            results.append(("Supabase (service_role)", False, f"Connection failed: {exc}"))
+            results.append(("Supabase (service_role)", False, f"Connection failed: {redact_exc(exc)}"))
 
     # 2. Finnhub REST (live quote for XRAY)
     if not settings.finnhub_api_key:
@@ -51,7 +52,7 @@ async def run_checks() -> int:
             detail = f"XRAY live quote = ${q['last_price']}" if ok else f"Empty quote response: {q}"
             results.append(("Finnhub (live quotes/WS/news)", ok, detail))
         except Exception as exc:
-            results.append(("Finnhub (live quotes/WS/news)", False, f"Request failed: {exc}"))
+            results.append(("Finnhub (live quotes/WS/news)", False, f"Request failed: {redact_exc(exc)}"))
 
     # 3. Twelve Data (SPY history)
     if not settings.twelve_data_api_key:
@@ -63,7 +64,7 @@ async def run_checks() -> int:
             ok = len(bars) > 0
             results.append(("Twelve Data (5-yr OHLCV)", ok, f"Fetched {len(bars)} SPY bars"))
         except Exception as exc:
-            results.append(("Twelve Data (5-yr OHLCV)", False, f"Request failed: {exc}"))
+            results.append(("Twelve Data (5-yr OHLCV)", False, f"Request failed: {redact_exc(exc)}"))
 
     # 4. FMP (fundamentals)
     if not settings.fmp_api_key:

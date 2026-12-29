@@ -2,16 +2,36 @@ import type { PortfolioLot, SeasonalTop50Pick } from "@/lib/types";
 import { computeTaxTimerDays } from "@/lib/utils";
 
 export const CORE_ETF_SET = new Set(["VOO", "VXUS", "SCHD", "QQQM", "SPY", "VTI", "QQQ"]);
+export const RESERVE_ETF_SET = new Set(["SGOV", "SHV", "BIL", "USFR", "TFLO"]);
+export const NON_SATELLITE_ETF_SET = new Set([
+  ...CORE_ETF_SET,
+  ...RESERVE_ETF_SET,
+  "GLD",
+  "SLV",
+  "TLT",
+  "IEF",
+  "ITA",
+]);
+
+export type SleeveType = "core" | "satellite" | "reserve";
+
+export function classifySleeve(symbol: string, explicitSleeve?: string | null): SleeveType {
+  const sym = symbol.trim().toUpperCase();
+  if (RESERVE_ETF_SET.has(sym) || explicitSleeve === "reserve") return "reserve";
+  if (CORE_ETF_SET.has(sym) || explicitSleeve === "core") return "core";
+  return "satellite";
+}
 
 export interface ParsedRobinhoodRow {
   externalRef: string;
   activityDate: string; // YYYY-MM-DD
   symbol: string;
   action: "buy" | "sell" | "dividend";
-  sleeve: "core" | "satellite";
+  sleeve: SleeveType;
   shares: number;
   price: number;
-  amount: number;
+  amount: number; // Signed for dividends (preserves negative dividend reversals)
+  fees: number;
   description: string;
   transCode: string;
 }
@@ -20,6 +40,7 @@ export interface RobinhoodCsvParseResult {
   rows: ParsedRobinhoodRow[];
   skippedCount: number;
   errors: string[];
+  reviewWarnings: string[];
 }
 
 export interface TransactionRecord {
@@ -29,6 +50,8 @@ export interface TransactionRecord {
   shares: number | null;
   price: number | null;
   total_amount: number;
+  fees?: number | null;
+  realized_pnl?: number | null;
   executed_at: string;
   notes?: string | null;
 }
@@ -45,11 +68,14 @@ export interface PersonalizedCoreOrder {
   baselineUsd: number;
   recommendedUsd: number;
   rebalanceNote: string | null;
+  washSaleLocked?: boolean;
 }
 
 export interface PersonalizedPlanSummary {
   hasHoldings: boolean;
-  totalValue: number;
+  totalValue: number; // Invested equity value (Core + Satellites, excluding Reserve)
+  reserveValue: number; // SGOV / T-Bill cash reserve (tracked separately from 70/30!)
+  totalAccountValue: number; // totalValue + reserveValue
   totalCost: number;
   totalPnlUsd: number;
   totalPnlPct: number;
@@ -66,83 +92,134 @@ export interface PersonalizedPlanSummary {
   longTermReadyCount: number;
   heldBySymbol: Record<
     string,
-    { shares: number; marketValue: number; costBasis: number; pnlPct: number; sleeve: "core" | "satellite" }
+    {
+      shares: number;
+      marketValue: number;
+      costBasis: number;
+      pnlPct: number;
+      sleeve: SleeveType;
+    }
   >;
 }
 
-/** Parse a single RFC-4180 CSV line handling quoted commas and escaped quotes. */
-function splitCsvLine(line: string): string[] {
-  const cols: string[] = [];
-  let cur = "";
+/**
+ * Full RFC-4180 record-aware CSV parser (supports quoted multiline descriptions & escaped quotes).
+ * Fixes Audit Finding H8.
+ */
+function parseCsvRecords(csvText: string): string[][] {
+  const text = csvText.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const records: string[][] = [];
+  let row: string[] = [];
+  let field = "";
   let inQuotes = false;
-  for (let i = 0; i < line.length; i++) {
-    const ch = line[i];
-    if (ch === '"') {
-      if (inQuotes && line[i + 1] === '"') {
-        cur += '"';
-        i++;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
       } else {
-        inQuotes = !inQuotes;
+        field += ch;
       }
-    } else if (ch === "," && !inQuotes) {
-      cols.push(cur.trim());
-      cur = "";
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field.trim());
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field.trim());
+      if (row.some((c) => c.length > 0)) {
+        records.push(row);
+      }
+      row = [];
+      field = "";
     } else {
-      cur += ch;
+      field += ch;
     }
   }
-  cols.push(cur.trim());
-  return cols;
+  row.push(field.trim());
+  if (row.some((c) => c.length > 0)) {
+    records.push(row);
+  }
+  return records;
 }
 
 function parseMoney(raw: string): number {
   if (!raw) return 0;
   const trimmed = raw.trim();
-  const isNeg = trimmed.startsWith("(") && trimmed.endsWith(")");
-  const cleaned = trimmed.replace(/[$,()+\s]/g, "");
+  const isNeg = (trimmed.startsWith("(") && trimmed.endsWith(")")) || trimmed.startsWith("-");
+  const cleaned = trimmed.replace(/[$,()+\-\s]/g, "");
   const num = Number(cleaned);
   if (!Number.isFinite(num)) return 0;
   return isNeg ? -Math.abs(num) : num;
 }
 
-function normalizeDate(raw: string): string | null {
+/** Strict calendar date validation (rejects invalid dates like 2026-02-30!). */
+export function normalizeDate(raw: string): string | null {
   const s = raw.trim();
   if (!s) return null;
-  // YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
-  // MM/DD/YYYY or M/D/YYYY (Robinhood default)
+  let y = 0;
+  let m = 0;
+  let d = 0;
+
+  const iso = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   const mdy = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
-  if (mdy) {
-    const m = mdy[1].padStart(2, "0");
-    const d = mdy[2].padStart(2, "0");
-    const y = mdy[3].length === 2 ? `20${mdy[3]}` : mdy[3];
-    return `${y}-${m}-${d}`;
+  if (iso) {
+    y = Number(iso[1]);
+    m = Number(iso[2]);
+    d = Number(iso[3]);
+  } else if (mdy) {
+    m = Number(mdy[1]);
+    d = Number(mdy[2]);
+    y = mdy[3].length === 2 ? Number(`20${mdy[3]}`) : Number(mdy[3]);
+  } else {
+    return null;
   }
-  const parsed = Date.parse(s);
-  if (!Number.isNaN(parsed)) {
-    return new Date(parsed).toISOString().slice(0, 10);
+
+  if (y < 1990 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (
+    dt.getUTCFullYear() !== y ||
+    dt.getUTCMonth() !== m - 1 ||
+    dt.getUTCDate() !== d
+  ) {
+    return null; // Rejects Feb 30, Apr 31, etc.
   }
-  return null;
+  return `${String(y).padStart(4, "0")}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
 
+const OPTION_CODES = new Set(["BTO", "STO", "BTC", "STC", "OASGN", "OEXP", "EXER"]);
+const CORP_ACTION_CODES = new Set(["SPL", "SPLIT", "MRG", "SPIN", "REC", "ACATS"]);
+const FEE_CODES = new Set(["FEE", "GOLD", "REG", "TAF", "INT", "MINT"]);
+const CASH_TRANSFER_CODES = new Set(["ACH", "RTP", "WIRE", "XFER", "DEP", "WDL", "SLIP", "GDBP"]);
+
 /**
- * Deterministic parser for official Robinhood Account Activity CSV exports.
- * Columns: Activity Date, Process Date, Settle Date, Instrument, Description, Trans Code, Quantity, Price, Amount
- * Zero credentials, zero scraping — 100% client-side parsing of user's own exported CSV.
+ * Deterministic, record-aware parser for official Robinhood Account Activity CSV exports.
+ * Fixes Audit Finding H8:
+ * - Supports quoted multiline descriptions.
+ * - Rejects invalid calendar dates (e.g. Feb 30).
+ * - Supports DRIP & REINVEST as buys.
+ * - Blocks option codes (BTO/STC/etc.) & flags corporate actions/fees for review.
+ * - Preserves signed dividend adjustments & 8-decimal fractional share precision.
  */
 export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
-  const lines = csvText
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n")
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0);
+  const records = parseCsvRecords(csvText);
 
-  if (lines.length < 2) {
-    return { rows: [], skippedCount: 0, errors: ["CSV file appears empty or missing header row."] };
+  if (records.length < 2) {
+    return {
+      rows: [],
+      skippedCount: 0,
+      errors: ["CSV file appears empty or missing header row."],
+      reviewWarnings: [],
+    };
   }
 
-  const header = splitCsvLine(lines[0]).map((h) => h.toLowerCase().replace(/^"|"$/g, ""));
+  const header = records[0].map((h) => h.toLowerCase().replace(/^"|"$/g, ""));
   const idx = {
     date: header.findIndex((h) => h.includes("activity date") || h === "date"),
     instrument: header.findIndex((h) => h === "instrument" || h === "symbol" || h === "ticker"),
@@ -158,20 +235,20 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
       rows: [],
       skippedCount: 0,
       errors: [
-        "Could not recognize Robinhood Activity CSV columns. Expected headers like: Activity Date, Instrument, Trans Code, Quantity, Price, Amount.",
+        "Could not recognize Robinhood Activity CSV columns. Expected headers: Activity Date, Instrument, Trans Code, Quantity, Price, Amount.",
       ],
+      reviewWarnings: [],
     };
   }
 
   const rows: ParsedRobinhoodRow[] = [];
   const errors: string[] = [];
+  const reviewWarnings: string[] = [];
   let skippedCount = 0;
-
-  // Track duplicate identical rows within the same CSV (e.g. 2 identical buys on same day)
   const seenRefs = new Map<string, number>();
 
-  for (let i = 1; i < lines.length; i++) {
-    const cols = splitCsvLine(lines[i]);
+  for (let i = 1; i < records.length; i++) {
+    const cols = records[i];
     if (cols.length < 3) {
       skippedCount++;
       continue;
@@ -180,23 +257,66 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
     const rawDate = cols[idx.date] || "";
     const symbol = (cols[idx.instrument] || "").toUpperCase().replace(/[^A-Z0-9.-]/g, "");
     const transCode = (cols[idx.transCode] || "").trim().toUpperCase();
-    const description = idx.description >= 0 ? cols[idx.description] || "" : "";
+    const description = (idx.description >= 0 ? cols[idx.description] || "" : "")
+      .replace(/\s+/g, " ")
+      .trim();
+
+    if (CASH_TRANSFER_CODES.has(transCode)) {
+      skippedCount++;
+      continue;
+    }
+
+    if (OPTION_CODES.has(transCode)) {
+      reviewWarnings.push(
+        `Row ${i + 1} (${symbol || "Option"} · ${transCode}): Option contracts are not supported in the equity ledger and were skipped.`
+      );
+      skippedCount++;
+      continue;
+    }
+
+    if (CORP_ACTION_CODES.has(transCode)) {
+      reviewWarnings.push(
+        `Row ${i + 1} (${symbol || "Action"} · ${transCode}): Corporate action (${description || transCode}) requires manual lot adjustment.`
+      );
+      skippedCount++;
+      continue;
+    }
+
+    if (FEE_CODES.has(transCode)) {
+      const feeAmt = parseMoney(idx.amount >= 0 ? cols[idx.amount] : "0");
+      reviewWarnings.push(
+        `Row ${i + 1} (${transCode}): Separate account fee/interest (${feeAmt.toFixed(2)}) skipped from stock lots.`
+      );
+      skippedCount++;
+      continue;
+    }
 
     const activityDate = normalizeDate(rawDate);
-    if (!activityDate || !symbol) {
+    if (!activityDate) {
+      if (rawDate.trim().length > 0) {
+        errors.push(`Row ${i + 1} (${symbol || "unknown"}): invalid calendar date "${rawDate}".`);
+      } else {
+        skippedCount++;
+      }
+      continue;
+    }
+
+    if (!symbol) {
       skippedCount++;
       continue;
     }
 
     let action: "buy" | "sell" | "dividend" | null = null;
-    if (transCode === "BUY" || transCode === "BTO" || transCode === "REINVEST") {
+    if (transCode === "BUY" || transCode === "REINVEST" || transCode === "DRIP") {
       action = "buy";
-    } else if (transCode === "SELL" || transCode === "STC") {
+    } else if (transCode === "SELL") {
       action = "sell";
     } else if (transCode === "CDIV" || transCode === "DIV" || transCode === "DIVIDEND") {
       action = "dividend";
     } else {
-      // Skip ACH transfers, gold fees, interest, journals, etc.
+      reviewWarnings.push(
+        `Row ${i + 1} (${symbol} · ${transCode}): Unrecognized transaction code skipped.`
+      );
       skippedCount++;
       continue;
     }
@@ -204,44 +324,183 @@ export function parseRobinhoodCsv(csvText: string): RobinhoodCsvParseResult {
     const qty = Math.abs(parseMoney(idx.quantity >= 0 ? cols[idx.quantity] : "0"));
     const price = Math.abs(parseMoney(idx.price >= 0 ? cols[idx.price] : "0"));
     const rawAmount = parseMoney(idx.amount >= 0 ? cols[idx.amount] : "0");
-    const amount = Math.abs(rawAmount) > 0 ? Math.abs(rawAmount) : Number((qty * price).toFixed(2));
 
-    if ((action === "buy" || action === "sell") && (qty <= 0 || (price <= 0 && amount <= 0))) {
-      errors.push(`Row ${i + 1} (${symbol}): missing quantity or price.`);
-      continue;
+    if (action === "buy" || action === "sell") {
+      if (qty <= 0 || (price <= 0 && Math.abs(rawAmount) <= 0)) {
+        errors.push(`Row ${i + 1} (${symbol}): missing positive quantity or price.`);
+        continue;
+      }
+      const effectivePrice =
+        price > 0 ? price : Number((Math.abs(rawAmount) / qty).toFixed(4));
+      const gross = qty * effectivePrice;
+      const absAmt = Math.abs(rawAmount) > 0 ? Math.abs(rawAmount) : Number(gross.toFixed(2));
+      // Derive explicit regulatory/trading fee if net amount differs from qty*price
+      const rawFee =
+        action === "buy" ? Math.max(0, absAmt - gross) : Math.max(0, gross - absAmt);
+      const fees = rawFee > 0.005 && rawFee < Math.max(5, gross * 0.05) ? Number(rawFee.toFixed(4)) : 0;
+
+      const roundedQty = Number(qty.toFixed(8));
+      if (roundedQty <= 0) {
+        errors.push(`Row ${i + 1} (${symbol}): share quantity is below 8-decimal precision.`);
+        continue;
+      }
+
+      const baseRef = `rh:${activityDate}:${action}:${symbol}:${roundedQty.toFixed(8)}:${effectivePrice.toFixed(4)}:${absAmt.toFixed(2)}`;
+      const dupIdx = seenRefs.get(baseRef) ?? 0;
+      seenRefs.set(baseRef, dupIdx + 1);
+      const externalRef = dupIdx === 0 ? baseRef : `${baseRef}#${dupIdx}`;
+
+      rows.push({
+        externalRef,
+        activityDate,
+        symbol,
+        action,
+        sleeve: classifySleeve(symbol),
+        shares: roundedQty,
+        price: Number(effectivePrice.toFixed(4)),
+        amount: Number(absAmt.toFixed(2)),
+        fees,
+        description,
+        transCode,
+      });
+    } else {
+      // Dividend: preserve signed amount so negative dividend adjustments/reversals stay negative!
+      const signedAmt = Number(rawAmount.toFixed(2));
+      const baseRef = `rh:${activityDate}:dividend:${symbol}:${signedAmt.toFixed(2)}`;
+      const dupIdx = seenRefs.get(baseRef) ?? 0;
+      seenRefs.set(baseRef, dupIdx + 1);
+      const externalRef = dupIdx === 0 ? baseRef : `${baseRef}#${dupIdx}`;
+
+      rows.push({
+        externalRef,
+        activityDate,
+        symbol,
+        action: "dividend",
+        sleeve: classifySleeve(symbol),
+        shares: Number(qty.toFixed(8)),
+        price: Number(price.toFixed(4)),
+        amount: signedAmt,
+        fees: 0,
+        description,
+        transCode,
+      });
     }
-
-    const effectivePrice =
-      price > 0 ? price : qty > 0 && amount > 0 ? Number((amount / qty).toFixed(4)) : 0;
-
-    const baseRef = `rh:${activityDate}:${action}:${symbol}:${qty.toFixed(6)}:${effectivePrice.toFixed(4)}:${amount.toFixed(2)}`;
-    const dupIdx = seenRefs.get(baseRef) ?? 0;
-    seenRefs.set(baseRef, dupIdx + 1);
-    const externalRef = dupIdx === 0 ? baseRef : `${baseRef}#${dupIdx}`;
-
-    rows.push({
-      externalRef,
-      activityDate,
-      symbol,
-      action,
-      sleeve: CORE_ETF_SET.has(symbol) ? "core" : "satellite",
-      shares: Number(qty.toFixed(6)),
-      price: Number(effectivePrice.toFixed(4)),
-      amount: Number(amount.toFixed(2)),
-      description,
-      transCode,
-    });
   }
 
-  return { rows, skippedCount, errors };
+  return { rows, skippedCount, errors, reviewWarnings };
 }
 
 /**
+ * Exact Sector-to-Macro-Bucket mapping (Fixes Audit Finding M8).
+ * Eliminates substring bugs like "ret-ai-l" -> tech_semis or "bio-tech" -> tech_semis.
+ */
+const EXACT_SECTOR_MAP: Record<string, string> = {
+  "ai cloud": "tech_semis",
+  "consumer tech": "tech_semis",
+  "ai semiconductors": "tech_semis",
+  "semiconductors": "tech_semis",
+  "enterprise cloud": "tech_semis",
+  "enterprise software": "tech_semis",
+  "enterprise ai": "tech_semis",
+  "digital ads & ai": "tech_semis",
+  "networking": "tech_semis",
+  "streaming media": "tech_semis",
+  "ai software": "tech_semis",
+  "ev & robotics": "tech_semis",
+  "technology": "tech_semis",
+  "holiday & cloud": "consumer",
+  "retail & holiday": "consumer",
+  "consumer staples": "consumer",
+  "spring home & retail": "consumer",
+  "consumer apparel": "consumer",
+  "consumer dining": "consumer",
+  "consumer discretionary": "consumer",
+  "media & travel": "travel_leisure",
+  "summer travel": "travel_leisure",
+  "mobility & travel": "travel_leisure",
+  "airlines": "travel_leisure",
+  "hotels": "travel_leisure",
+  "healthcare & biotech": "healthcare",
+  "healthcare": "healthcare",
+  "biotech": "healthcare",
+  "pharmaceuticals": "healthcare",
+  "financials": "financials",
+  "financials core": "financials",
+  "payments": "financials",
+  "fintech": "financials",
+  "banking": "financials",
+  "energy": "energy",
+  "oil & gas": "energy",
+  "industrials": "industrials_defense",
+  "spring industrials": "industrials_defense",
+  "defense & geopolitical hedge": "industrials_defense",
+  "aerospace & defense": "industrials_defense",
+  "utilities & clean power": "utilities",
+  "utilities": "utilities",
+  "precious metals & crisis hedge": "crisis_hedge",
+  "u.s. treasury bonds": "crisis_hedge",
+  "u.s. treasury cash bunker": "crisis_hedge",
+  "recent ipo": "recent_ipo",
+  "market breakout": "market_breakout",
+};
+
+export function normalizeMacroSector(sector: string | null | undefined, symbol: string): string {
+  const cleaned = (sector || "").trim().toLowerCase();
+  if (cleaned && EXACT_SECTOR_MAP[cleaned]) {
+    return EXACT_SECTOR_MAP[cleaned];
+  }
+  // Safe word-boundary fallback (never matches "ai" inside "retail" or "airlines", or "tech" inside "biotech")
+  if (/\b(healthcare|biotech|pharma|medical)\b/.test(cleaned)) return "healthcare";
+  if (/\b(fintech|financial|financials|bank|banking|payments|insurance)\b/.test(cleaned)) return "financials";
+  if (/\b(travel|airline|airlines|hotel|hotels|mobility|dining|hospitality)\b/.test(cleaned)) return "travel_leisure";
+  if (/\b(retail|staples|apparel|consumer|holiday)\b/.test(cleaned)) return "consumer";
+  if (/\b(energy|oil|gas)\b/.test(cleaned)) return "energy";
+  if (/\b(defense|industrial|industrials|aerospace)\b/.test(cleaned)) return "industrials_defense";
+  if (/\b(utilities|utility)\b/.test(cleaned)) return "utilities";
+  if (/\b(precious|treasury|bond|bonds|gold|silver)\b/.test(cleaned)) return "crisis_hedge";
+  if (/\b(semiconductors|semis|software|cloud|networking|technology|ai)\b/.test(cleaned)) return "tech_semis";
+  return cleaned || symbol.toLowerCase();
+}
+
+export interface CoreBasketSlice {
+  symbol: string;
+  name: string;
+  role: string;
+  fee: string;
+  targetPctOfCore: number;
+}
+
+export const BALANCED_BOOST_CORE_SPECS: CoreBasketSlice[] = [
+  {
+    symbol: "VOO",
+    name: "Vanguard S&P 500 ETF",
+    role: "500 top U.S. companies (35.0% of total)",
+    fee: "0.03%",
+    targetPctOfCore: 50,
+  },
+  {
+    symbol: "QQQM",
+    name: "Invesco Nasdaq-100 ETF",
+    role: "Top 100 U.S. tech & innovation leaders (17.5% of total)",
+    fee: "0.15%",
+    targetPctOfCore: 25,
+  },
+  {
+    symbol: "VXUS",
+    name: "Vanguard Total International ETF",
+    role: "8,500+ Europe, Japan, India & Emerging stocks (17.5%)",
+    fee: "0.07%",
+    targetPctOfCore: 25,
+  },
+];
+
+/**
  * Deterministic Owner-Only Next-Month Personal Rebalance Calculator.
- * Uses real logged Robinhood holdings to:
- * 1) Steer next month's deposit toward 70% Core / 30% Satellite WITHOUT selling taxable shares.
- * 2) Route next month's Core dollars toward underweight Core ETFs (55% VOO / 25% VXUS / 20% SCHD).
- * 3) Detect >15% single-stock concentration, 30-day Wash-Sale locks, and -15% trailing stop reviews.
+ * Fixes Audit Findings H4, H5, H6, H7:
+ * - Tracks Reserve sleeve (SGOV/SHV/BIL) SEPARATELY so cash reserve NEVER distorts 70/30 equity math.
+ * - Inclusive 30-day wash-sale lock (daysSince <= 30) triggered ONLY on loss sales (realized_pnl < 0 or unknown).
+ * - Applies wash-sale locks to BOTH Core ETFs and Satellites.
+ * - Enforces exact whole-dollar budget invariant (zero $251 on $250 overrun).
  */
 export function computePersonalizedNextMonthPlan(params: {
   openLots: PortfolioLot[];
@@ -249,12 +508,23 @@ export function computePersonalizedNextMonthPlan(params: {
   livePrices: Record<string, number>;
   monthlyBudget: number;
   coreTargetPct?: number;
+  coreSpecs?: CoreBasketSlice[];
+  asOfDateStr?: string;
 }): PersonalizedPlanSummary {
-  const { openLots, recentTransactions, livePrices, monthlyBudget, coreTargetPct = 70 } = params;
-  const safeBudget = Math.max(50, monthlyBudget);
+  const {
+    openLots,
+    recentTransactions,
+    livePrices,
+    monthlyBudget,
+    coreTargetPct = 70,
+    coreSpecs = BALANCED_BOOST_CORE_SPECS,
+    asOfDateStr,
+  } = params;
+  const safeBudget = Math.max(50, Math.round(monthlyBudget));
 
   let coreValue = 0;
   let satValue = 0;
+  let reserveValue = 0;
   let totalCost = 0;
   let longTermReadyCount = 0;
 
@@ -265,16 +535,22 @@ export function computePersonalizedNextMonthPlan(params: {
     const sym = lot.symbol.toUpperCase();
     const live = livePrices[sym] ?? Number(lot.entry_price);
     const shares = Number(lot.shares);
+    if (shares <= 0) continue;
     const cost = shares * Number(lot.entry_price);
     const val = shares * live;
-    totalCost += cost;
+    const sleeve = classifySleeve(sym, lot.sleeve);
 
-    const sleeve: "core" | "satellite" =
-      lot.sleeve === "core" || CORE_ETF_SET.has(sym) ? "core" : "satellite";
-    if (sleeve === "core") coreValue += val;
-    else satValue += val;
+    if (sleeve === "reserve") {
+      reserveValue += val;
+    } else if (sleeve === "core") {
+      coreValue += val;
+      totalCost += cost;
+    } else {
+      satValue += val;
+      totalCost += cost;
+    }
 
-    if (computeTaxTimerDays(lot.purchase_date).isLongTerm) {
+    if (sleeve !== "reserve" && computeTaxTimerDays(lot.purchase_date, asOfDateStr).isLongTerm) {
       longTermReadyCount++;
     }
 
@@ -292,14 +568,44 @@ export function computePersonalizedNextMonthPlan(params: {
     heldBySymbol[sym] = cur;
   }
 
+  // Invested equity value EXCLUDES Reserve cash (SGOV/SHV/BIL) so 70/30 math stays exact!
   const totalValue = coreValue + satValue;
+  const totalAccountValue = totalValue + reserveValue;
   const hasHoldings = totalValue > 0;
   const corePct = hasHoldings ? (coreValue / totalValue) * 100 : coreTargetPct;
   const satPct = hasHoldings ? 100 - corePct : 100 - coreTargetPct;
   const totalPnlUsd = totalValue - totalCost;
   const totalPnlPct = totalCost > 0 ? (totalPnlUsd / totalCost) * 100 : 0;
 
-  // Tax-free monthly steering toward 70/30 (clamped between 50% and 90% Core so both sleeves stay active)
+  // Inclusive 30-day Wash-Sale check (IRS Pub 550): ONLY loss sales (realized_pnl < 0 or null legacy sell)
+  const washSaleLocked: PersonalizedPlanSummary["washSaleLocked"] = [];
+  const washLockedSet = new Set<string>();
+  const refNow = asOfDateStr ? new Date(`${asOfDateStr}T00:00:00Z`) : new Date();
+  const todayUtc = Date.UTC(refNow.getUTCFullYear(), refNow.getUTCMonth(), refNow.getUTCDate());
+  const msPerDay = 1000 * 60 * 60 * 24;
+
+  for (const tx of recentTransactions) {
+    if (tx.action !== "sell" || !tx.symbol) continue;
+    // Profitable sales do NOT trigger IRS wash-sale rules
+    if (tx.realized_pnl !== undefined && tx.realized_pnl !== null && Number(tx.realized_pnl) >= 0) {
+      continue;
+    }
+    const isoDay = String(tx.executed_at || "").slice(0, 10);
+    const parsedDay = normalizeDate(isoDay);
+    if (!parsedDay) continue;
+    const [sy, sm, sd] = parsedDay.split("-").map(Number);
+    const saleUtc = Date.UTC(sy, sm - 1, sd);
+    const daysSince = Math.floor((todayUtc - saleUtc) / msPerDay);
+    // Inclusive 30-day boundary: day 30 is STILL locked; clears on day 31!
+    if (daysSince >= 0 && daysSince <= 30 && !washLockedSet.has(tx.symbol.toUpperCase())) {
+      const sym = tx.symbol.toUpperCase();
+      washLockedSet.add(sym);
+      const clearDate = new Date(saleUtc + 31 * msPerDay).toISOString().slice(0, 10);
+      washSaleLocked.push({ symbol: sym, clearDate });
+    }
+  }
+
+  // Tax-free monthly steering toward target Core/Satellite split
   const baselineCoreUsd = Math.round((safeBudget * coreTargetPct) / 100);
   let recommendedCoreUsd = baselineCoreUsd;
   if (hasHoldings) {
@@ -312,69 +618,57 @@ export function computePersonalizedNextMonthPlan(params: {
   }
   const recommendedSatUsd = safeBudget - recommendedCoreUsd;
 
-  // Balanced Boost 3-ETF Growth Global Core (50% VOO / 25% QQQM / 25% VXUS)
-  const coreSpecs = [
-    {
-      symbol: "VOO",
-      name: "Vanguard S&P 500 ETF",
-      role: "500 top U.S. companies (35.0% of total)",
-      fee: "0.03%",
-      targetPctOfCore: 50,
-    },
-    {
-      symbol: "QQQM",
-      name: "Invesco Nasdaq-100 ETF",
-      role: "Top 100 U.S. tech & innovation leaders (17.5% of total)",
-      fee: "0.15%",
-      targetPctOfCore: 25,
-    },
-    {
-      symbol: "VXUS",
-      name: "Vanguard Total International ETF",
-      role: "8,500+ Europe, Japan, India & Emerging stocks (17.5%)",
-      fee: "0.07%",
-      targetPctOfCore: 25,
-    },
-  ];
+  // Core allocation respecting wash-sale locks on Core ETFs too (H7)
+  const unlockedSpecs = coreSpecs.filter((s) => !washLockedSet.has(s.symbol.toUpperCase()));
+  const activeSpecs = unlockedSpecs.length > 0 ? unlockedSpecs : coreSpecs;
+  const activeWeightSum = activeSpecs.reduce((acc, s) => acc + s.targetPctOfCore, 0) || 100;
 
-  const trackedCoreSum = coreSpecs.reduce(
+  const trackedCoreSum = activeSpecs.reduce(
     (sum, s) => sum + (heldBySymbol[s.symbol]?.marketValue ?? 0),
     0
   );
   const projectedCoreTotal = trackedCoreSum + recommendedCoreUsd;
-
-  const rawDeficits = coreSpecs.map((s) => {
+  const rawDeficits = activeSpecs.map((s) => {
     const curVal = heldBySymbol[s.symbol]?.marketValue ?? 0;
-    const desired = projectedCoreTotal * (s.targetPctOfCore / 100);
+    const normPct = (s.targetPctOfCore / activeWeightSum) * 100;
+    const desired = projectedCoreTotal * (normPct / 100);
     return Math.max(0, desired - curVal);
   });
   const totalDeficit = rawDeficits.reduce((a, b) => a + b, 0);
 
   let allocatedCore = 0;
-  const coreOrders: PersonalizedCoreOrder[] = coreSpecs.map((s, i) => {
-    const isLast = i === coreSpecs.length - 1;
-    const curVal = heldBySymbol[s.symbol]?.marketValue ?? 0;
-    const curPctOfCore = trackedCoreSum > 0 ? (curVal / trackedCoreSum) * 100 : s.targetPctOfCore;
-    const baselineUsd = Math.round((baselineCoreUsd * s.targetPctOfCore) / 100);
-
+  const activeAllocBySym = new Map<string, number>();
+  activeSpecs.forEach((s, i) => {
+    const isLast = i === activeSpecs.length - 1;
     let recUsd = isLast
       ? Math.max(0, recommendedCoreUsd - allocatedCore)
-      : Math.round((recommendedCoreUsd * s.targetPctOfCore) / 100);
-
+      : Math.round((recommendedCoreUsd * s.targetPctOfCore) / activeWeightSum);
     if (hasHoldings && trackedCoreSum > 0 && totalDeficit > 0) {
       recUsd = isLast
         ? Math.max(0, recommendedCoreUsd - allocatedCore)
         : Math.round((recommendedCoreUsd * rawDeficits[i]) / totalDeficit);
     }
     allocatedCore += recUsd;
+    activeAllocBySym.set(s.symbol, recUsd);
+  });
+
+  const coreOrders: PersonalizedCoreOrder[] = coreSpecs.map((s) => {
+    const sym = s.symbol.toUpperCase();
+    const locked = washLockedSet.has(sym) && unlockedSpecs.length > 0;
+    const curVal = heldBySymbol[sym]?.marketValue ?? 0;
+    const curPctOfCore = trackedCoreSum > 0 ? (curVal / trackedCoreSum) * 100 : s.targetPctOfCore;
+    const baselineUsd = Math.round((baselineCoreUsd * s.targetPctOfCore) / 100);
+    const recUsd = locked ? 0 : activeAllocBySym.get(sym) ?? 0;
 
     let rebalanceNote: string | null = null;
-    if (hasHoldings && trackedCoreSum > 0) {
+    if (locked) {
+      rebalanceNote = "30-day Wash-Sale Lock — dollars routed to other Core ETFs";
+    } else if (hasHoldings && trackedCoreSum > 0) {
       const diffPct = curPctOfCore - s.targetPctOfCore;
       if (diffPct <= -3) {
-        rebalanceNote = `Underweight (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%) → boosted buy`;
+        rebalanceNote = `Underweight (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%) → boosted`;
       } else if (diffPct >= 3) {
-        rebalanceNote = `Overweight (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%) → trimmed buy`;
+        rebalanceNote = `Overweight (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%) → trimmed`;
       } else {
         rebalanceNote = `On target (${curPctOfCore.toFixed(0)}% vs ${s.targetPctOfCore}%)`;
       }
@@ -382,16 +676,17 @@ export function computePersonalizedNextMonthPlan(params: {
 
     return {
       ...s,
-      price: livePrices[s.symbol] ?? 100,
+      price: livePrices[sym] ?? 100,
       currentValue: curVal,
       currentPctOfCore: curPctOfCore,
       baselineUsd,
       recommendedUsd: recUsd,
       rebalanceNote,
+      washSaleLocked: locked,
     };
   });
 
-  // Guardrails on held satellites: >15% overweight & -15% trailing-stop review
+  // Guardrails on held Satellites ONLY (never Reserve SGOV or Core ETFs!)
   const overweightSymbols: PersonalizedPlanSummary["overweightSymbols"] = [];
   const trailingStopAlerts: PersonalizedPlanSummary["trailingStopAlerts"] = [];
 
@@ -399,7 +694,7 @@ export function computePersonalizedNextMonthPlan(params: {
     for (const [sym, info] of Object.entries(heldBySymbol)) {
       if (info.sleeve !== "satellite") continue;
       const pct = (info.marketValue / totalValue) * 100;
-      if (pct > 15 && totalValue >= 1500) {
+      if (pct > 15) {
         overweightSymbols.push({ symbol: sym, pct, marketValue: info.marketValue });
       }
       if (info.pnlPct <= -15) {
@@ -408,28 +703,11 @@ export function computePersonalizedNextMonthPlan(params: {
     }
   }
 
-  // 30-day Wash-Sale check from recent sell transactions
-  const washSaleLocked: PersonalizedPlanSummary["washSaleLocked"] = [];
-  const nowMs = Date.now();
-  const seenWash = new Set<string>();
-  for (const tx of recentTransactions) {
-    if (tx.action !== "sell" || !tx.symbol) continue;
-    const txMs = Date.parse(tx.executed_at);
-    if (Number.isNaN(txMs)) continue;
-    const daysSince = Math.floor((nowMs - txMs) / (1000 * 60 * 60 * 24));
-    if (daysSince >= 0 && daysSince < 30 && !seenWash.has(tx.symbol.toUpperCase())) {
-      seenWash.add(tx.symbol.toUpperCase());
-      const clearMs = txMs + 31 * 24 * 60 * 60 * 1000;
-      washSaleLocked.push({
-        symbol: tx.symbol.toUpperCase(),
-        clearDate: new Date(clearMs).toISOString().slice(0, 10),
-      });
-    }
-  }
-
   return {
     hasHoldings,
     totalValue,
+    reserveValue,
+    totalAccountValue,
     totalCost,
     totalPnlUsd,
     totalPnlPct,
@@ -448,61 +726,86 @@ export function computePersonalizedNextMonthPlan(params: {
   };
 }
 
-/** Map granular sector labels into macro correlation buckets so 3 satellites never double up on the same sector (e.g. AMD + TXN both in Semis). */
-export function normalizeMacroSector(sector: string | null | undefined, symbol: string): string {
-  const s = (sector || "").toLowerCase();
-  if (s.includes("semi") || s.includes("ai") || s.includes("cloud") || s.includes("software") || s.includes("tech") || s.includes("network") || s.includes("digital")) {
-    return "tech_semis";
-  }
-  if (s.includes("health") || s.includes("biotech") || s.includes("pharma")) {
-    return "healthcare";
-  }
-  if (s.includes("payment") || s.includes("financial") || s.includes("bank") || s.includes("fintech")) {
-    return "financials";
-  }
-  if (s.includes("travel") || s.includes("airline") || s.includes("hotel") || s.includes("mobility") || s.includes("dining")) {
-    return "travel_leisure";
-  }
-  if (s.includes("retail") || s.includes("holiday") || s.includes("staples") || s.includes("apparel") || s.includes("consumer")) {
-    return "consumer";
-  }
-  if (s.includes("energy") || s.includes("oil")) {
-    return "energy";
-  }
-  if (s.includes("defense") || s.includes("industrial") || s.includes("aerospace")) {
-    return "industrials_defense";
-  }
-  if (s.includes("precious") || s.includes("treasury") || s.includes("bond") || s.includes("gold") || s.includes("silver")) {
-    return "crisis_hedge";
-  }
-  return s || symbol.toLowerCase();
+export interface SatelliteOrderPick extends SeasonalTop50Pick {
+  usd: number;
+  isWaterWinner: boolean;
+  projectedWeightPct: number;
 }
 
-/** Pick concentrated sector-diverse satellites with "Water the Flowers" winner pyramiding, overweight (>15%), wash-sale, and volatility guardrails. */
+/**
+ * Unified Balanced Boost Satellite Allocator (Fixes Audit Findings H4, H5, H6, M2, M8).
+ * - Excludes ALL ETFs (Core, Hedge, Reserve SGOV).
+ * - Enforces projected post-buy <= 15% single-stock cap at ALL portfolio sizes (including Month 1!).
+ * - Respects Market Regime: pauses new Satellite buys during Correction/Crash -> routes to SGOV Reserve.
+ * - Never reintroduces rejected/overheated stocks when fewer than `count` qualify.
+ * - Exact budget invariant: sum(satelliteOrders.usd) + unallocatedReserveUsd === satelliteUsd.
+ */
 export function selectPersonalizedSatellites(params: {
   top50: SeasonalTop50Pick[];
   count: number;
   satelliteUsd: number;
   blockedSymbols: Set<string>;
   heldBySymbol?: PersonalizedPlanSummary["heldBySymbol"];
-}) {
-  const { top50, count, satelliteUsd, blockedSymbols, heldBySymbol } = params;
-  const individuals = top50.filter((p) => !CORE_ETF_SET.has(p.symbol.toUpperCase()));
-  // Automated Price-Action-First + Volatility Drawdown Guard + 13F Tie-Breaker (zero UI toggles needed)
+  currentInvestedTotal?: number;
+  monthlyBudget?: number;
+  marketRegime?: "bull" | "correction" | "systemic_crash";
+  maxSingleStockPct?: number;
+}): {
+  satelliteOrders: SatelliteOrderPick[];
+  waitPicks: { symbol: string; reason: string }[];
+  unallocatedReserveUsd: number;
+  reserveRoutingNote: string | null;
+} {
+  const {
+    top50,
+    count,
+    satelliteUsd,
+    blockedSymbols,
+    heldBySymbol,
+    currentInvestedTotal = 0,
+    monthlyBudget = 500,
+    marketRegime = "bull",
+    maxSingleStockPct = 15,
+  } = params;
+
+  const safeSatUsd = Math.max(0, Math.round(satelliteUsd));
+  const projectedPortfolioTotal = Math.max(monthlyBudget, currentInvestedTotal + monthlyBudget);
+
+  // M2: Enforce market regime directly on generated orders (not just a banner!)
+  if (marketRegime === "correction" || marketRegime === "systemic_crash") {
+    return {
+      satelliteOrders: [],
+      waitPicks: [],
+      unallocatedReserveUsd: safeSatUsd,
+      reserveRoutingNote:
+        marketRegime === "systemic_crash"
+          ? `Crash Regime active: $${safeSatUsd} Satellite budget parked in SGOV (deploy into VOO/QQQM in staged tranches).`
+          : `Correction Regime active (SPY below 200-MA / -10%): $${safeSatUsd} Satellite budget auto-paused into SGOV T-Bills.`,
+    };
+  }
+
+  // H6: Exclude ALL ETFs (Core + Reserve SGOV + Hedge ETFs) from Satellite stock picks
+  const individuals = top50.filter((p) => !NON_SATELLITE_ETF_SET.has(p.symbol.toUpperCase()));
+
   const compositeRank = (p: SeasonalTop50Pick) => {
     const base = Number(p.quality_momentum_score ?? p.all_year_score ?? 50);
     const worst90 = Number(p.stress_worst_90d_pct ?? -20);
-    // Wall Street Risk Parity Penalty: penalize extreme -35%+ 90d crashers so calmer compounders win close ties
     const crashPenalty = worst90 < -35 ? (Math.abs(worst90) - 35) * 0.8 : 0;
     return base - crashPenalty;
   };
   const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
 
-  const chosen: (SeasonalTop50Pick & { isWaterWinner: boolean })[] = [];
+  const maxAllowedForSymbol = (sym: string): number => {
+    const existingVal = heldBySymbol?.[sym.toUpperCase()]?.marketValue ?? 0;
+    const capUsd = (projectedPortfolioTotal * maxSingleStockPct) / 100;
+    return Math.max(0, Math.floor(capUsd - existingVal));
+  };
+
+  const chosen: (SeasonalTop50Pick & { isWaterWinner: boolean; maxRoomUsd: number })[] = [];
   const seenSectors = new Set<string>();
   const waitPicks: { symbol: string; reason: string }[] = [];
 
-  // Water-the-Flowers (Winner Pyramiding): reserve Slot #1 for best open Satellite up >= +15% still in healthy uptrend
+  // Water-the-Flowers (Winner Pyramiding): Slot #1 goes to best open Satellite up >= +15% with cap room
   if (heldBySymbol && count >= 1) {
     const openWinners = Object.entries(heldBySymbol)
       .filter(
@@ -518,8 +821,9 @@ export function selectPersonalizedSatellites(params: {
       if (!match) continue;
       const rsi = match.rsi_14 ?? 50;
       const mom = match.momentum_12_1_pct ?? 0;
-      if (rsi <= 68 && mom > 0) {
-        chosen.push({ ...match, isWaterWinner: true });
+      const room = maxAllowedForSymbol(sym);
+      if (rsi <= 68 && mom > 0 && room >= 10) {
+        chosen.push({ ...match, isWaterWinner: true, maxRoomUsd: room });
         seenSectors.add(normalizeMacroSector(match.sector, sym));
         break;
       }
@@ -537,18 +841,18 @@ export function selectPersonalizedSatellites(params: {
     if (blockedSymbols.has(sym)) {
       waitPicks.push({
         symbol: sym,
-        reason: "Skipped automatically (>15% overweight or 30-day wash-sale lock)",
+        reason: "Skipped (>15% cap or 30-day Wash-Sale Lock)",
       });
       continue;
     }
 
     if (rsi > 68) {
-      if (waitPicks.length < 2) {
+      if (waitPicks.length < 3) {
         waitPicks.push({ symbol: sym, reason: `RSI ${rsi.toFixed(0)} (overheated — wait under 65)` });
       }
       continue;
     }
-    if (mom < 0) {
+    if (mom <= 0) {
       if ((p.superinvestor_count ?? 0) >= 2 && waitPicks.length < 4) {
         waitPicks.push({
           symbol: sym,
@@ -559,7 +863,16 @@ export function selectPersonalizedSatellites(params: {
     }
     if (seenSectors.has(macroSector)) continue;
 
-    chosen.push({ ...p, isWaterWinner: false });
+    const room = maxAllowedForSymbol(sym);
+    if (room < 10) {
+      waitPicks.push({
+        symbol: sym,
+        reason: `Projected position would exceed ${maxSingleStockPct}% cap`,
+      });
+      continue;
+    }
+
+    chosen.push({ ...p, isWaterWinner: false, maxRoomUsd: room });
     seenSectors.add(macroSector);
   }
 
@@ -576,13 +889,57 @@ export function selectPersonalizedSatellites(params: {
     }
   }
 
-  const perStock = chosen.length > 0 ? Math.round(satelliteUsd / chosen.length) : 0;
+  // Water-filling allocation strictly respecting each stock's <=15% projected room + exact budget invariant
+  let remaining = safeSatUsd;
+  const allocations = new Array<number>(chosen.length).fill(0);
+
+  for (let round = 0; round < 3 && remaining > 0 && chosen.length > 0; round++) {
+    const openIndices = chosen
+      .map((c, idx) => (allocations[idx] < c.maxRoomUsd ? idx : -1))
+      .filter((idx) => idx >= 0);
+    if (openIndices.length === 0) break;
+
+    const baseShare = Math.floor(remaining / openIndices.length);
+    let extraCents = remaining - baseShare * openIndices.length;
+    let spentThisRound = 0;
+
+    for (const idx of openIndices) {
+      const want = baseShare + (extraCents > 0 ? 1 : 0);
+      if (extraCents > 0) extraCents--;
+      const roomLeft = chosen[idx].maxRoomUsd - allocations[idx];
+      const give = Math.min(want, roomLeft);
+      allocations[idx] += give;
+      spentThisRound += give;
+    }
+    remaining -= spentThisRound;
+    if (spentThisRound === 0) break;
+  }
+
+  const satelliteOrders: SatelliteOrderPick[] = chosen
+    .map((p, idx) => {
+      const usd = allocations[idx];
+      const existingVal = heldBySymbol?.[p.symbol.toUpperCase()]?.marketValue ?? 0;
+      const projectedWeightPct = Number(
+        (((existingVal + usd) / projectedPortfolioTotal) * 100).toFixed(1)
+      );
+      return { ...p, usd, projectedWeightPct };
+    })
+    .filter((o) => o.usd > 0);
+
+  const unallocatedReserveUsd = Math.max(
+    0,
+    safeSatUsd - satelliteOrders.reduce((s, o) => s + o.usd, 0)
+  );
+  const reserveRoutingNote =
+    unallocatedReserveUsd > 0
+      ? `$${unallocatedReserveUsd} routed to SGOV Reserve to enforce the ${maxSingleStockPct}% single-stock limit (zero over-concentration).`
+      : null;
+
   return {
-    satelliteOrders: chosen.map((p, idx) => ({
-      ...p,
-      usd: idx === chosen.length - 1 ? Math.max(0, satelliteUsd - perStock * idx) : perStock,
-    })),
+    satelliteOrders,
     waitPicks: waitPicks.slice(0, 4),
+    unallocatedReserveUsd,
+    reserveRoutingNote,
   };
 }
 
@@ -620,7 +977,7 @@ export function computeSystemicMarketRegime(params: {
       drawdownPct: ddPct,
       belowMa200,
       actionSummary:
-        "Contrarian Wealth Zone: SPY is down ≥20% from 52W highs. NEVER panic-sell Core ETFs — keep monthly Core buys running AND deploy saved SGOV T-Bills back into VOO/quality stocks in 3 staged tranches (-20%, -30%, -40% or when SPY reclaims 50-MA).",
+        "Contrarian Wealth Zone: SPY is down ≥20% from 52W highs. NEVER panic-sell Core ETFs — keep monthly Core buys running AND deploy saved SGOV T-Bills back into VOO/QQQM in 3 staged tranches (-20%, -30%, -40%).",
     };
   }
 
@@ -634,7 +991,7 @@ export function computeSystemicMarketRegime(params: {
       drawdownPct: ddPct,
       belowMa200,
       actionSummary:
-        "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. Keep auto-buying Core ETFs cheap, PAUSE new Satellite buys, park 30% Satellite cash in SGOV T-Bills, and hold quality compounders unless a fundamental URGENT RISK breaks.",
+        "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. Keep auto-buying Core ETFs cheap, PAUSE new Satellite buys into SGOV T-Bills, and hold compounders unless a fundamental URGENT RISK breaks.",
     };
   }
 
@@ -647,7 +1004,7 @@ export function computeSystemicMarketRegime(params: {
     drawdownPct: ddPct,
     belowMa200,
     actionSummary:
-      "Healthy Trend: SPY is above its 200-day MA and within 10% of 52W highs. Run your full 70% Diversified Core + 30% Top Filtered Satellites plan.",
+      "Healthy Trend: SPY is above its 200-day MA and within 10% of 52W highs. Run your full 70% Growth Core + 30% Top 2 Balanced Boost Satellites plan.",
   };
 }
 
@@ -732,8 +1089,8 @@ export function computeLiveMacroHedgeSignal(
         alertHeadline: latestAlert.headline,
         alertSymbol: latestAlert.symbol.toUpperCase(),
         alertSeverity: latestAlert.severity_score,
-        actionTitle: `HOLD CORE ${latestAlert.symbol.toUpperCase()} · HEDGE NEW CASH IN ${topHedge?.symbol || "SGOV"}`,
-        actionDetail: `Active ${latestAlert.severity_score}/10 macro risk alert. Do NOT panic-sell long-term Core ETFs (historically recover after geopolitical shocks & selling triggers taxes). Route defensive cash or trim overheated satellites into ${topLabel} or SGOV T-Bills while volatility settles.`,
+        actionTitle: `HOLD Core ETFs · Pause New Satellites · Park 30% in ${topHedge?.symbol || "SGOV"}`,
+        actionDetail: `Active ${latestAlert.severity_score}/10 macro risk on ${latestAlert.symbol}. Never panic-sell long-term Core ETFs, but route new 30% Satellite cash into ${topLabel} until volatility stabilizes.`,
         topHedge,
         hedges,
       };
@@ -743,8 +1100,8 @@ export function computeLiveMacroHedgeSignal(
       alertHeadline: latestAlert.headline,
       alertSymbol: latestAlert.symbol.toUpperCase(),
       alertSeverity: latestAlert.severity_score,
-      actionTitle: `REVIEW / TIGHTEN STOP (-15%) ON ${latestAlert.symbol.toUpperCase()} · HEDGE ${topHedge?.symbol || "SGOV"}`,
-      actionDetail: `Active ${latestAlert.severity_score}/10 risk on ${latestAlert.symbol.toUpperCase()}. Avoid adding new shares until thesis is verified; if rotating out, data favors ${topLabel} or Core ETFs.`,
+      actionTitle: `REVIEW ${latestAlert.symbol} · Top Defensive Hedge: ${topHedge?.symbol || "SGOV"}`,
+      actionDetail: `Urgent ${latestAlert.severity_score}/10 risk on ${latestAlert.symbol}. Verify if the business moat is broken before adding or holding; top defensive hedge right now is ${topLabel}.`,
       topHedge,
       hedges,
     };
@@ -755,8 +1112,8 @@ export function computeLiveMacroHedgeSignal(
     alertHeadline: null,
     alertSymbol: null,
     alertSeverity: null,
-    actionTitle: `NORMAL REGIME · KEEP 70/30 PLAN (TOP HEDGE: ${topHedge?.symbol || "GLD"})`,
-    actionDetail: `No urgent macro shock in the last 48h. Stick to your monthly Core + Satellite plan; if you want built-in war/inflation insurance, keep 5–10% in ${topLabel} or SGOV T-Bills.`,
+    actionTitle: `NORMAL REGIME — Stay 70/30 Balanced Boost (Top Hedge Ready: ${topHedge?.symbol || "SGOV"})`,
+    actionDetail: `No macro emergency active. Keep your 70% Core + 30% Top 2 Satellites running; ${topLabel} stands ready if war, recession, or inflation risk spikes.`,
     topHedge,
     hedges,
   };

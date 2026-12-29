@@ -49,10 +49,10 @@ class PositionMonitor:
             "shared_tickers",
             params={"select": "symbol,status,last_price,extended_price,rsi_14,ma_50,ma_200,high_52w"},
         )
-        # Only monitor ACTIVE watchlist stocks (skip archived tickers like old MSFT!)
+        # Only monitor ACTIVE watchlist stocks (C2 & H11: never consume archived prices!)
         tickers = [r for r in all_tickers if str(r.get("status") or "active").lower() == "active"]
         spy_row: dict[str, Any] | None = None
-        for row in all_tickers:
+        for row in tickers:
             sym = str(row["symbol"]).upper()
             if sym == "SPY":
                 spy_row = row
@@ -254,12 +254,15 @@ class PositionMonitor:
         prices: dict[str, float],
         session: str,
     ) -> list[dict[str, Any]]:
-        open_lots = await self.db.select(
-            "portfolio_lots",
-            params={"select": "*", "status": "eq.open"},
-        )
+        # H11: Monitor BOTH open AND partial lots (partially sold lots still hold real shares!)
+        all_lots = await self.db.select("portfolio_lots", params={"select": "*"})
+        open_lots = [
+            l for l in all_lots if str(l.get("status") or "").lower() in ("open", "partial")
+        ]
         results: list[dict[str, Any]] = []
         for lot in open_lots:
+            if str(lot.get("sleeve") or "").lower() == "reserve":
+                continue  # H6: Reserve T-Bills (SGOV) never trigger equity stop/target alerts
             sym = str(lot["symbol"]).upper()
             live = prices.get(sym)
             if live is None:
@@ -310,6 +313,7 @@ class PositionMonitor:
                 market_session=session,
                 title=title,
                 body=body,
+                owner_only=True,
                 details={
                     "portfolio_lot_id": lot_id,
                     "sleeve": lot.get("sleeve"),

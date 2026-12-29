@@ -34,16 +34,28 @@ export async function GET(request: Request) {
 
   const supabase = await createServerSupabaseClient();
   if (!supabase) {
-    return NextResponse.redirect(`${origin}/playbook`);
+    return NextResponse.redirect(`${origin}/login?error=share_link_unconfigured`);
   }
 
-  const { error } = await supabase.auth.signInWithPassword({
+  const { data, error } = await supabase.auth.signInWithPassword({
     email: friendEmail,
     password: friendPassword,
   });
 
-  if (error) {
+  if (error || !data.user) {
     return NextResponse.redirect(`${origin}/login?error=share_signin_failed`);
+  }
+
+  // H3: Strictly verify signed-in shared account has role === 'friend' (never owner!)
+  const { data: profileRow } = await supabase
+    .from("profiles")
+    .select("role")
+    .eq("id", data.user.id)
+    .maybeSingle();
+
+  if (!profileRow || profileRow.role !== "friend") {
+    await supabase.auth.signOut();
+    return NextResponse.redirect(`${origin}/login?error=invalid_friend_role`);
   }
 
   return NextResponse.redirect(`${origin}/playbook`);

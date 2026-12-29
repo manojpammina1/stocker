@@ -17,13 +17,13 @@ import httpx
 
 from config import FINNHUB_MAX_REST_CALLS_PER_MIN, WorkerSettings
 from rate_limiter import SlidingWindowRateLimiter
+from redaction import redact_exc
 
 logger = logging.getLogger(__name__)
-_SECRET_QUERY_RE = re.compile(r"((?:apikey|token)=)[^&\s'\"]+", re.IGNORECASE)
 
 
 def _redact_exc(exc: Exception) -> str:
-    return _SECRET_QUERY_RE.sub(r"\1***", str(exc))
+    return redact_exc(exc)
 
 
 class MarketDataClient:
@@ -319,7 +319,7 @@ class MarketDataClient:
                         and len(p) <= 6
                     ]
             except Exception as exc:
-                logger.warning("Finnhub peers fetch failed for %s: %s", clean, exc)
+                logger.warning("Finnhub peers fetch failed for %s: %s", clean, _redact_exc(exc))
 
         if not peers and self.settings.fmp_api_key:
             try:

@@ -264,10 +264,8 @@ class NewsWatcher:
         ref_date = today or date.today()
         horizon = ref_date + timedelta(days=2)
 
-        lots = await self.db.select(
-            "portfolio_lots",
-            params={"select": "symbol", "status": "eq.open"},
-        )
+        all_lots = await self.db.select("portfolio_lots", params={"select": "symbol,status"})
+        lots = [r for r in all_lots if str(r.get("status") or "").lower() in ("open", "partial")]
         sandbox = await self.db.select(
             "virtual_trades",
             params={"select": "symbol", "status": "eq.open"},
@@ -280,10 +278,12 @@ class NewsWatcher:
 
         tickers = await self.db.select(
             "shared_tickers",
-            params={"select": "symbol,next_earnings_date"},
+            params={"select": "symbol,status,next_earnings_date"},
         )
         results: list[dict[str, Any]] = []
         for row in tickers:
+            if str(row.get("status") or "active").lower() != "active":
+                continue
             sym = str(row["symbol"]).upper()
             earn_str = row.get("next_earnings_date")
             if sym not in watched or not earn_str:
@@ -298,10 +298,12 @@ class NewsWatcher:
                     scopes.append("2027 Portfolio")
                 if sym in sandbox_symbols:
                     scopes.append("Swing Sandbox")
+                owner_only = sym in held_symbols and sym not in sandbox_symbols
                 res = await self.alert_dispatcher.dispatch_earnings_48h_alert(
                     symbol=sym,
                     earnings_date=earn_date.isoformat(),
                     source_scope=" & ".join(scopes),
+                    owner_only=owner_only,
                 )
                 results.append(res)
         return results

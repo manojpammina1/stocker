@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -27,6 +28,7 @@ from playbooks_engine import (
     compute_next_day_model,
 )
 from position_monitor import PositionMonitor
+from redaction import redact_exc
 from sec_13f import SEC13FTracker
 from scoring_engine import (
     calculate_conviction_score,
@@ -49,6 +51,15 @@ position_monitor = PositionMonitor(db, alert_dispatcher)
 sec_13f_tracker = SEC13FTracker(db)
 discovery_engine = DiscoveryEngine(db, market_data, ai_cache, sec_13f_tracker, alert_dispatcher)
 scheduler = AsyncIOScheduler(timezone="America/New_York")
+_ticker_admission_lock = asyncio.Lock()
+
+
+def _verify_worker_secret(provided: str | None) -> None:
+    expected = settings.worker_internal_secret
+    if not expected:
+        raise HTTPException(status_code=503, detail="Worker internal secret not configured.")
+    if not provided or not hmac.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="Unauthorized worker request.")
 
 
 async def run_daily_health_check_job() -> None:
@@ -86,7 +97,7 @@ async def refresh_active_quotes_job() -> dict[str, int]:
                 )
                 refreshed += 1
         except Exception as exc:
-            logger.warning("Quote refresh failed for %s: %s", sym, exc)
+            logger.warning("Quote refresh failed for %s: %s", sym, redact_exc(exc))
     return {"refreshed": refreshed}
 
 
@@ -103,7 +114,7 @@ async def refresh_all_fundamentals_job() -> dict[str, int]:
             await hydrate_ticker_background(sym)
             count += 1
         except Exception as exc:
-            logger.warning("Daily hydration failed for %s: %s", sym, exc)
+            logger.warning("Daily hydration failed for %s: %s", sym, redact_exc(exc))
     return {"hydrated": count}
 
 
@@ -140,7 +151,7 @@ async def lifespan(_app: FastAPI):
         news_watcher.poll_all_tickers,
         "interval",
         minutes=NEWS_POLL_INTERVAL_MINUTES,
-        id="news_watcher_15m",
+        id="news_watcher_5m",
         replace_existing=True,
     )
     scheduler.add_job(
@@ -245,7 +256,24 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         pe_ratio=fundamentals.get("pe_ratio"),
         sector_pe=fundamentals.get("sector_pe"),
     )
-    score_breakdown = calculate_conviction_score(**sub_scores, urgent_risks_14d=0)
+    # M6: Preserve active trailing 14-day urgent_risk count during every hydration refresh
+    urgent_risks_14d = 0
+    try:
+        since_14d = (datetime.now(timezone.utc) - timedelta(days=14)).isoformat()
+        recent_risks = await db.select(
+            "news_events",
+            params={
+                "select": "id,published_at",
+                "symbol": f"eq.{clean}",
+                "category": "eq.urgent_risk",
+                "published_at": f"gte.{since_14d}",
+            },
+        )
+        urgent_risks_14d = len(recent_risks)
+    except Exception:
+        urgent_risks_14d = 0
+
+    score_breakdown = calculate_conviction_score(**sub_scores, urgent_risks_14d=urgent_risks_14d)
     traffic_lights = compute_traffic_lights(
         revenue_growth_pct=fundamentals.get("revenue_growth_pct"),
         operating_margin_pct=fundamentals.get("operating_margin_pct"),
@@ -281,6 +309,17 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
+    # H11: Do not resurrect a ticker that was archived while hydration was running
+    try:
+        cur_rows = await db.select(
+            "shared_tickers",
+            params={"select": "status", "symbol": f"eq.{clean}"},
+        )
+        if cur_rows and str(cur_rows[0].get("status") or "").lower() == "archived":
+            return {"symbol": clean, "status": "archived", "skipped_archived": True}
+    except Exception:
+        pass
+
     await db.insert("shared_tickers", row, upsert=True, on_conflict="symbol")
     return row
 
@@ -302,35 +341,55 @@ async def add_ticker(
     background_tasks: BackgroundTasks,
     x_worker_secret: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if x_worker_secret != settings.worker_internal_secret:
-        raise HTTPException(status_code=401, detail="Unauthorized worker request.")
+    _verify_worker_secret(x_worker_secret)
 
     clean = body.symbol.strip().upper()
-    existing_rows = await db.select(
-        "shared_tickers",
-        params={"select": "symbol", "status": "in.(active,hydrating)"},
-    )
-    existing_symbols = [r["symbol"] for r in existing_rows]
-
-    try:
-        enforce_ticker_cap(existing_symbols, clean, max_tickers=MAX_ACTIVE_TICKERS)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
     try:
         validated = await market_data.validate_symbol(clean)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    seed_row = {
-        "symbol": clean,
-        "added_by": body.added_by,
-        "status": "hydrating",
-        "tag": body.tag,
-        "initial_thesis": body.initial_thesis,
-        "updated_at": datetime.now(timezone.utc).isoformat(),
-    }
-    await db.insert("shared_tickers", seed_row, upsert=True, on_conflict="symbol")
+    # H10: Serialize admission & atomically enforce the 50-ticker cap via lock + PostgreSQL RPC
+    async with _ticker_admission_lock:
+        admitted_via_rpc = False
+        try:
+            rpc_res = await db.rpc(
+                "reserve_shared_ticker_slot",
+                {
+                    "p_symbol": clean,
+                    "p_added_by": body.added_by,
+                    "p_tag": body.tag,
+                    "p_initial_thesis": body.initial_thesis,
+                },
+            )
+            if isinstance(rpc_res, dict) and rpc_res.get("admitted"):
+                admitted_via_rpc = True
+        except Exception as exc:
+            err_msg = str(exc)
+            if "Hard cap of 50" in err_msg:
+                raise HTTPException(status_code=400, detail="Hard cap of 50 active shared tickers reached.") from exc
+
+        if not admitted_via_rpc:
+            existing_rows = await db.select(
+                "shared_tickers",
+                params={"select": "symbol", "status": "in.(active,hydrating)"},
+            )
+            existing_symbols = [r["symbol"] for r in existing_rows]
+            try:
+                enforce_ticker_cap(existing_symbols, clean, max_tickers=MAX_ACTIVE_TICKERS)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            seed_row = {
+                "symbol": clean,
+                "added_by": body.added_by,
+                "status": "hydrating",
+                "tag": body.tag,
+                "initial_thesis": body.initial_thesis,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            await db.insert("shared_tickers", seed_row, upsert=True, on_conflict="symbol")
+
     background_tasks.add_task(hydrate_ticker_background, clean, validated.get("company_name"))
 
     return {
@@ -345,8 +404,7 @@ async def trigger_live_refresh(
     background_tasks: BackgroundTasks,
     x_worker_secret: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if x_worker_secret != settings.worker_internal_secret:
-        raise HTTPException(status_code=401, detail="Unauthorized worker request.")
+    _verify_worker_secret(x_worker_secret)
     background_tasks.add_task(refresh_active_quotes_job)
     background_tasks.add_task(news_watcher.poll_all_tickers)
     background_tasks.add_task(refresh_all_fundamentals_job)
@@ -359,8 +417,7 @@ async def trigger_discovery_refresh(
     include_top50: bool = True,
     x_worker_secret: str | None = Header(default=None),
 ) -> dict[str, Any]:
-    if x_worker_secret != settings.worker_internal_secret:
-        raise HTTPException(status_code=401, detail="Unauthorized worker request.")
+    _verify_worker_secret(x_worker_secret)
     background_tasks.add_task(discovery_engine.refresh_market_radar)
     if include_top50:
         background_tasks.add_task(discovery_engine.refresh_top50_screener)

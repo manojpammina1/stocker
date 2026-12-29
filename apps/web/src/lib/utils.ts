@@ -48,19 +48,46 @@ export function getActionBadgeClasses(label: string): string {
   }
 }
 
-export function computeTaxTimerDays(purchaseDateStr: string): {
+/**
+ * IRS-accurate long-term capital gains holding timer (leap-year safe).
+ * IRS Pub 550 requires holding MORE than 1 full calendar year (strictly after
+ * the 1-year calendar anniversary; e.g. Mar 1, 2027 -> eligible Mar 2, 2028).
+ */
+export function computeTaxTimerDays(
+  purchaseDateStr: string,
+  asOfDateStr?: string
+): {
   daysHeld: number;
   daysRemaining: number;
   isLongTerm: boolean;
+  eligibleDate: string;
 } {
-  const purchase = new Date(`${purchaseDateStr}T00:00:00Z`);
-  const now = new Date();
+  const m = purchaseDateStr.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!m) {
+    return { daysHeld: 0, daysRemaining: 366, isLongTerm: false, eligibleDate: purchaseDateStr };
+  }
+  const py = Number(m[1]);
+  const pm = Number(m[2]);
+  const pd = Number(m[3]);
   const msPerDay = 1000 * 60 * 60 * 24;
-  const daysHeld = Math.max(0, Math.floor((now.getTime() - purchase.getTime()) / msPerDay));
-  const daysRemaining = Math.max(0, 366 - daysHeld);
+
+  const purchaseUtc = Date.UTC(py, pm - 1, pd);
+  const nowRef = asOfDateStr ? new Date(`${asOfDateStr}T00:00:00Z`) : new Date();
+  const todayUtc = Date.UTC(nowRef.getUTCFullYear(), nowRef.getUTCMonth(), nowRef.getUTCDate());
+
+  // 1-year calendar anniversary (Feb 29 rolls cleanly to Mar 1 via Date.UTC)
+  const anniversaryUtc = Date.UTC(py + 1, pm - 1, pd);
+  const eligibleUtc = anniversaryUtc + msPerDay; // Strictly MORE than 1 year
+
+  const daysHeld = Math.max(0, Math.floor((todayUtc - purchaseUtc) / msPerDay));
+  const isLongTerm = todayUtc >= eligibleUtc;
+  const daysRemaining = isLongTerm ? 0 : Math.ceil((eligibleUtc - todayUtc) / msPerDay);
+  const eligibleDate = new Date(eligibleUtc).toISOString().slice(0, 10);
+
   return {
     daysHeld,
     daysRemaining,
-    isLongTerm: daysRemaining === 0,
+    isLongTerm,
+    eligibleDate,
   };
 }

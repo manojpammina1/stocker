@@ -26,7 +26,8 @@ export function ValidationLogClient({ initialLogs, previewMode }: ValidationLogC
   const verifiedCount = logs.filter((l) => l.accuracy_verified).length;
 
   async function toggleVerified(row: ValidationLogRow) {
-    const nextVal = !row.accuracy_verified;
+    const prevVal = row.accuracy_verified;
+    const nextVal = !prevVal;
     setLogs((prev) =>
       prev.map((item) =>
         item.id === row.id ? { ...item, accuracy_verified: nextVal } : item
@@ -35,14 +36,22 @@ export function ValidationLogClient({ initialLogs, previewMode }: ValidationLogC
     if (previewMode) return;
     const supabase = createBrowserSupabaseClient();
     if (supabase) {
-      await supabase
+      const { error } = await supabase
         .from("validation_log")
         .update({ accuracy_verified: nextVal })
         .eq("id", row.id);
+      if (error) {
+        setLogs((prev) =>
+          prev.map((item) =>
+            item.id === row.id ? { ...item, accuracy_verified: prevVal } : item
+          )
+        );
+      }
     }
   }
 
   async function saveNote(row: ValidationLogRow) {
+    const prevText = row.expected_vs_actual;
     const text = (notesDraft[row.id] ?? row.expected_vs_actual ?? "").trim();
     setLogs((prev) =>
       prev.map((item) =>
@@ -52,10 +61,17 @@ export function ValidationLogClient({ initialLogs, previewMode }: ValidationLogC
     if (previewMode) return;
     const supabase = createBrowserSupabaseClient();
     if (supabase) {
-      await supabase
+      const { error } = await supabase
         .from("validation_log")
         .update({ expected_vs_actual: text })
         .eq("id", row.id);
+      if (error) {
+        setLogs((prev) =>
+          prev.map((item) =>
+            item.id === row.id ? { ...item, expected_vs_actual: prevText } : item
+          )
+        );
+      }
     }
   }
 

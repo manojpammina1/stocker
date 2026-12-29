@@ -36,7 +36,7 @@ export default async function NewsAlertsPage() {
           Live News &amp; Risk Alerts
         </h1>
         <p className="text-sm text-slate-400">
-          24/7 Finnhub headlines automatically triaged every 15 minutes by Gemini Flash-Lite so you
+          24/7 Finnhub headlines automatically triaged every 5 minutes by Gemini Flash-Lite so you
           spot real risks and catalysts without drowning in clickbait.
         </p>
       </div>
