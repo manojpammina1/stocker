@@ -11,10 +11,12 @@ Hard Constraints obeyed:
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+import re
+from datetime import date, datetime, timezone
 from typing import Any
 
 from ai_cache import GeminiFlashLiteClient
+from alert_dispatcher import AlertDispatcher, classify_market_session
 from db import SupabaseWorkerDB
 from market_data import MarketDataClient
 from playbooks_engine import score_seasonal_candidate
@@ -147,6 +149,47 @@ RADAR_SIGNAL_KEYWORDS = (
 )
 
 
+MEGA_IPO_KEYWORDS = (
+    "anthropic",
+    "openai",
+    "spacex",
+    "stripe",
+    "databricks",
+    "anduril",
+    "canva",
+    "discord",
+    "klarna",
+    "chime",
+    "cerebras",
+    "coreweave",
+    "plaid",
+)
+
+MIN_WILDCARD_PRICE_USD = 10.0
+MIN_WILDCARD_MOVE_PCT = 20.0
+MIN_MAJOR_IPO_PRICE_USD = 15.0
+
+
+def _parse_ipo_price_floor(price_range: str | None) -> float:
+    """Extract lowest numeric share price from strings like '45-52' or '$22.00'."""
+    if not price_range:
+        return 0.0
+    nums = re.findall(r"\d+(?:\.\d+)?", str(price_range))
+    if not nums:
+        return 0.0
+    try:
+        return float(nums[0])
+    except ValueError:
+        return 0.0
+
+
+def _is_clean_us_ticker(sym: str | None) -> bool:
+    if not sym:
+        return False
+    s = sym.strip().upper()
+    return 1 <= len(s) <= 5 and s.isalpha()
+
+
 class DiscoveryEngine:
     """Runs background Top 50 seasonal screener, Market Radar movers/news, and IPO Calendar sync."""
 
@@ -156,26 +199,85 @@ class DiscoveryEngine:
         market_data: MarketDataClient,
         ai_cache: GeminiFlashLiteClient,
         sec_13f: SEC13FTracker | None = None,
+        alerts: AlertDispatcher | None = None,
     ) -> None:
         self.db = db
         self.market_data = market_data
         self.ai_cache = ai_cache
         self.sec_13f = sec_13f or SEC13FTracker(db)
+        self.alerts = alerts
 
     async def refresh_top50_screener(self, max_symbols: int = 70) -> dict[str, Any]:
-        """Scan broad cross-sector universe (stocks + Gold/Silver/Bonds/Defense) and upsert Top 50."""
+        """Scan broad cross-sector universe + auto-graduated IPOs/breakouts (non-penny >=$10) and upsert Top 50."""
         overlap_map: dict[str, list[str]] = {}
         try:
             overlap_map = await self.sec_13f.get_symbol_overlap_map()
         except Exception as exc:
             logger.warning("Could not load 13F overlap map: %s", exc)
 
+        scan_pool: list[tuple[str, str, str, bool]] = [
+            (sym, name, sector, False) for sym, name, sector in SEASONAL_UNIVERSE[:max_symbols]
+        ]
+        known_syms = {sym.upper() for sym, _, _, _ in scan_pool}
+
+        # Auto-graduate completed IPOs from ipo_calendar_cache (must later pass >=40 bars & >=$10 price)
+        graduated_added = 0
+        try:
+            ipo_cache = await self.db.select(
+                "ipo_calendar_cache",
+                params={"select": "symbol,company_name,ipo_date", "order": "ipo_date.desc", "limit": "30"},
+            )
+            for row in ipo_cache:
+                sym = str(row.get("symbol") or "").strip().upper()
+                if not _is_clean_us_ticker(sym) or sym in known_syms:
+                    continue
+                scan_pool.append((sym, str(row.get("company_name") or sym), "Recent IPO", True))
+                known_syms.add(sym)
+                graduated_added += 1
+                if graduated_added >= 10:
+                    break
+        except Exception as exc:
+            logger.warning("Auto-IPO graduation query skipped: %s", exc)
+
+        # Auto-include recent non-penny (>= $10) >= +20% market breakouts for history/quality screening
+        breakout_added = 0
+        try:
+            radar_jumps = await self.db.select(
+                "market_radar_events",
+                params={
+                    "select": "symbol,company_name,price,change_pct",
+                    "event_kind": "eq.mover_jump",
+                    "order": "published_at.desc",
+                    "limit": "20",
+                },
+            )
+            for row in radar_jumps:
+                sym = str(row.get("symbol") or "").strip().upper()
+                px = float(row.get("price") or 0)
+                chg = float(row.get("change_pct") or 0)
+                if not _is_clean_us_ticker(sym) or sym in known_syms:
+                    continue
+                if px < MIN_WILDCARD_PRICE_USD or chg < MIN_WILDCARD_MOVE_PCT:
+                    continue
+                scan_pool.append((sym, str(row.get("company_name") or sym), "Market Breakout", True))
+                known_syms.add(sym)
+                breakout_added += 1
+                if breakout_added >= 5:
+                    break
+        except Exception as exc:
+            logger.warning("Auto-breakout graduation query skipped: %s", exc)
+
         candidates: list[dict[str, Any]] = []
         scanned = 0
-        for sym, name, sector in SEASONAL_UNIVERSE[:max_symbols]:
+        graduated_scored = 0
+        for sym, name, sector, is_dynamic in scan_pool:
             try:
                 bars = await self.market_data.fetch_fast_eod_closes(sym)
                 if len(bars) < 40:
+                    continue
+                latest_close = float(bars[-1].get("close") or 0)
+                # Strict anti-penny guardrail for dynamic IPOs & breakouts (must trade >= $10)
+                if is_dynamic and latest_close < MIN_WILDCARD_PRICE_USD:
                     continue
                 is_etf_or_hedge = sym in ESSENTIAL_HEDGE_SYMBOLS or sym in ("SPY", "QQQ", "VOO")
                 earnings = [] if is_etf_or_hedge else await self.market_data.fetch_historical_earnings(sym, limit=6)
@@ -191,6 +293,8 @@ class DiscoveryEngine:
                 )
                 candidates.append(scored)
                 scanned += 1
+                if is_dynamic:
+                    graduated_scored += 1
             except Exception as exc:
                 logger.warning("Seasonal scan skipped %s: %s", sym, exc)
 
@@ -236,15 +340,34 @@ class DiscoveryEngine:
                 on_conflict="symbol",
             )
 
-        return {"scanned": scanned, "saved_top50": len(rows_to_upsert)}
+        return {
+            "scanned": scanned,
+            "graduated_scored": graduated_scored,
+            "saved_top50": len(rows_to_upsert),
+        }
 
-    async def refresh_market_radar(self) -> dict[str, int]:
-        """Refresh market-wide unusual movers, breaking CEO/IPO/squeeze headlines, and IPO Calendar."""
+    async def refresh_market_radar(self, today: date | None = None) -> dict[str, int]:
+        """Refresh market-wide unusual movers, breaking CEO/IPO/squeeze headlines, IPO Calendar, and Discord alerts."""
         movers_saved = 0
         news_saved = 0
         ipos_saved = 0
-        now_iso = datetime.now(timezone.utc).isoformat()
-        day_stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        wildcard_alerts = 0
+        ipo_alerts = 0
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        ref_date = today or now_dt.date()
+        day_stamp = ref_date.isoformat()
+        session = classify_market_session(now_dt)
+
+        active_watch_syms: set[str] = set()
+        try:
+            watch_rows = await self.db.select(
+                "shared_tickers",
+                params={"select": "symbol", "status": "eq.active"},
+            )
+            active_watch_syms = {str(r["symbol"]).upper() for r in watch_rows if r.get("symbol")}
+        except Exception:
+            active_watch_syms = set()
 
         # 1. Market-Wide Movers (unusual jumps like GameStop, sudden drops, volume surges)
         movers = await self.market_data.fetch_market_movers()
@@ -301,6 +424,40 @@ class DiscoveryEngine:
                 on_conflict="external_id",
             )
             movers_saved = len(radar_rows)
+
+            # Auto-alert Discord on non-penny (>= $10) >= 20% Wildcard Movers outside active watchlist (max 3/day)
+            if self.alerts is not None:
+                for mrow in radar_rows:
+                    if wildcard_alerts >= 3:
+                        break
+                    sym = str(mrow.get("symbol") or "").upper()
+                    px = float(mrow.get("price") or 0)
+                    chg = float(mrow.get("change_pct") or 0)
+                    if (
+                        not sym
+                        or sym in active_watch_syms
+                        or px < MIN_WILDCARD_PRICE_USD
+                        or abs(chg) < MIN_WILDCARD_MOVE_PCT
+                    ):
+                        continue
+                    direction = "SURGE" if chg > 0 else "PLUNGE"
+                    res = await self.alerts.dispatch_alert(
+                        dedupe_key=f"wildcard_mover:{sym}:{day_stamp}",
+                        symbol=sym,
+                        event_type="wildcard_mover",
+                        trigger_source="market_radar_wildcard",
+                        market_session=session,
+                        title=f"WILDCARD {direction} [{sym}] {chg:+.1f}% (${px:.2f})",
+                        body=(
+                            f"{mrow.get('company_name', sym)} moved {chg:+.1f}% to ${px:.2f} outside your watchlist.\n"
+                            "Rules: Informational alert (not financial advice). Non-penny (>=$10) mover. "
+                            "NEVER short squeezes. Test in 90d Sandbox or cap spare cash <=5% with fast cash-out "
+                            "(take half at +25%-50%, hard -10% stop)."
+                        ),
+                        details={"price": px, "change_pct": chg, "event_kind": mrow.get("event_kind")},
+                    )
+                    if res.get("dispatched"):
+                        wildcard_alerts += 1
 
         # 2. Market-Wide Breaking News (catches CEO cases, meme jumps, Anthropic/AI IPO buzz)
         existing_radar = await self.db.select("market_radar_events", params={"select": "external_id"})
@@ -393,4 +550,60 @@ class DiscoveryEngine:
             await self.db.insert("ipo_calendar_cache", ipo_rows, upsert=True, on_conflict="id")
             ipos_saved = len(ipo_rows)
 
-        return {"movers_saved": movers_saved, "news_saved": news_saved, "ipos_saved": ipos_saved}
+            # Auto-alert Discord on major IPOs (>=$15 offer price within 7d, or watched mega-IPO within 60d)
+            if self.alerts is not None:
+                for ipo_row in ipo_rows:
+                    if ipo_alerts >= 3:
+                        break
+                    name_low = str(ipo_row.get("company_name") or "").lower()
+                    sym = ipo_row.get("symbol")
+                    ipo_date_str = ipo_row.get("ipo_date")
+                    px_floor = _parse_ipo_price_floor(ipo_row.get("price_range"))
+                    is_mega = any(kw in name_low for kw in MEGA_IPO_KEYWORDS)
+                    days_away: int | None = None
+                    if ipo_date_str:
+                        try:
+                            days_away = (date.fromisoformat(ipo_date_str) - ref_date).days
+                        except ValueError:
+                            days_away = None
+
+                    qualifies_major = (
+                        px_floor >= MIN_MAJOR_IPO_PRICE_USD
+                        and days_away is not None
+                        and -1 <= days_away <= 7
+                    )
+                    qualifies_mega = is_mega and (days_away is None or -1 <= days_away <= 60)
+                    if not (qualifies_major or qualifies_mega):
+                        continue
+
+                    label = sym or ipo_row["company_name"]
+                    res = await self.alerts.dispatch_alert(
+                        dedupe_key=f"ipo_launch:{ipo_row['id']}",
+                        symbol=sym,
+                        event_type="ipo_launch",
+                        trigger_source="ipo_calendar_auto",
+                        market_session=session,
+                        title=f"IPO LAUNCH WATCH [{label}] — {ipo_date_str or 'Upcoming'}",
+                        body=(
+                            f"{ipo_row['company_name']} ({ipo_row.get('exchange') or 'US'}) · "
+                            f"Est. Price: {ipo_row.get('price_range') or 'TBD'} · Status: {ipo_row.get('status')}.\n"
+                            "Informational IPO alert (not financial advice). Beware Day-1 hype & 180d lockup dips — "
+                            "Stocker auto-graduates this ticker into Top 50 screening once it builds 40+ trading days >=$10."
+                        ),
+                        details={
+                            "company_name": ipo_row["company_name"],
+                            "ipo_date": ipo_date_str,
+                            "price_range": ipo_row.get("price_range"),
+                            "is_mega_ipo": is_mega,
+                        },
+                    )
+                    if res.get("dispatched"):
+                        ipo_alerts += 1
+
+        return {
+            "movers_saved": movers_saved,
+            "news_saved": news_saved,
+            "ipos_saved": ipos_saved,
+            "wildcard_alerts": wildcard_alerts,
+            "ipo_alerts": ipo_alerts,
+        }

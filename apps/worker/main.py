@@ -47,7 +47,7 @@ finnhub_ws = FinnhubWebSocketClient(settings, db, alert_dispatcher)
 news_watcher = NewsWatcher(db, market_data, ai_cache, alert_dispatcher)
 position_monitor = PositionMonitor(db, alert_dispatcher)
 sec_13f_tracker = SEC13FTracker(db)
-discovery_engine = DiscoveryEngine(db, market_data, ai_cache, sec_13f_tracker)
+discovery_engine = DiscoveryEngine(db, market_data, ai_cache, sec_13f_tracker, alert_dispatcher)
 scheduler = AsyncIOScheduler(timezone="America/New_York")
 
 
@@ -160,8 +160,8 @@ async def lifespan(_app: FastAPI):
     scheduler.add_job(
         discovery_engine.refresh_market_radar,
         "interval",
-        hours=2,
-        id="market_radar_2h",
+        minutes=30,
+        id="market_radar_30m",
         replace_existing=True,
     )
     scheduler.add_job(

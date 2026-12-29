@@ -294,3 +294,59 @@ def test_classify_market_regime_bull_correction_and_covid_2008_crash() -> None:
     assert crash["regime"] == "systemic_crash"
     assert crash["drawdown_pct"] <= -20.0
     assert "3 staged tranches" in crash["action_summary"]
+
+
+@pytest.mark.asyncio
+async def test_wildcard_and_ipo_discord_alerts_block_penny_stocks_and_deduplicate() -> None:
+    db = _FakeDB()
+    settings = WorkerSettings()
+    dispatcher = AlertDispatcher(settings, db)  # type: ignore[arg-type]
+    engine = DiscoveryEngine(db, _FakeMarketData(), GeminiFlashLiteClient(settings), alerts=dispatcher)  # type: ignore[arg-type]
+
+    first = await engine.refresh_market_radar(today=date(2027, 1, 15))
+    assert first["wildcard_alerts"] == 1  # GME ($32.50, +28.4%) fires; PENNY ($0.45) & NVDA (-11.2%) do NOT!
+    assert first["ipo_alerts"] == 1  # Anthropic mega-IPO ($45-52) fires!
+
+    event_types = [row["event_type"] for row in db.tables["validation_log"]]
+    assert "wildcard_mover" in event_types
+    assert "ipo_launch" in event_types
+    alerted_syms = [row["symbol"] for row in db.tables["validation_log"]]
+    assert "GME" in alerted_syms
+    assert "ANTH" in alerted_syms
+    assert "PENNY" not in alerted_syms
+
+    # Second run on same day deduplicates cleanly (0 duplicate Discord pings)
+    second = await engine.refresh_market_radar(today=date(2027, 1, 15))
+    assert second["wildcard_alerts"] == 0
+    assert second["ipo_alerts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_top50_screener_auto_graduates_non_penny_ipos_and_blocks_penny_ipos() -> None:
+    class _IpoMarketData(_FakeMarketData):
+        async def fetch_fast_eod_closes(self, symbol: str) -> list[dict[str, Any]]:
+            if symbol == "ANTH":
+                return _generate_synthetic_bars(days=60, start_price=48.0)
+            if symbol == "PENY":
+                return _generate_synthetic_bars(days=60, start_price=2.5)
+            return _generate_synthetic_bars(days=60, start_price=100.0)
+
+        async def fetch_historical_earnings(self, symbol: str, limit: int = 6) -> list[dict[str, Any]]:
+            return []
+
+        async def fetch_next_earnings_date(self, symbol: str) -> str | None:
+            return None
+
+    db = _FakeDB()
+    db.tables["ipo_calendar_cache"] = [
+        {"id": "1", "symbol": "ANTH", "company_name": "Anthropic PBC", "ipo_date": "2026-10-01"},
+        {"id": "2", "symbol": "PENY", "company_name": "Penny Shell Corp", "ipo_date": "2026-10-02"},
+    ]
+    settings = WorkerSettings()
+    engine = DiscoveryEngine(db, _IpoMarketData(), GeminiFlashLiteClient(settings))  # type: ignore[arg-type]
+
+    res = await engine.refresh_top50_screener(max_symbols=3)
+    assert res["graduated_scored"] == 1  # ANTH ($48) graduated; PENY ($2.50) blocked!
+    saved_syms = {r["symbol"] for r in db.tables.get("seasonal_top50_picks", [])}
+    assert "ANTH" in saved_syms
+    assert "PENY" not in saved_syms
