@@ -126,7 +126,14 @@ class FinnhubWebSocketClient:
 
         return {"symbol": clean, "price": price, "session": session, "wrote": wrote, "alert": alert_result}
 
-    async def _consume_message(self, raw_message: str) -> None:
+    async def _consume_message(self, raw_message: str | bytes) -> None:
+        if isinstance(raw_message, (bytes, bytearray)):
+            try:
+                raw_message = raw_message.decode("utf-8")
+            except UnicodeDecodeError:
+                return
+        if not isinstance(raw_message, str):
+            return
         try:
             payload = json.loads(raw_message)
         except json.JSONDecodeError:
@@ -165,16 +172,18 @@ class FinnhubWebSocketClient:
                 except (TypeError, ValueError, OverflowError):
                     trade_ts_ms = None
 
-            # E14: Ignore older out-of-order trade ticks arriving after a newer timestamp!
+            # E14 & M11: Ignore older OR untimestamped/malformed-timestamp ticks once a newer timestamped trade exists!
             prev_global_ts = self._last_trade_ts_ms.get(clean_sym)
-            if trade_ts_ms is not None and prev_global_ts is not None and trade_ts_ms < prev_global_ts:
-                continue
+            if prev_global_ts is not None:
+                if trade_ts_ms is None or trade_ts_ms < prev_global_ts:
+                    continue
 
             existing = latest_by_symbol.get(clean_sym)
             if existing is not None:
                 prev_batch_ts = existing[0]
-                if trade_ts_ms is not None and prev_batch_ts is not None and trade_ts_ms < prev_batch_ts:
-                    continue
+                if prev_batch_ts is not None:
+                    if trade_ts_ms is None or trade_ts_ms < prev_batch_ts:
+                        continue
             latest_by_symbol[clean_sym] = (trade_ts_ms, price)
 
         for sym, (ts_ms, price) in latest_by_symbol.items():
@@ -207,7 +216,7 @@ class FinnhubWebSocketClient:
                     while not self._stop_event.is_set():
                         try:
                             raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
-                            if isinstance(raw, str):
+                            if isinstance(raw, (str, bytes, bytearray)):
                                 await self._consume_message(raw)
                         except asyncio.TimeoutError:
                             pass

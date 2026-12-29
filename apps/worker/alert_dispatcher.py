@@ -155,15 +155,23 @@ class AlertDispatcher:
             rows = await self.db.select(
                 "alert_outbox",
                 params={
-                    "select": "dedupe_key,status,event_type,trading_date_et",
+                    "select": "dedupe_key,status,event_type,trading_date_et,channels_delivered",
                     "event_type": f"eq.{event_type}",
                     "trading_date_et": f"eq.{day}",
                 },
             )
+            def _consumed_quota(r: dict[str, Any]) -> bool:
+                if str(r.get("status")) == "sent":
+                    return True
+                ch = r.get("channels_delivered")
+                if isinstance(ch, dict):
+                    return bool(ch.get("discord") or ch.get("resend") or int(ch.get("web_push_count") or 0) > 0)
+                return False
+
             sent_rows = [
                 r
                 for r in rows
-                if str(r.get("status")) == "sent"
+                if _consumed_quota(r)
                 and (r.get("event_type") is None or str(r.get("event_type")) == event_type)
                 and (r.get("trading_date_et") is None or str(r.get("trading_date_et"))[:10] == day)
             ]
@@ -409,7 +417,20 @@ class AlertDispatcher:
 
             delivery_failed = channels_configured and len(failed_channels) > 0
 
-            # Record durable state in alert_outbox (failed stays retryable without resending succeeded channels!)
+            # Record durable state + retry payload in alert_outbox (H9: retryable even after closed sandbox trade!)
+            retry_payload = (
+                {
+                    "title": title,
+                    "body": body,
+                    "trigger_source": trigger_source,
+                    "market_session": market_session,
+                    "owner_only": owner_only,
+                    "details": details,
+                    "daily_limit": daily_limit,
+                }
+                if delivery_failed
+                else None
+            )
             try:
                 await self.db.insert(
                     "alert_outbox",
@@ -420,6 +441,7 @@ class AlertDispatcher:
                         "trading_date_et": et_day,
                         "status": "failed" if delivery_failed else "sent",
                         "channels_delivered": merged_channels,
+                        "payload": retry_payload,
                         "last_error": (
                             f"Failed channels: {', '.join(failed_channels)}" if delivery_failed else None
                         ),
@@ -571,6 +593,47 @@ class AlertDispatcher:
             },
         )
 
+    async def retry_failed_outbox(self, limit: int = 20) -> dict[str, int]:
+        """H9: Durable background retry worker for any failed/partial alert_outbox rows."""
+        retried = 0
+        succeeded = 0
+        try:
+            rows = await self.db.select(
+                "alert_outbox",
+                params={
+                    "select": "dedupe_key,event_type,symbol,trading_date_et,attempts,payload",
+                    "status": "eq.failed",
+                    "order": "updated_at.asc",
+                    "limit": str(limit),
+                },
+            )
+        except Exception as exc:
+            logger.warning("Could not query failed alert_outbox rows: %s", redact_exc(exc))
+            return {"retried": 0, "succeeded": 0}
+
+        for row in rows:
+            attempts = int(row.get("attempts") or 0)
+            payload = row.get("payload")
+            if attempts >= 10 or not isinstance(payload, dict) or not payload.get("title"):
+                continue
+            retried += 1
+            res = await self.dispatch_alert(
+                dedupe_key=str(row["dedupe_key"]),
+                symbol=row.get("symbol"),
+                event_type=str(row.get("event_type") or "retry"),
+                trigger_source=str(payload.get("trigger_source") or "outbox_retry"),
+                market_session=str(payload.get("market_session") or "system"),
+                title=str(payload["title"]),
+                body=str(payload.get("body") or ""),
+                details=dict(payload.get("details") or {}),
+                owner_only=bool(payload.get("owner_only")),
+                trading_date_et=str(row.get("trading_date_et") or "")[:10] or None,
+                daily_limit=payload.get("daily_limit"),
+            )
+            if res.get("dispatched"):
+                succeeded += 1
+        return {"retried": retried, "succeeded": succeeded}
+
     async def dispatch_earnings_48h_alert(
         self,
         *,
@@ -578,10 +641,16 @@ class AlertDispatcher:
         earnings_date: str,
         source_scope: str,
         owner_only: bool = False,
+        dedupe_key: str | None = None,
     ) -> dict[str, Any]:
         """Trigger #3: Earnings within 48 hours on held or sandbox tickers."""
+        key = dedupe_key or (
+            f"earnings_private:{symbol.upper()}:{earnings_date}"
+            if owner_only
+            else f"earnings_public:{symbol.upper()}:{earnings_date}"
+        )
         return await self.dispatch_alert(
-            dedupe_key=f"earnings:{symbol.upper()}:{earnings_date}",
+            dedupe_key=key,
             symbol=symbol.upper(),
             event_type="earnings_48h",
             trigger_source="earnings_calendar_check",

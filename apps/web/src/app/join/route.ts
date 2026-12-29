@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "crypto";
+import { createServerClient } from "@supabase/ssr";
 import { NextResponse } from "next/server";
-import { createServerSupabaseClient } from "@/lib/supabase/server";
 
 function safeMatch(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
@@ -9,13 +9,22 @@ function safeMatch(a: string, b: string): boolean {
   return timingSafeEqual(bufA, bufB);
 }
 
+function expireExistingSupabaseCookies(request: Request, response: NextResponse): void {
+  const cookieHeader = request.headers.get("cookie") || "";
+  for (const part of cookieHeader.split(";")) {
+    const name = part.split("=")[0]?.trim();
+    if (name && name.startsWith("sb-")) {
+      response.cookies.set(name, "", { path: "/", maxAge: 0 });
+    }
+  }
+}
+
 /**
  * Zero-sign-in friend share link (`/join?key=<FRIEND_SHARE_TOKEN>`).
- * - Public visitors without the key still hit `/login`.
- * - Valid key signs the visitor into a dedicated `role = 'friend'` Supabase session
- *   using ONLY the public anon/publishable key (never service_role).
- * - Owner-only tables (`portfolio_lots`, `transactions`, `validation_log`) remain
- *   100% locked behind Postgres RLS (0 rows returned to friend sessions).
+ * Fixes Audit Finding C3-A:
+ * - Authenticates against an ISOLATED in-memory cookie jar first.
+ * - Verifies `profiles.role === 'friend'` BEFORE committing ANY auth cookies to the HTTP response.
+ * - Discards all staged cookies on every error/mismatch path (even if upstream signOut fails!).
  */
 export async function GET(request: Request) {
   const { searchParams, origin } = new URL(request.url);
@@ -23,19 +32,41 @@ export async function GET(request: Request) {
   const expectedKey = (process.env.FRIEND_SHARE_TOKEN || "").trim();
   const friendEmail = (process.env.FRIEND_PASS_EMAIL || "").trim();
   const friendPassword = (process.env.FRIEND_PASS_PASSWORD || "").trim();
+  const supabaseUrl = (process.env.NEXT_PUBLIC_SUPABASE_URL || "").trim();
+  const supabaseAnonKey = (process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "").trim();
 
   if (!providedKey || !expectedKey || !safeMatch(providedKey, expectedKey)) {
     return NextResponse.redirect(`${origin}/login?error=invalid_share_link`);
   }
 
-  if (!friendEmail || !friendPassword) {
+  if (!friendEmail || !friendPassword || !supabaseUrl || !supabaseAnonKey) {
     return NextResponse.redirect(`${origin}/login?error=share_link_unconfigured`);
   }
 
-  const supabase = await createServerSupabaseClient();
-  if (!supabase) {
-    return NextResponse.redirect(`${origin}/login?error=share_link_unconfigured`);
-  }
+  // Isolated in-memory cookie jar — nothing touches NextResponse until role === 'friend' is verified!
+  const stagedCookies = new Map<
+    string,
+    { name: string; value: string; options?: Record<string, unknown> }
+  >();
+
+  const supabase = createServerClient(supabaseUrl, supabaseAnonKey, {
+    cookies: {
+      getAll() {
+        return Array.from(stagedCookies.values()).map(({ name, value }) => ({ name, value }));
+      },
+      setAll(
+        cookiesToSet: {
+          name: string;
+          value: string;
+          options?: Record<string, unknown>;
+        }[]
+      ) {
+        for (const { name, value, options } of cookiesToSet) {
+          stagedCookies.set(name, { name, value, options });
+        }
+      },
+    },
+  });
 
   const { data, error } = await supabase.auth.signInWithPassword({
     email: friendEmail,
@@ -43,32 +74,35 @@ export async function GET(request: Request) {
   });
 
   if (error || !data.user) {
-    return NextResponse.redirect(`${origin}/login?error=share_signin_failed`);
+    stagedCookies.clear();
+    const failResp = NextResponse.redirect(`${origin}/login?error=share_signin_failed`);
+    expireExistingSupabaseCookies(request, failResp);
+    return failResp;
   }
 
-  // H3: Strictly verify signed-in shared account has role === 'friend' (never owner!)
-  const { data: profileRow } = await supabase
+  // Strictly verify signed-in shared account has role === 'friend' BEFORE committing staged cookies!
+  const { data: profileRow, error: profileErr } = await supabase
     .from("profiles")
     .select("role")
     .eq("id", data.user.id)
     .maybeSingle();
 
-  if (!profileRow || profileRow.role !== "friend") {
+  if (profileErr || !profileRow || profileRow.role !== "friend") {
     try {
       await supabase.auth.signOut();
     } catch {
-      // H3: Always clear session cookies even if upstream signOut fails
+      // Staged cookies are never committed even if upstream signOut fails
     }
-    const resp = NextResponse.redirect(`${origin}/login?error=invalid_friend_role`);
-    const cookieHeader = request.headers.get("cookie") || "";
-    for (const part of cookieHeader.split(";")) {
-      const name = part.split("=")[0]?.trim();
-      if (name && name.startsWith("sb-")) {
-        resp.cookies.set(name, "", { path: "/", maxAge: 0 });
-      }
-    }
-    return resp;
+    stagedCookies.clear();
+    const rejectResp = NextResponse.redirect(`${origin}/login?error=invalid_friend_role`);
+    expireExistingSupabaseCookies(request, rejectResp);
+    return rejectResp;
   }
 
-  return NextResponse.redirect(`${origin}/playbook`);
+  // Verified friend role -> commit staged session cookies to the redirect response
+  const okResp = NextResponse.redirect(`${origin}/playbook`);
+  for (const { name, value, options } of stagedCookies.values()) {
+    okResp.cookies.set(name, value, options);
+  }
+  return okResp;
 }

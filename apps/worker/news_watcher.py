@@ -360,19 +360,26 @@ class NewsWatcher:
             except ValueError:
                 continue
             if ref_date <= earn_date <= horizon:
-                scopes = []
+                # H1: Strictly separate private portfolio vs public sandbox earnings alerts so
+                # friends NEVER receive wording revealing private 2027 Portfolio holdings!
                 if sym in held_symbols:
-                    scopes.append("2027 Portfolio")
+                    priv_res = await self.alert_dispatcher.dispatch_earnings_48h_alert(
+                        symbol=sym,
+                        earnings_date=earn_date.isoformat(),
+                        source_scope="2027 Portfolio",
+                        owner_only=True,
+                        dedupe_key=f"earnings_private:{sym}:{earn_date.isoformat()}",
+                    )
+                    results.append(priv_res)
                 if sym in sandbox_symbols:
-                    scopes.append("Swing Sandbox")
-                owner_only = sym in held_symbols and sym not in sandbox_symbols
-                res = await self.alert_dispatcher.dispatch_earnings_48h_alert(
-                    symbol=sym,
-                    earnings_date=earn_date.isoformat(),
-                    source_scope=" & ".join(scopes),
-                    owner_only=owner_only,
-                )
-                results.append(res)
+                    pub_res = await self.alert_dispatcher.dispatch_earnings_48h_alert(
+                        symbol=sym,
+                        earnings_date=earn_date.isoformat(),
+                        source_scope="Swing Sandbox",
+                        owner_only=False,
+                        dedupe_key=f"earnings_public:{sym}:{earn_date.isoformat()}",
+                    )
+                    results.append(pub_res)
         return results
 
     async def check_upcoming_earnings_7d(self, today: date | None = None) -> list[dict[str, Any]]:

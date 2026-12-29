@@ -28,6 +28,7 @@ import {
   computePersonalizedNextMonthPlan,
   computeSystemicMarketRegime,
   selectPersonalizedSatellites,
+  type SqlWashSaleLock,
   type TransactionRecord,
 } from "@/lib/robinhood-sync";
 import type { PortfolioLot, SeasonalTop50Pick } from "@/lib/types";
@@ -54,6 +55,7 @@ interface PlaybookClientProps {
   spyHigh52w: number | null;
   initialOwnerLots: PortfolioLot[];
   recentTransactions: TransactionRecord[];
+  sqlWashSaleLocks?: SqlWashSaleLock[];
   recentUrgentAlerts: {
     symbol: string;
     headline: string;
@@ -168,6 +170,7 @@ export function PlaybookClient({
   spyHigh52w,
   initialOwnerLots,
   recentTransactions,
+  sqlWashSaleLocks = [],
   recentUrgentAlerts,
 }: PlaybookClientProps) {
   const router = useRouter();
@@ -188,8 +191,10 @@ export function PlaybookClient({
       price: string;
       fees: string;
       included: boolean;
+      missingQuote?: boolean;
     }[]
   >([]);
+  const [fillError, setFillError] = useState<string | null>(null);
 
   useEffect(() => {
     try {
@@ -219,7 +224,7 @@ export function PlaybookClient({
   const marketRegime = useMemo(
     () =>
       computeSystemicMarketRegime({
-        spyPrice: livePrices.SPY || 738.58,
+        spyPrice: livePrices.SPY || 0,
         spyMa200,
         spyHigh52w,
       }),
@@ -231,11 +236,12 @@ export function PlaybookClient({
       computePersonalizedNextMonthPlan({
         openLots: isOwner ? ownerLots : [],
         recentTransactions: isOwner ? recentTransactions : [],
+        sqlWashSaleLocks: isOwner ? sqlWashSaleLocks : [],
         livePrices,
         monthlyBudget,
         coreTargetPct: 70,
       }),
-    [isOwner, ownerLots, recentTransactions, livePrices, monthlyBudget]
+    [isOwner, ownerLots, recentTransactions, sqlWashSaleLocks, livePrices, monthlyBudget]
   );
 
   const blockedSatelliteSymbols = useMemo(() => {
@@ -244,6 +250,11 @@ export function PlaybookClient({
     for (const w of personalPlan.washSaleLocked) s.add(w.symbol);
     return s;
   }, [personalPlan.overweightSymbols, personalPlan.washSaleLocked]);
+
+  const allocatableCoreUsd = Math.max(
+    0,
+    personalPlan.recommendedCoreUsd - personalPlan.lockedCoreReserveUsd
+  );
 
   const { satelliteOrders, waitPicks, unallocatedReserveUsd, reserveRoutingNote } = useMemo(
     () =>
@@ -254,7 +265,9 @@ export function PlaybookClient({
         blockedSymbols: blockedSatelliteSymbols,
         heldBySymbol: isOwner ? personalPlan.heldBySymbol : undefined,
         currentInvestedTotal: isOwner ? personalPlan.totalValue : 0,
+        coreAllocatedUsd: allocatableCoreUsd,
         monthlyBudget,
+        reserveSymbol: personalPlan.reserveSymbol,
         marketRegime: marketRegime.regime,
         maxSingleStockPct: 15,
       }),
@@ -264,6 +277,8 @@ export function PlaybookClient({
       personalPlan.recommendedSatUsd,
       personalPlan.heldBySymbol,
       personalPlan.totalValue,
+      personalPlan.reserveSymbol,
+      allocatableCoreUsd,
       blockedSatelliteSymbols,
       isOwner,
       monthlyBudget,
@@ -333,11 +348,44 @@ export function PlaybookClient({
     monthlyBudget,
   ]);
 
+  const dynamicKeyDates = useMemo(() => {
+    const activeCore = personalPlan.coreOrders.filter((c) => c.recommendedUsd > 0);
+    const coreText =
+      activeCore.length > 0
+        ? activeCore.map((c) => `$${c.recommendedUsd} ${c.symbol}`).join(" / ")
+        : `Core paused ($${personalPlan.lockedCoreReserveUsd} -> ${personalPlan.reserveSymbol})`;
+    const satText =
+      satelliteOrders.length > 0
+        ? satelliteOrders.map((s) => `$${s.usd} ${s.symbol}`).join(" / ")
+        : `Satellites paused ($${unallocatedReserveUsd} -> ${personalPlan.reserveSymbol})`;
+    return KEY_DATES_2027.map((item) =>
+      item.badge === "LAUNCH"
+        ? {
+            ...item,
+            title: `Month 1 Balanced Boost ($${monthlyBudget} + ${personalPlan.reserveSymbol} Reserve)`,
+            detail: `Buy Core (${coreText}) + Satellites (${satText}) during 3:30–3:50 PM ET; park idle cash in ${personalPlan.reserveSymbol}.`,
+          }
+        : item
+    );
+  }, [
+    personalPlan.coreOrders,
+    personalPlan.lockedCoreReserveUsd,
+    personalPlan.reserveSymbol,
+    satelliteOrders,
+    unallocatedReserveUsd,
+    monthlyBudget,
+  ]);
+
   function openConfirmFillsModal() {
     const today = new Date().toISOString().slice(0, 10);
     setFillDate(today);
     setFillsConfirmed(false);
+    setFillError(null);
     const reserveTotal = unallocatedReserveUsd + personalPlan.lockedCoreReserveUsd;
+    const resSym = personalPlan.reserveSymbol === "CASH" ? null : personalPlan.reserveSymbol;
+    const resLivePx = resSym ? Number(livePrices[resSym] || 0) : 0;
+
+    // C3 & E20: NEVER populate fake fallback prices ($100 / $100.37) when a real live quote is missing!
     const rows: {
       symbol: string;
       sleeve: "core" | "satellite" | "reserve";
@@ -345,38 +393,53 @@ export function PlaybookClient({
       price: string;
       fees: string;
       included: boolean;
+      missingQuote?: boolean;
     }[] = [
       ...personalPlan.coreOrders
-        .filter((c) => c.recommendedUsd > 0 && c.price > 0)
-        .map((c) => ({
-          symbol: c.symbol,
-          sleeve: "core" as const,
-          shares: (c.recommendedUsd / c.price).toFixed(8),
-          price: c.price.toFixed(4),
-          fees: "0.00",
-          included: true,
-        })),
+        .filter((c) => c.recommendedUsd > 0)
+        .map((c) => {
+          const hasPx = Number.isFinite(c.price) && c.price > 0;
+          return {
+            symbol: c.symbol,
+            sleeve: "core" as const,
+            shares: hasPx ? (c.recommendedUsd / c.price).toFixed(8) : "",
+            price: hasPx ? c.price.toFixed(4) : "",
+            fees: "0.00",
+            included: true,
+            missingQuote: !hasPx,
+          };
+        }),
       ...satelliteOrders
-        .filter((s) => s.usd > 0 && s.last_price && s.last_price > 0)
-        .map((s) => ({
-          symbol: s.symbol.toUpperCase(),
-          sleeve: "satellite" as const,
-          shares: (s.usd / Number(s.last_price)).toFixed(8),
-          price: Number(s.last_price).toFixed(4),
-          fees: "0.00",
-          included: true,
-        })),
-      {
-        symbol: "SGOV",
-        sleeve: "reserve",
-        shares: (
-          (reserveTotal > 0 ? reserveTotal : 1625) /
-          (livePrices.SGOV || 100.37)
-        ).toFixed(8),
-        price: (livePrices.SGOV || 100.37).toFixed(4),
-        fees: "0.00",
-        included: reserveTotal > 0,
-      },
+        .filter((s) => s.usd > 0)
+        .map((s) => {
+          const px = Number(s.last_price || 0);
+          const hasPx = Number.isFinite(px) && px > 0;
+          return {
+            symbol: s.symbol.toUpperCase(),
+            sleeve: "satellite" as const,
+            shares: hasPx ? (s.usd / px).toFixed(8) : "",
+            price: hasPx ? px.toFixed(4) : "",
+            fees: "0.00",
+            included: true,
+            missingQuote: !hasPx,
+          };
+        }),
+      ...(resSym
+        ? [
+            {
+              symbol: resSym,
+              sleeve: "reserve" as const,
+              shares:
+                resLivePx > 0
+                  ? ((reserveTotal > 0 ? reserveTotal : 1625) / resLivePx).toFixed(8)
+                  : "",
+              price: resLivePx > 0 ? resLivePx.toFixed(4) : "",
+              fees: "0.00",
+              included: reserveTotal > 0,
+              missingQuote: resLivePx <= 0,
+            },
+          ]
+        : []),
     ];
     setDraftFills(rows);
     setFillModalOpen(true);
@@ -387,37 +450,59 @@ export function PlaybookClient({
     if (!isOwner || !fillsConfirmed) return;
     setLogBusy(true);
     setLogMessage(null);
+    setFillError(null);
 
-    // C3: Order-independent deterministic externalRef (independent of checkbox ordering)
-    const refCounts = new Map<string, number>();
-    const activeRows = draftFills
-      .filter((r) => r.included)
-      .map((r) => {
-        const sym = r.symbol.trim().toUpperCase();
-        const shares = Number(Number(r.shares).toFixed(8));
-        const price = Number(Number(r.price).toFixed(4));
-        const fees = Number(Math.max(0, Number(r.fees) || 0).toFixed(4));
-        const baseRef = `manual:${fillDate}:${sym}:${shares.toFixed(8)}:${price.toFixed(4)}:${fees.toFixed(2)}`;
-        const count = refCounts.get(baseRef) ?? 0;
-        refCounts.set(baseRef, count + 1);
-        const externalRef = count === 0 ? baseRef : `${baseRef}#${count}`;
-        return {
-          symbol: sym,
-          sleeve: r.sleeve,
-          purchaseDate: fillDate,
-          shares,
-          price,
-          fees,
-          externalRef,
-        };
-      })
-      .filter((r) => r.symbol && r.shares > 0 && r.price > 0);
-
-    if (activeRows.length === 0) {
-      setLogMessage("Enter at least one valid fill with positive shares and price.");
+    const includedRows = draftFills.filter((r) => r.included);
+    if (includedRows.length === 0) {
+      setFillError("Select at least one executed order to record.");
       setLogBusy(false);
       return;
     }
+
+    // C3: Validate EVERY included row strictly — NEVER silently drop an invalid row while committing the rest!
+    for (const r of includedRows) {
+      const sym = r.symbol.trim().toUpperCase();
+      const rawShares = Number(r.shares);
+      const rawPrice = Number(r.price);
+      const rawFees = Number(r.fees || 0);
+      if (
+        !sym ||
+        !Number.isFinite(rawShares) ||
+        rawShares <= 0 ||
+        !Number.isFinite(rawPrice) ||
+        rawPrice <= 0 ||
+        !Number.isFinite(rawFees) ||
+        rawFees < 0
+      ) {
+        setFillError(
+          `Invalid fill values for ${sym || "row"}: enter positive executed shares, positive fill price, and non-negative fees (or uncheck the row). Zero rows were saved.`
+        );
+        setLogBusy(false);
+        return;
+      }
+    }
+
+    // Order-independent deterministic externalRef (independent of checkbox ordering)
+    const refCounts = new Map<string, number>();
+    const activeRows = includedRows.map((r) => {
+      const sym = r.symbol.trim().toUpperCase();
+      const shares = Number(Number(r.shares).toFixed(8));
+      const price = Number(Number(r.price).toFixed(4));
+      const fees = Number(Math.max(0, Number(r.fees) || 0).toFixed(4));
+      const baseRef = `manual:${fillDate}:${sym}:${shares.toFixed(8)}:${price.toFixed(4)}:${fees.toFixed(2)}`;
+      const count = refCounts.get(baseRef) ?? 0;
+      refCounts.set(baseRef, count + 1);
+      const externalRef = count === 0 ? baseRef : `${baseRef}#${count}`;
+      return {
+        symbol: sym,
+        sleeve: r.sleeve,
+        purchaseDate: fillDate,
+        shares,
+        price,
+        fees,
+        externalRef,
+      };
+    });
 
     const totalFilledUsd = activeRows.reduce((sum, r) => sum + r.shares * r.price + r.fees, 0);
 
@@ -1187,7 +1272,7 @@ export function PlaybookClient({
               </CardTitle>
             </CardHeader>
             <CardContent className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-              {KEY_DATES_2027.map((item) => (
+              {dynamicKeyDates.map((item) => (
                 <div
                   key={item.date}
                   className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1.5"
@@ -1355,6 +1440,12 @@ export function PlaybookClient({
                   </div>
                 ))}
               </div>
+
+              {fillError && (
+                <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  {fillError}
+                </div>
+              )}
 
               <label className="flex items-start gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-2.5 text-xs text-amber-200 cursor-pointer">
                 <input

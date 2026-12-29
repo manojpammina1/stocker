@@ -58,25 +58,57 @@ export function SandboxClient({
     };
   }, [previewMode]);
 
+  const [closeError, setCloseError] = useState<string | null>(null);
+
   async function closeTradeManually(trade: VirtualTrade) {
+    setCloseError(null);
+    const prevTrade = trade;
     const exitPrice = prices[trade.symbol] ?? trade.entry_price;
     const nowIso = new Date().toISOString();
+    const updatedSnap = {
+      ...(trade.factor_snapshot || {}),
+      spy_exit_price: spyLivePrice,
+    };
 
     setTrades((prev) =>
       prev.map((t) =>
         t.id === trade.id
-          ? { ...t, status: "closed_manual", exit_price: exitPrice, closed_at: nowIso }
+          ? {
+              ...t,
+              status: "closed_manual",
+              exit_price: exitPrice,
+              closed_at: nowIso,
+              factor_snapshot: updatedSnap,
+            }
           : t
       )
     );
 
     if (previewMode) return;
     const supabase = createBrowserSupabaseClient();
-    if (supabase) {
-      await supabase
-        .from("virtual_trades")
-        .update({ status: "closed_manual", exit_price: exitPrice, closed_at: nowIso })
-        .eq("id", trade.id);
+    if (!supabase) {
+      setCloseError("Supabase client unavailable — trade closure reverted.");
+      setTrades((prev) => prev.map((t) => (t.id === trade.id ? prevTrade : t)));
+      return;
+    }
+    // L3: Require confirmed updated row; revert optimistic state on failure!
+    const { data, error } = await supabase
+      .from("virtual_trades")
+      .update({
+        status: "closed_manual",
+        exit_price: exitPrice,
+        closed_at: nowIso,
+        factor_snapshot: updatedSnap,
+      })
+      .eq("id", trade.id)
+      .select("id");
+    if (error || !data || data.length === 0) {
+      setCloseError(
+        error
+          ? `Could not close virtual trade: ${error.message}`
+          : "Trade closure was not saved (permission or row check failed)."
+      );
+      setTrades((prev) => prev.map((t) => (t.id === trade.id ? prevTrade : t)));
     }
   }
 
@@ -85,9 +117,17 @@ export function SandboxClient({
       const current = t.status === "open" ? (prices[t.symbol] ?? t.entry_price) : (t.exit_price ?? t.entry_price);
       const returnPct = ((current - t.entry_price) / t.entry_price) * 100;
       const pnlUsd = (t.stake_amount * returnPct) / 100;
+      // M12: Closed trades freeze SPY benchmark at recorded spy_exit_price instead of mutating with live SPY!
+      const snap = (t.factor_snapshot || {}) as { spy_exit_price?: number };
+      const spyRefPrice =
+        t.status === "open"
+          ? spyLivePrice
+          : typeof snap.spy_exit_price === "number" && snap.spy_exit_price > 0
+          ? snap.spy_exit_price
+          : null;
       const spyReturnPct =
-        t.spy_entry_price && t.spy_entry_price > 0
-          ? ((spyLivePrice - t.spy_entry_price) / t.spy_entry_price) * 100
+        t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null
+          ? ((spyRefPrice - t.spy_entry_price) / t.spy_entry_price) * 100
           : 0;
       const alphaVsSpy = returnPct - spyReturnPct;
 
@@ -118,13 +158,9 @@ export function SandboxClient({
   );
   const mySpyReturnPct = myTotalStake > 0 ? (mySpyWeightedPnl / myTotalStake) * 100 : 0;
   const myAlphaVsSpy = myReturnPct - mySpyReturnPct;
-  // Also compute live QQQ benchmark from user's QQQ open trade if present (so we benchmark vs BOTH SPY & QQQ!)
+  // M12: Never compute a fake page-relative QQQ benchmark; use tracked QQQ sandbox trade or 0 when untracked
   const qqqTrade = myTrades.find((t) => t.symbol.toUpperCase() === "QQQ");
-  const myQqqReturnPct = qqqTrade
-    ? qqqTrade.returnPct
-    : qqqLivePrice > 0 && initialPrices.QQQ
-    ? ((qqqLivePrice - initialPrices.QQQ) / initialPrices.QQQ) * 100
-    : 0;
+  const myQqqReturnPct = qqqTrade ? qqqTrade.returnPct : 0;
   const myAlphaVsQqq = myReturnPct - myQqqReturnPct;
 
   // Scientific 90-Day Prediction vs Actual & Factor Validation Scorecard
@@ -277,6 +313,11 @@ export function SandboxClient({
 
   return (
     <div className="space-y-6">
+      {closeError && (
+        <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          {closeError}
+        </div>
+      )}
       <div className="grid gap-4 sm:grid-cols-4">
         <Card>
           <CardHeader className="pb-2">

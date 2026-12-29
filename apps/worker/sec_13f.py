@@ -416,6 +416,7 @@ class SEC13FTracker:
     async def sync_all_superinvestors(self) -> dict[str, Any]:
         """Sync latest 13F-HR filings for all 6 low-turnover super-investors into Supabase."""
         all_rows: list[dict[str, Any]] = []
+        synced_ids_by_cik: dict[str, set[str]] = {}
         managers_ok = 0
 
         for mgr in SUPERINVESTORS:
@@ -423,11 +424,14 @@ class SEC13FTracker:
                 rows = await self.fetch_manager_latest_13f(mgr)
                 if rows:
                     all_rows.extend(rows)
+                    cik_padded = mgr["cik"].zfill(10)
+                    synced_ids_by_cik[cik_padded] = {str(r["id"]) for r in rows if r.get("id")}
                     managers_ok += 1
                 await asyncio.sleep(0.3)
             except Exception as exc:
                 logger.warning("SEC 13F sync failed for %s: %s", mgr["fund_name"], redact_exc(exc))
 
+        pruned_removed = 0
         if all_rows:
             await self.db.insert(
                 "superinvestor_holdings",
@@ -435,8 +439,26 @@ class SEC13FTracker:
                 upsert=True,
                 on_conflict="id",
             )
+            # M5: Prune exited/removed 13F holdings for each successfully synced manager!
+            for cik_padded, current_ids in synced_ids_by_cik.items():
+                try:
+                    existing_rows = await self.db.select(
+                        "superinvestor_holdings",
+                        params={"select": "id,cik", "cik": f"eq.{cik_padded}"},
+                    )
+                    for old_row in existing_rows:
+                        old_id = str(old_row.get("id") or "")
+                        if old_id and old_id not in current_ids and hasattr(self.db, "delete"):
+                            await self.db.delete("superinvestor_holdings", {"id": f"eq.{old_id}"})
+                            pruned_removed += 1
+                except Exception as exc:
+                    logger.warning("Could not prune stale 13F holdings for CIK %s: %s", cik_padded, redact_exc(exc))
 
-        return {"managers_synced": managers_ok, "holdings_saved": len(all_rows)}
+        return {
+            "managers_synced": managers_ok,
+            "holdings_saved": len(all_rows),
+            "holdings_pruned": pruned_removed,
+        }
 
     async def get_symbol_overlap_map(self) -> dict[str, list[str]]:
         """Return {symbol: ['Warren Buffett (Berkshire Hathaway)', ...]} from cached DB rows."""

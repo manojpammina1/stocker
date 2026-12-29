@@ -12,15 +12,18 @@ import { Input } from "@/components/ui/input";
 interface ValidationLogClientProps {
   initialLogs: ValidationLogRow[];
   totalCount90d?: number;
+  initialVerifiedCount90d?: number;
   previewMode: boolean;
 }
 
 export function ValidationLogClient({
   initialLogs,
   totalCount90d,
+  initialVerifiedCount90d,
   previewMode,
 }: ValidationLogClientProps) {
   const [logs, setLogs] = useState<ValidationLogRow[]>(initialLogs);
+  const [verifiedDelta, setVerifiedDelta] = useState<number>(0);
   const [sessionFilter, setSessionFilter] = useState<string>("all");
   const [notesDraft, setNotesDraft] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
@@ -29,13 +32,19 @@ export function ValidationLogClient({
     sessionFilter === "all" ? true : row.market_session === sessionFilter
   );
 
-  const verifiedCount = logs.filter((l) => l.accuracy_verified).length;
+  // L2: Full 90-day verified count & percentage (not truncated at latest 500 rows!)
   const displayTotal90d = totalCount90d ?? logs.length;
+  const verifiedCount =
+    initialVerifiedCount90d !== undefined
+      ? Math.max(0, initialVerifiedCount90d + verifiedDelta)
+      : logs.filter((l) => l.accuracy_verified).length;
 
   async function toggleVerified(row: ValidationLogRow) {
     setActionError(null);
     const prevVal = row.accuracy_verified;
     const nextVal = !prevVal;
+    const step = nextVal ? 1 : -1;
+    setVerifiedDelta((d) => d + step);
     setLogs((prev) =>
       prev.map((item) =>
         item.id === row.id ? { ...item, accuracy_verified: nextVal } : item
@@ -45,6 +54,7 @@ export function ValidationLogClient({
     const supabase = createBrowserSupabaseClient();
     if (!supabase) {
       setActionError("Supabase client unavailable — change reverted.");
+      setVerifiedDelta((d) => d - step);
       setLogs((prev) =>
         prev.map((item) =>
           item.id === row.id ? { ...item, accuracy_verified: prevVal } : item
@@ -63,6 +73,7 @@ export function ValidationLogClient({
           ? `Could not update verification status: ${error.message}`
           : "Update was not applied (row not found or insufficient permissions)."
       );
+      setVerifiedDelta((d) => d - step);
       setLogs((prev) =>
         prev.map((item) =>
           item.id === row.id ? { ...item, accuracy_verified: prevVal } : item
@@ -135,9 +146,9 @@ export function ValidationLogClient({
         </Card>
         <Card>
           <CardHeader className="pb-2">
-            <CardDescription>Verification Rate</CardDescription>
+            <CardDescription>Verification Rate (90-Day)</CardDescription>
             <CardTitle className="text-2xl">
-              {logs.length > 0 ? `${Math.round((verifiedCount / logs.length) * 100)}%` : "—"}
+              {displayTotal90d > 0 ? `${Math.round((verifiedCount / displayTotal90d) * 100)}%` : "—"}
             </CardTitle>
           </CardHeader>
         </Card>

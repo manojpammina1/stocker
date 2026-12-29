@@ -1,7 +1,7 @@
 import { requireAuthenticatedProfile } from "@/lib/supabase/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import type { PortfolioLot, SeasonalTop50Pick } from "@/lib/types";
-import type { TransactionRecord } from "@/lib/robinhood-sync";
+import type { SqlWashSaleLock, TransactionRecord } from "@/lib/robinhood-sync";
 import { PlaybookClient } from "@/components/playbook-client";
 
 export const dynamic = "force-dynamic";
@@ -13,19 +13,17 @@ export default async function PlaybookPage() {
   let top50: SeasonalTop50Pick[] = [];
   let ownerLots: PortfolioLot[] = [];
   let recentTransactions: TransactionRecord[] = [];
+  let sqlWashSaleLocks: SqlWashSaleLock[] = [];
   let recentUrgentAlerts: {
     symbol: string;
     headline: string;
     severity_score: number;
     published_at: string;
   }[] = [];
-  const livePrices: Record<string, number> = {
-    VOO: 680.68,
-    VXUS: 78.5,
-    SCHD: 34.82,
-    QQQM: 280.38,
-    SPY: 740.23,
-  };
+  // E20: Only seed sample prices in previewMode; live mode strictly uses real database prices!
+  const livePrices: Record<string, number> = previewMode
+    ? { VOO: 680.68, VXUS: 78.5, SCHD: 34.82, QQQM: 280.38, SPY: 740.23, SGOV: 100.37 }
+    : {};
 
   let spyMa200: number | null = null;
   let spyHigh52w: number | null = null;
@@ -102,7 +100,7 @@ export default async function PlaybookPage() {
       // (Supabase RLS also guarantees 0 rows for friend JWTs).
       if (isOwner) {
         const fortyFiveDaysAgo = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
-        const [lotsRes, txRes] = await Promise.all([
+        const [lotsRes, txRes, washRes] = await Promise.all([
           supabase
             .from("portfolio_lots")
             .select("*")
@@ -115,9 +113,12 @@ export default async function PlaybookPage() {
             .eq("action", "sell")
             .gte("executed_at", fortyFiveDaysAgo)
             .order("executed_at", { ascending: false }),
+          // H7: Authoritative SQL lot-level wash-sale locks (catches mixed-lot losses!)
+          supabase.rpc("get_active_wash_sale_locks"),
         ]);
         ownerLots = (lotsRes.data as PortfolioLot[] | null) ?? [];
         recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];
+        sqlWashSaleLocks = (washRes.data as SqlWashSaleLock[] | null) ?? [];
       }
     }
   }
@@ -133,6 +134,7 @@ export default async function PlaybookPage() {
       spyHigh52w={spyHigh52w}
       initialOwnerLots={ownerLots}
       recentTransactions={recentTransactions}
+      sqlWashSaleLocks={sqlWashSaleLocks}
       recentUrgentAlerts={recentUrgentAlerts}
     />
   );

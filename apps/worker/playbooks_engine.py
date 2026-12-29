@@ -703,14 +703,12 @@ def score_seasonal_candidate(
     closes = [float(b["close"]) for b in ordered]
     last_price = round(closes[-1], 4) if closes else 0.0
     change_1d_pct = round(_pct(closes[-2], closes[-1]), 2) if len(closes) >= 2 else 0.0
-    # M4: Never fabricate 1Y or 5Y returns from short IPO histories
+    # M4: Require full trading-year bar coverage (>= 252 bars for 1Y, >= 1250 bars for 5Y)
     return_1y_pct: float | None = (
-        round(_pct(closes[-252], closes[-1]), 2)
-        if len(closes) >= 252
-        else (round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 200 else None)
+        round(_pct(closes[-252], closes[-1]), 2) if len(closes) >= 252 else None
     )
     return_5y_pct: float | None = (
-        round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 500 else None
+        round(_pct(closes[0], closes[-1]), 2) if len(closes) >= 1250 else None
     )
     momentum_12_1 = compute_momentum_12_1(ordered)
     si_names = list(superinvestor_names or [])

@@ -13,10 +13,13 @@ import { createBrowserSupabaseClient } from "@/lib/supabase/client";
 import {
   classifySleeve,
   computePersonalizedNextMonthPlan,
+  computeSystemicMarketRegime,
+  selectPersonalizedSatellites,
   type SleeveType,
+  type SqlWashSaleLock,
   type TransactionRecord,
 } from "@/lib/robinhood-sync";
-import type { PortfolioLot, Profile } from "@/lib/types";
+import type { PortfolioLot, Profile, SeasonalTop50Pick } from "@/lib/types";
 import { computeTaxTimerDays, formatCurrency, formatPercent } from "@/lib/utils";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -32,10 +35,33 @@ import {
 } from "@/components/ui/dialog";
 import { RobinhoodCsvImporter } from "@/components/robinhood-csv-importer";
 
+export interface SqlPortfolioSummaryRow {
+  lot_id: string;
+  symbol: string;
+  sleeve: string;
+  shares: number;
+  entry_price: number;
+  acquisition_fees: number;
+  live_price: number;
+  cost_basis: number;
+  market_value: number;
+  pnl_usd: number;
+  pnl_pct: number;
+  days_held: number;
+  days_remaining: number;
+  is_long_term: boolean;
+  eligible_date: string;
+}
+
 interface PortfolioClientProps {
   profile: Profile;
   initialLots: PortfolioLot[];
+  top50?: SeasonalTop50Pick[];
   recentTransactions?: TransactionRecord[];
+  sqlWashSaleLocks?: SqlWashSaleLock[];
+  sqlPortfolioSummary?: SqlPortfolioSummaryRow[];
+  spyMa200?: number | null;
+  spyHigh52w?: number | null;
   livePrices: Record<string, number>;
   previewMode: boolean;
 }
@@ -55,7 +81,12 @@ const BEFORE_YOU_BUY_QUESTIONS = [
 export function PortfolioClient({
   profile,
   initialLots,
+  top50 = [],
   recentTransactions = [],
+  sqlWashSaleLocks = [],
+  sqlPortfolioSummary = [],
+  spyMa200 = null,
+  spyHigh52w = null,
   livePrices: initialLivePrices,
   previewMode,
 }: PortfolioClientProps) {
@@ -103,6 +134,14 @@ export function PortfolioClient({
 
   const openLots = useMemo(() => lots.filter((l) => l.status !== "closed"), [lots]);
 
+  const sqlByLotId = useMemo(() => {
+    const m = new Map<string, SqlPortfolioSummaryRow>();
+    for (const row of sqlPortfolioSummary) {
+      if (row.lot_id) m.set(row.lot_id, row);
+    }
+    return m;
+  }, [sqlPortfolioSummary]);
+
   const metrics = useMemo(() => {
     let coreValue = 0;
     let satValue = 0;
@@ -110,12 +149,26 @@ export function PortfolioClient({
     let totalCost = 0;
 
     const rows = openLots.map((lot) => {
-      const live = livePrices[lot.symbol] ?? lot.entry_price;
-      const costBasis = lot.shares * lot.entry_price;
-      const marketValue = lot.shares * live;
-      const pnlUsd = marketValue - costBasis;
-      const pnlPct = costBasis > 0 ? (pnlUsd / costBasis) * 100 : 0;
-      const tax = computeTaxTimerDays(lot.purchase_date);
+      // M9: Prefer authoritative PostgreSQL-computed lot P&L and IRS tax timers when available!
+      const sqlRow = sqlByLotId.get(lot.id);
+      const live = livePrices[lot.symbol] ?? (sqlRow ? Number(sqlRow.live_price) : lot.entry_price);
+      const useSqlExact = Boolean(sqlRow && Math.abs(live - Number(sqlRow.live_price)) < 0.0001);
+      const costBasis = useSqlExact ? Number(sqlRow!.cost_basis) : lot.shares * lot.entry_price;
+      const marketValue = useSqlExact ? Number(sqlRow!.market_value) : lot.shares * live;
+      const pnlUsd = useSqlExact ? Number(sqlRow!.pnl_usd) : marketValue - costBasis;
+      const pnlPct = useSqlExact
+        ? Number(sqlRow!.pnl_pct)
+        : costBasis > 0
+        ? (pnlUsd / costBasis) * 100
+        : 0;
+      const tax = sqlRow
+        ? {
+            daysHeld: Number(sqlRow.days_held),
+            daysRemaining: Number(sqlRow.days_remaining),
+            isLongTerm: Boolean(sqlRow.is_long_term),
+            eligibleDate: String(sqlRow.eligible_date),
+          }
+        : computeTaxTimerDays(lot.purchase_date);
 
       const effectiveSleeve = classifySleeve(lot.symbol, lot.sleeve);
       if (effectiveSleeve === "reserve") {
@@ -147,29 +200,62 @@ export function PortfolioClient({
       totalPnl,
       totalPnlPct,
     };
-  }, [openLots, livePrices]);
+  }, [openLots, livePrices, sqlByLotId]);
 
-  // H5: Unified Balanced Boost Monthly Cash Allocator (100% identical to Quick View & Monthly Plan!)
-  const deposit = Math.max(0, Number(monthlyCash) || 0);
+  // H5: Unified Balanced Boost Monthly Cash Allocator including Satellite selection, regime pause & Reserve routing!
+  const deposit = Math.max(0, Math.round(Number(monthlyCash) || 0));
   const allocator = useMemo(() => {
     if (deposit <= 0) {
       return {
         addToCore: 0,
         addToSat: 0,
-        lockedCoreReserveUsd: 0,
+        addToReserve: 0,
+        reserveSymbol: "SGOV",
         projectedCorePct: metrics.totalValue > 0 ? metrics.corePct : CORE_IDEAL,
         projectedSatPct: metrics.totalValue > 0 ? metrics.satPct : 100 - CORE_IDEAL,
       };
     }
+    const regime = computeSystemicMarketRegime({
+      spyPrice: livePrices.SPY || 0,
+      spyMa200,
+      spyHigh52w,
+    });
     const plan = computePersonalizedNextMonthPlan({
       openLots,
       recentTransactions,
+      sqlWashSaleLocks,
       livePrices,
       monthlyBudget: deposit,
       coreTargetPct: CORE_IDEAL,
     });
-    const addToCore = plan.recommendedCoreUsd - plan.lockedCoreReserveUsd;
-    const addToSat = plan.recommendedSatUsd;
+    const addToCore = Math.max(0, plan.recommendedCoreUsd - plan.lockedCoreReserveUsd);
+    const blocked = new Set<string>([
+      ...plan.overweightSymbols.map((o) => o.symbol),
+      ...plan.washSaleLocked.map((w) => w.symbol),
+    ]);
+    const satSelection =
+      top50.length > 0
+        ? selectPersonalizedSatellites({
+            top50,
+            count: 2,
+            satelliteUsd: plan.recommendedSatUsd,
+            blockedSymbols: blocked,
+            heldBySymbol: plan.heldBySymbol,
+            currentInvestedTotal: plan.totalValue,
+            coreAllocatedUsd: addToCore,
+            monthlyBudget: deposit,
+            reserveSymbol: plan.reserveSymbol,
+            marketRegime: regime.regime,
+            maxSingleStockPct: 15,
+          })
+        : null;
+
+    const addToSat = satSelection
+      ? satSelection.satelliteOrders.reduce((s, o) => s + o.usd, 0)
+      : plan.recommendedSatUsd;
+    const addToReserve =
+      plan.lockedCoreReserveUsd + (satSelection ? satSelection.unallocatedReserveUsd : 0);
+
     const newTotal = metrics.totalValue + addToCore + addToSat;
     const projectedCorePct =
       newTotal > 0 ? ((metrics.coreValue + addToCore) / newTotal) * 100 : CORE_IDEAL;
@@ -177,11 +263,25 @@ export function PortfolioClient({
     return {
       addToCore,
       addToSat,
-      lockedCoreReserveUsd: plan.lockedCoreReserveUsd,
+      addToReserve,
+      reserveSymbol: plan.reserveSymbol,
       projectedCorePct,
       projectedSatPct,
     };
-  }, [openLots, recentTransactions, livePrices, metrics.totalValue, metrics.coreValue, metrics.corePct, metrics.satPct, deposit]);
+  }, [
+    openLots,
+    top50,
+    recentTransactions,
+    sqlWashSaleLocks,
+    livePrices,
+    spyMa200,
+    spyHigh52w,
+    metrics.totalValue,
+    metrics.coreValue,
+    metrics.corePct,
+    metrics.satPct,
+    deposit,
+  ]);
 
   const allChecked = checks.every(Boolean);
   const inTargetBand = metrics.corePct >= CORE_TARGET_MIN && metrics.corePct <= CORE_TARGET_MAX;
@@ -533,7 +633,7 @@ export function PortfolioClient({
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
               <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-3">
                 <div className="text-xs text-emerald-300">Allocate to Core</div>
                 <div className="text-xl font-bold text-slate-100">
@@ -550,6 +650,17 @@ export function PortfolioClient({
                 </div>
                 <div className="text-[11px] text-slate-400">
                   New Satellite Weight: {allocator.projectedSatPct.toFixed(1)}%
+                </div>
+              </div>
+              <div className="rounded-lg border border-amber-500/20 bg-amber-500/10 p-3">
+                <div className="text-xs text-amber-300">
+                  Route to {allocator.reserveSymbol} Reserve
+                </div>
+                <div className="text-xl font-bold text-slate-100">
+                  {formatCurrency(allocator.addToReserve)}
+                </div>
+                <div className="text-[11px] text-slate-400">
+                  Cap / regime / wash-sale overflow
                 </div>
               </div>
             </div>

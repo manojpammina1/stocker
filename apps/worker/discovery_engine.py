@@ -232,13 +232,13 @@ class DiscoveryEngine:
         except Exception as exc:
             logger.warning("Could not load 13F overlap map: %s", redact_exc(exc))
 
-        scan_pool: list[tuple[str, str, str, bool]] = [
-            (sym, name, sector, False) for sym, name, sector in SEASONAL_UNIVERSE[:max_symbols]
+        scan_pool: list[tuple[str, str, str, bool, date | None]] = [
+            (sym, name, sector, False, None) for sym, name, sector in SEASONAL_UNIVERSE[:max_symbols]
         ]
-        known_syms = {sym.upper() for sym, _, _, _ in scan_pool}
+        known_syms = {sym.upper() for sym, _, _, _, _ in scan_pool}
 
-        # Auto-graduate completed IPOs from ipo_calendar_cache (M3: must be completed listing,
-        # valid past ipo_date <= today, >=40 distinct trading dates, and >=$10 close)
+        # Auto-graduate completed IPOs from ipo_calendar_cache (H12 & M3: must be completed listing,
+        # valid past ipo_date <= today, >=40 distinct trading dates ON OR AFTER ipo_date, and sorted latest close >= $10)
         graduated_added = 0
         today_et = datetime.now(ET_TZ).date()
         try:
@@ -256,14 +256,15 @@ class DiscoveryEngine:
                 if not ipo_date_str:
                     continue
                 try:
-                    if date.fromisoformat(ipo_date_str) > today_et:
+                    ipo_date_obj = date.fromisoformat(ipo_date_str)
+                    if ipo_date_obj > today_et:
                         continue  # M3: Never graduate future-dated / not-yet-listed IPOs
                 except ValueError:
                     continue
                 sym = str(row.get("symbol") or "").strip().upper()
                 if not _is_clean_us_ticker(sym) or sym in known_syms:
                     continue
-                scan_pool.append((sym, str(row.get("company_name") or sym), "Recent IPO", True))
+                scan_pool.append((sym, str(row.get("company_name") or sym), "Recent IPO", True, ipo_date_obj))
                 known_syms.add(sym)
                 graduated_added += 1
                 if graduated_added >= 10:
@@ -293,7 +294,7 @@ class DiscoveryEngine:
                     continue
                 if px < MIN_WILDCARD_PRICE_USD or chg < MIN_WILDCARD_MOVE_PCT:
                     continue
-                scan_pool.append((sym, str(row.get("company_name") or sym), "Market Breakout", True))
+                scan_pool.append((sym, str(row.get("company_name") or sym), "Market Breakout", True, None))
                 known_syms.add(sym)
                 breakout_added += 1
                 if breakout_added >= 5:
@@ -304,12 +305,11 @@ class DiscoveryEngine:
         candidates: list[dict[str, Any]] = []
         scanned = 0
         graduated_scored = 0
-        for sym, name, sector, is_dynamic in scan_pool:
+        for sym, name, sector, is_dynamic, min_listing_date in scan_pool:
             try:
                 raw_bars = await self.market_data.fetch_fast_eod_closes(sym)
-                # M3: Reject future-dated or malformed bar dates before counting distinct trading sessions
-                bars: list[dict[str, Any]] = []
-                distinct_dates: set[str] = set()
+                # H12 & M3: Normalize, filter pre-listing & future bars, deduplicate, and SORT chronologically BEFORE validation!
+                by_date: dict[str, dict[str, Any]] = {}
                 for b in raw_bars:
                     if not isinstance(b, dict) or not b.get("date"):
                         continue
@@ -320,14 +320,18 @@ class DiscoveryEngine:
                         continue
                     if b_date > today_et:
                         continue
-                    bars.append(b)
-                    distinct_dates.add(d_str)
-                if len(bars) < 40 or len(distinct_dates) < 40:
-                    continue  # M3: Require >= 40 distinct past/current trading sessions!
-                latest_close = _safe_float(bars[-1].get("close"))
-                if latest_close is None or latest_close <= 0:
-                    continue
-                # Strict anti-penny guardrail for dynamic IPOs & breakouts (must trade >= $10)
+                    if min_listing_date is not None and b_date < min_listing_date:
+                        continue  # Reject pre-listing bars for IPO graduation!
+                    close_px = _safe_float(b.get("close"))
+                    if close_px is None or close_px <= 0:
+                        continue
+                    by_date[d_str] = {**b, "date": d_str, "close": close_px}
+
+                bars = [by_date[d] for d in sorted(by_date.keys())]
+                if len(bars) < 40:
+                    continue  # Require >= 40 distinct chronological post-listing sessions!
+                latest_close = float(bars[-1]["close"])
+                # Strict anti-penny guardrail evaluated on CHRONOLOGICAL LATEST close (reversed arrays caught!)
                 if is_dynamic and latest_close < MIN_WILDCARD_PRICE_USD:
                     continue
                 is_etf_or_hedge = sym in ESSENTIAL_HEDGE_SYMBOLS or sym in ("SPY", "QQQ", "VOO")

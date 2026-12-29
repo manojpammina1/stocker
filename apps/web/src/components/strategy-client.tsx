@@ -28,6 +28,7 @@ import {
   computePersonalizedNextMonthPlan,
   computeSystemicMarketRegime,
   selectPersonalizedSatellites,
+  type SqlWashSaleLock,
   type TransactionRecord,
 } from "@/lib/robinhood-sync";
 import type { PortfolioLot, Profile, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
@@ -42,6 +43,7 @@ interface StrategyClientProps {
   isOwner?: boolean;
   ownerLots?: PortfolioLot[];
   recentTransactions?: TransactionRecord[];
+  sqlWashSaleLocks?: SqlWashSaleLock[];
   top50: SeasonalTop50Pick[];
   holdings: SuperInvestorHolding[];
   corePrices: Record<string, number>;
@@ -258,6 +260,7 @@ export function StrategyClient({
   isOwner = false,
   ownerLots = [],
   recentTransactions = [],
+  sqlWashSaleLocks = [],
   top50,
   holdings,
   corePrices,
@@ -279,7 +282,7 @@ export function StrategyClient({
   const [watchBusy, setWatchBusy] = useState<string | null>(null);
   const [banner, setBanner] = useState<string | null>(null);
 
-  const safeBudget = Math.max(50, Number(monthlyBudget) || 500);
+  const safeBudget = Math.max(0, Math.round(Number(monthlyBudget) || 0));
   const activeBasket = CORE_BASKETS[coreBasket];
 
   // H4, H5, M2: Unified holdings-aware & regime-aware engine (100% identical to Quick View!)
@@ -298,6 +301,7 @@ export function StrategyClient({
       computePersonalizedNextMonthPlan({
         openLots: isOwner ? ownerLots : [],
         recentTransactions: isOwner ? recentTransactions : [],
+        sqlWashSaleLocks: isOwner ? sqlWashSaleLocks : [],
         livePrices: corePrices,
         monthlyBudget: safeBudget,
         coreTargetPct: corePct,
@@ -309,11 +313,12 @@ export function StrategyClient({
           targetPctOfCore: s.weightOfCore,
         })),
       }),
-    [isOwner, ownerLots, recentTransactions, corePrices, safeBudget, corePct, activeBasket]
+    [isOwner, ownerLots, recentTransactions, sqlWashSaleLocks, corePrices, safeBudget, corePct, activeBasket]
   );
 
   const coreUsd = personalPlan.recommendedCoreUsd;
   const satelliteUsd = personalPlan.recommendedSatUsd;
+  const allocatableCoreUsd = Math.max(0, coreUsd - personalPlan.lockedCoreReserveUsd);
 
   const coreAllocations = useMemo(() => {
     return personalPlan.coreOrders.map((order) => {
@@ -350,7 +355,9 @@ export function StrategyClient({
       blockedSymbols: blockedSatelliteSymbols,
       heldBySymbol: isOwner ? personalPlan.heldBySymbol : undefined,
       currentInvestedTotal: isOwner ? personalPlan.totalValue : 0,
+      coreAllocatedUsd: allocatableCoreUsd,
       monthlyBudget: safeBudget,
+      reserveSymbol: personalPlan.reserveSymbol,
       marketRegime: marketRegime.regime,
       maxSingleStockPct: 15,
     });

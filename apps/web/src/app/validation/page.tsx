@@ -11,21 +11,34 @@ export default async function ValidationPage() {
 
   let logs: ValidationLogRow[] = [];
   let totalCount90d = 0;
+  let verifiedCount90d = 0;
   if (previewMode) {
     logs = PREVIEW_VALIDATION_LOGS;
     totalCount90d = logs.length;
+    verifiedCount90d = logs.filter((l) => l.accuracy_verified).length;
   } else {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
       const ninetyDaysAgo = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
-      const { data, count } = await supabase
-        .from("validation_log")
-        .select("*", { count: "exact" })
-        .gte("event_time", ninetyDaysAgo)
-        .order("event_time", { ascending: false })
-        .limit(500);
-      logs = (data as ValidationLogRow[] | null) ?? [];
-      totalCount90d = typeof count === "number" ? count : logs.length;
+      const [logsRes, verifiedRes] = await Promise.all([
+        supabase
+          .from("validation_log")
+          .select("*", { count: "exact" })
+          .gte("event_time", ninetyDaysAgo)
+          .order("event_time", { ascending: false })
+          .limit(500),
+        supabase
+          .from("validation_log")
+          .select("id", { count: "exact", head: true })
+          .gte("event_time", ninetyDaysAgo)
+          .eq("accuracy_verified", true),
+      ]);
+      logs = (logsRes.data as ValidationLogRow[] | null) ?? [];
+      totalCount90d = typeof logsRes.count === "number" ? logsRes.count : logs.length;
+      verifiedCount90d =
+        typeof verifiedRes.count === "number"
+          ? verifiedRes.count
+          : logs.filter((l) => l.accuracy_verified).length;
     }
   }
 
@@ -42,6 +55,7 @@ export default async function ValidationPage() {
       <ValidationLogClient
         initialLogs={logs}
         totalCount90d={totalCount90d}
+        initialVerifiedCount90d={verifiedCount90d}
         previewMode={previewMode}
       />
     </div>

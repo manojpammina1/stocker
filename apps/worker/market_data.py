@@ -8,6 +8,7 @@ and FMP + SEC EDGAR (5-yr fundamentals).
 from __future__ import annotations
 
 import logging
+import os
 import re
 import time
 from datetime import date, timedelta
@@ -36,9 +37,13 @@ class MarketDataClient:
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings
+        # H10: Persist Finnhub 60s sliding-window timestamps across container restarts
+        # when FINNHUB_RATE_LIMIT_STATE_FILE is configured on a mounted host volume.
+        state_file = os.getenv("FINNHUB_RATE_LIMIT_STATE_FILE", "").strip() or None
         self.finnhub_limiter = rate_limiter or SlidingWindowRateLimiter(
             max_calls=FINNHUB_MAX_REST_CALLS_PER_MIN,
             period_seconds=60.0,
+            state_file=state_file,
         )
         self.twelve_data_limiter = SlidingWindowRateLimiter(max_calls=7, period_seconds=62.0)
         self._spy_bars_cache: tuple[float, list[dict[str, Any]]] | None = None

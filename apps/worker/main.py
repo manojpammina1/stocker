@@ -208,6 +208,13 @@ async def lifespan(_app: FastAPI):
         id="position_monitor_5m",
         replace_existing=True,
     )
+    scheduler.add_job(
+        alert_dispatcher.retry_failed_outbox,
+        "interval",
+        minutes=5,
+        id="alert_outbox_retry_5m",
+        replace_existing=True,
+    )
     scheduler.start()
     try:
         yield
@@ -326,7 +333,13 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         "updated_at": datetime.now(timezone.utc).isoformat(),
     }
 
-    # H11: Do not resurrect a ticker that was archived while hydration was running (fail closed in prod!)
+    # C2, H11, N7: Atomic Postgres row-locked upsert eliminates read-then-write hydration archive race!
+    if db.configured:
+        rpc_out = await db.rpc("upsert_hydrated_ticker", {"p_row": row})
+        if isinstance(rpc_out, dict) and rpc_out.get("skipped_archived"):
+            return {"symbol": clean, "status": "archived", "skipped_archived": True}
+        return row
+
     try:
         cur_rows = await db.select(
             "shared_tickers",
@@ -334,10 +347,8 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         )
         if cur_rows and str(cur_rows[0].get("status") or "").lower() == "archived":
             return {"symbol": clean, "status": "archived", "skipped_archived": True}
-    except Exception as exc:
-        if db.configured:
-            logger.warning("Archive status recheck failed for %s; aborting hydration upsert: %s", clean, redact_exc(exc))
-            return {"symbol": clean, "status": "unknown", "skipped_error": True}
+    except Exception:
+        pass
 
     await db.insert("shared_tickers", row, upsert=True, on_conflict="symbol")
     return row
@@ -353,6 +364,36 @@ async def health() -> dict[str, Any]:
         "finnhub_calls_last_min": market_data.finnhub_limiter.recent_call_count,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/ready")
+async def ready() -> dict[str, Any]:
+    """H13 & N8: Strict production readiness probe verifying config, live DB, scheduler, and Git SHA."""
+    checks = {
+        "db_configured": db.configured,
+        "worker_secret_configured": bool(settings.worker_internal_secret),
+        "finnhub_configured": bool(settings.finnhub_api_key),
+        "scheduler_running": bool(scheduler.running),
+        "db_ok": False,
+    }
+    if db.configured:
+        try:
+            await db.select("shared_tickers", params={"select": "symbol", "limit": "1"})
+            checks["db_ok"] = True
+        except Exception as exc:
+            logger.warning("Readiness DB probe failed: %s", redact_exc(exc))
+
+    all_ready = all(checks.values())
+    payload = {
+        "status": "ready" if all_ready else "not_ready",
+        "git_sha": os.getenv("STOCKER_GIT_SHA", "unknown"),
+        "ws_connected": finnhub_ws.connected,
+        "checks": checks,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    if not all_ready:
+        raise HTTPException(status_code=503, detail=payload)
+    return payload
 
 
 @app.post("/api/tickers/add")

@@ -36,6 +36,9 @@ echo "==> [2/5] Building stocker-worker Docker image..."
 sudo docker build -t stocker-worker:latest "${REPO_DIR}/apps/worker"
 
 echo "==> [3/5] Starting 24/7 stocker-worker container (auto-restart + log rotation + memory cap)..."
+CURRENT_SHA="$(git -C "${REPO_DIR}" rev-parse HEAD)"
+STATE_DIR="/tmp/stocker-worker-state"
+mkdir -p "${STATE_DIR}"
 sudo docker rm -f stocker-worker >/dev/null 2>&1 || true
 sudo docker run -d \
   --name stocker-worker \
@@ -46,9 +49,12 @@ sudo docker run -d \
   --log-opt max-size=10m \
   --log-opt max-file=3 \
   --env-file "${ENV_FILE}" \
+  -v "${STATE_DIR}:${STATE_DIR}" \
+  -e "FINNHUB_RATE_LIMIT_STATE_FILE=${STATE_DIR}/finnhub_rl.json" \
+  -e "STOCKER_GIT_SHA=${CURRENT_SHA}" \
   -p 127.0.0.1:8000:8000 \
   stocker-worker:latest
-git -C "${REPO_DIR}" rev-parse HEAD > "${HOME}/.stocker_deployed_sha"
+echo "${CURRENT_SHA}" > "${HOME}/.stocker_deployed_sha"
 
 echo "==> [4/5] Configuring automatic HTTPS via Caddy + sslip.io..."
 PUBLIC_IP="$(curl -s -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip || curl -s https://api.ipify.org)"

@@ -66,6 +66,9 @@ if sudo docker image inspect stocker-worker:latest >/dev/null 2>&1; then
   sudo docker tag stocker-worker:latest stocker-worker:previous || true
 fi
 
+STATE_DIR="/tmp/stocker-worker-state"
+mkdir -p "${STATE_DIR}"
+
 run_container() {
   local img="$1"
   local sha_env="${2:-unknown}"
@@ -79,27 +82,32 @@ run_container() {
     --log-opt max-size=10m \
     --log-opt max-file=3 \
     --env-file "${ENV_FILE}" \
+    -v "${STATE_DIR}:${STATE_DIR}" \
+    -e "FINNHUB_RATE_LIMIT_STATE_FILE=${STATE_DIR}/finnhub_rl.json" \
     -e "STOCKER_GIT_SHA=${sha_env}" \
     -p 127.0.0.1:8000:8000 \
     "${img}" >> "${LOG_FILE}" 2>&1
 }
 
-wait_healthy() {
+wait_ready() {
+  local expected_sha="$1"
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     sleep 2
-    if curl -fsS --max-time 4 http://127.0.0.1:8000/health | grep -q '"status":"ok"'; then
+    local body
+    body="$(curl -fsS --max-time 4 http://127.0.0.1:8000/ready 2>/dev/null || true)"
+    if echo "${body}" | grep -q '"status":"ready"' && echo "${body}" | grep -q "\"git_sha\":\"${expected_sha}\""; then
       return 0
     fi
   done
   return 1
 }
 
-# H13 & N8: Catch BOTH docker run failures AND /health failures so rollback always executes!
-if run_container "${NEW_TAG}" "${REMOTE_SHA}" && wait_healthy; then
+# H13 & N8: Verify strict /ready + matching expected Git SHA before recording DEPLOYED_SHA!
+if run_container "${NEW_TAG}" "${REMOTE_SHA}" && wait_ready "${REMOTE_SHA}"; then
   sudo docker tag "${NEW_TAG}" stocker-worker:latest
   echo "${REMOTE_SHA}" > "${DEPLOYED_SHA_FILE}"
-  HEALTH="$(curl -fsS http://127.0.0.1:8000/health || echo 'OK')"
-  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Deploy SUCCESS (${NEW_TAG}). Health: ${HEALTH}" >> "${LOG_FILE}"
+  HEALTH="$(curl -fsS http://127.0.0.1:8000/ready || echo 'READY')"
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Deploy SUCCESS (${NEW_TAG}). Ready: ${HEALTH}" >> "${LOG_FILE}"
   # Prune old SHA tags (keep latest, previous, and current NEW_TAG) + dangling layers
   for old_tag in $(sudo docker images --format '{{.Repository}}:{{.Tag}}' stocker-worker 2>/dev/null || true); do
     case "${old_tag}" in
@@ -112,12 +120,13 @@ if run_container "${NEW_TAG}" "${REMOTE_SHA}" && wait_healthy; then
   done
   sudo docker image prune -f >/dev/null 2>&1 || true
 else
-  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR: ${NEW_TAG} failed startup/health check! Rolling back to stocker-worker:previous..." >> "${LOG_FILE}"
+  echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] ERROR: ${NEW_TAG} failed readiness/SHA check! Rolling back to stocker-worker:previous..." >> "${LOG_FILE}"
   if sudo docker image inspect stocker-worker:previous >/dev/null 2>&1; then
-    if run_container "stocker-worker:previous" "${DEPLOYED_SHA:-previous}" && wait_healthy; then
-      echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Rollback SUCCESS (stocker-worker:previous healthy)." >> "${LOG_FILE}"
+    PREV_SHA="${DEPLOYED_SHA:-previous}"
+    if run_container "stocker-worker:previous" "${PREV_SHA}" && wait_ready "${PREV_SHA}"; then
+      echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] Rollback SUCCESS (stocker-worker:previous ready)." >> "${LOG_FILE}"
     else
-      echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] CRITICAL: Rollback container also failed health check!" >> "${LOG_FILE}"
+      echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] CRITICAL: Rollback container also failed readiness check!" >> "${LOG_FILE}"
     fi
   fi
   exit 1

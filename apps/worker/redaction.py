@@ -16,7 +16,12 @@ _DISCORD_WEBHOOK_RE = re.compile(
     r"(https?://(?:canary\.|ptb\.)?discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+/)[^\s'\"`]+",
     re.IGNORECASE,
 )
-_AUTH_HEADER_RE = re.compile(r"((?:Bearer|Token)\s+)[A-Za-z0-9._\-]{6,}", re.IGNORECASE)
+_AUTH_HEADER_RE = re.compile(r"((?:Bearer|Token|Basic)\s+)[A-Za-z0-9._\-]{6,}", re.IGNORECASE)
+# H2: Also scrub custom secret headers (X-Worker-Secret, X-Finnhub-Token, X-API-Key, raw Authorization)
+_CUSTOM_HEADER_RE = re.compile(
+    r"((?:['\"]?)(?:X-Worker-Secret|X-Finnhub-Token|X-Api-Key)(?:['\"]?)\s*[:=]\s*(?:['\"]?))[^\s,'\"`}]+",
+    re.IGNORECASE,
+)
 _RESEND_RE = re.compile(r"\bre_[A-Za-z0-9_\-]{8,}\b")
 _SUPABASE_SECRET_RE = re.compile(r"\bsb_secret_[A-Za-z0-9_\-]{8,}\b")
 _GEMINI_KEY_RE = re.compile(r"\b(?:AIza[A-Za-z0-9_\-]{12,}|AQ\.[A-Za-z0-9._\-]{12,})\b")
@@ -27,6 +32,7 @@ def redact_text(value: str) -> str:
     text = _QUERY_SECRET_RE.sub(r"\1***", text)
     text = _DISCORD_WEBHOOK_RE.sub(r"\1***", text)
     text = _AUTH_HEADER_RE.sub(r"\1***", text)
+    text = _CUSTOM_HEADER_RE.sub(r"\1***", text)
     text = _RESEND_RE.sub("re_***", text)
     text = _SUPABASE_SECRET_RE.sub("sb_secret_***", text)
     text = _GEMINI_KEY_RE.sub("gemini_***", text)

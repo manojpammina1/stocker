@@ -36,15 +36,16 @@ def _valid_positive_price(val: Any) -> float | None:
 
 
 def _is_quote_fresh(updated_at: Any, session: str, now_utc: datetime) -> bool:
-    """E15: Reject stale extended-hours (>2h) or stale regular (>24h) quotes when timestamp is present."""
+    """E15: Reject malformed, stale (>2h extended / >24h regular), or missing extended-hours timestamps."""
     if not updated_at:
-        return True
+        # Extended hours MUST have a fresh timestamp; regular allows omitted timestamp in unit fixtures
+        return session == "regular"
     try:
         dt = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
-    except ValueError:
-        return True
+    except (ValueError, TypeError):
+        return False  # E15: Malformed timestamps are NEVER treated as fresh!
     age_sec = (now_utc - dt).total_seconds()
     if age_sec < -300:  # Reject absurd future-dated timestamps (>5 min ahead)
         return False
@@ -315,6 +316,9 @@ class PositionMonitor:
                     **levels,
                 },
             )
+            updated_snapshot = dict(trade.get("factor_snapshot") or {})
+            if prices.get("SPY"):
+                updated_snapshot["spy_exit_price"] = round(float(prices["SPY"]), 4)
             await self.db.update(
                 "virtual_trades",
                 {"id": f"eq.{trade_id}"},
@@ -322,6 +326,7 @@ class PositionMonitor:
                     "status": hit_status,
                     "exit_price": round(live, 4),
                     "closed_at": datetime.now(timezone.utc).isoformat(),
+                    "factor_snapshot": updated_snapshot,
                 },
             )
             results.append(res)

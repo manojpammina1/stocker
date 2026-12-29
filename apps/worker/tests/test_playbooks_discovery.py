@@ -339,8 +339,8 @@ async def test_top50_screener_auto_graduates_non_penny_ipos_and_blocks_penny_ipo
 
     db = _FakeDB()
     db.tables["ipo_calendar_cache"] = [
-        {"id": "1", "symbol": "ANTH", "company_name": "Anthropic PBC", "ipo_date": "2026-10-01"},
-        {"id": "2", "symbol": "PENY", "company_name": "Penny Shell Corp", "ipo_date": "2026-10-02"},
+        {"id": "1", "symbol": "ANTH", "company_name": "Anthropic PBC", "ipo_date": "2023-01-02"},
+        {"id": "2", "symbol": "PENY", "company_name": "Penny Shell Corp", "ipo_date": "2023-01-02"},
     ]
     settings = WorkerSettings()
     engine = DiscoveryEngine(db, _IpoMarketData(), GeminiFlashLiteClient(settings))  # type: ignore[arg-type]

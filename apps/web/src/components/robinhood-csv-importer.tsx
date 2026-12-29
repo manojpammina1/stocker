@@ -115,25 +115,31 @@ export function RobinhoodCsvImporter({
         `${resObj.dividends_added ?? 0} dividends, reconciled ${resObj.reconciled ?? 0} manual fills, ` +
         `and skipped ${resObj.skipped ?? 0} duplicates.`;
 
-      // N9: Separate committed RPC outcome from UI reload so committed imports NEVER claim rollback!
+      // N9: Separate committed RPC outcome from UI reload (including thrown network errors!)
       setParsedRows([]);
       setReviewWarnings([]);
       if (fileInputRef.current) fileInputRef.current.value = "";
 
-      const { data: updatedLots, error: reloadErr } = await supabase
-        .from("portfolio_lots")
-        .select("*")
-        .order("purchase_date", { ascending: false });
+      try {
+        const { data: updatedLots, error: reloadErr } = await supabase
+          .from("portfolio_lots")
+          .select("*")
+          .order("purchase_date", { ascending: false });
 
-      if (reloadErr) {
-        setStatusMsg(
-          `${summaryText} (Note: automatic table refresh failed — reload the page to view updated lots.)`
-        );
-      } else {
-        if (updatedLots) {
-          onImported(updatedLots as PortfolioLot[]);
+        if (reloadErr) {
+          setStatusMsg(
+            `${summaryText} (Note: automatic table refresh failed — reload the page to view updated lots.)`
+          );
+        } else {
+          if (updatedLots) {
+            onImported(updatedLots as PortfolioLot[]);
+          }
+          setStatusMsg(summaryText);
         }
-        setStatusMsg(summaryText);
+      } catch {
+        setStatusMsg(
+          `${summaryText} (Note: automatic table refresh threw a network error — reload the page to view updated lots.)`
+        );
       }
     } catch (err) {
       setErrorMsg(

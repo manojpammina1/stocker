@@ -770,3 +770,306 @@ async def test_e19_4_996_pct_regular_drop_does_not_fire_5_pct_alert() -> None:
         event_date="2027-01-15",
     )
     assert r_hit["dispatched"] is True
+
+
+@pytest.mark.asyncio
+async def test_h1_mixed_portfolio_and_sandbox_earnings_never_leak_portfolio_to_friend() -> None:
+    """H1: When a stock is in BOTH private portfolio_lots and shared virtual_trades,
+    owner gets a private alert and friends get ONLY a public Swing Sandbox alert (never '2027 Portfolio')."""
+    from news_watcher import NewsWatcher
+
+    db = _AuditFakeDB()
+    db.tables["profiles"] = [
+        {"id": "owner-1", "role": "owner"},
+        {"id": "friend-1", "role": "friend"},
+    ]
+    db.tables["web_push_subscriptions"] = [
+        {"user_id": "owner-1", "endpoint": "https://push.test/owner", "p256dh": "k", "auth": "a"},
+        {"user_id": "friend-1", "endpoint": "https://push.test/friend", "p256dh": "k", "auth": "a"},
+    ]
+    db.tables["shared_tickers"] = [
+        {"symbol": "NVDA", "status": "active", "next_earnings_date": "2027-01-16"}
+    ]
+    db.tables["portfolio_lots"] = [
+        {"id": "lot-1", "symbol": "NVDA", "status": "open", "shares": 5, "entry_price": 120.0}
+    ]
+    db.tables["virtual_trades"] = [
+        {"id": "vt-1", "symbol": "NVDA", "status": "open", "entry_price": 120.0}
+    ]
+
+    delivered_pushes: list[tuple[str, str, str]] = []
+    import json as _json
+    import sys as _sys
+    import types as _types
+
+    fake_pywebpush = _types.ModuleType("pywebpush")
+
+    def _fake_webpush(subscription_info: dict[str, Any], data: str, **kwargs: Any) -> None:
+        payload = _json.loads(data)
+        delivered_pushes.append((str(subscription_info["endpoint"]), payload["title"], payload["body"]))
+
+    fake_pywebpush.webpush = _fake_webpush  # type: ignore[attr-defined]
+    prev_mod = _sys.modules.get("pywebpush")
+    _sys.modules["pywebpush"] = fake_pywebpush
+    try:
+        settings = WorkerSettings(vapid_private_key="fake_vapid_key")
+        dispatcher = AlertDispatcher(settings, db)  # type: ignore[arg-type]
+        watcher = NewsWatcher(db, None, GeminiFlashLiteClient(settings), dispatcher)  # type: ignore[arg-type]
+
+        results = await watcher.check_upcoming_earnings_48h(today=date(2027, 1, 15))
+    finally:
+        if prev_mod is None:
+            _sys.modules.pop("pywebpush", None)
+        else:
+            _sys.modules["pywebpush"] = prev_mod
+
+    assert len(results) == 2  # Separate private + public alerts
+
+    friend_pushes = [p for p in delivered_pushes if p[0] == "https://push.test/friend"]
+    owner_pushes = [p for p in delivered_pushes if p[0] == "https://push.test/owner"]
+    assert len(friend_pushes) == 1
+    assert "2027 Portfolio" not in friend_pushes[0][2]
+    assert "Swing Sandbox" in friend_pushes[0][2]
+    assert any("2027 Portfolio" in p[2] for p in owner_pushes)
+
+
+def test_h2_redaction_scrubs_custom_secret_headers() -> None:
+    """H2: X-Worker-Secret, X-Finnhub-Token, and X-Api-Key headers must be redacted."""
+    raw = (
+        "X-Worker-Secret: super-secret-worker-123 "
+        "X-Finnhub-Token: finn_live_9999 "
+        "x-api-key=secret_key_xyz"
+    )
+    cleaned = redact_text(raw)
+    assert "super-secret-worker-123" not in cleaned
+    assert "finn_live_9999" not in cleaned
+    assert "secret_key_xyz" not in cleaned
+
+
+@pytest.mark.asyncio
+async def test_h9_outbox_retry_replays_failed_sandbox_alert() -> None:
+    """H9: Failed sandbox/position alerts stored in alert_outbox.payload are retried by retry_failed_outbox()."""
+
+    class _FlakyHttp:
+        def __init__(self) -> None:
+            self.fail = True
+            self.calls = 0
+
+        async def post(self, url: str, json: dict[str, Any], headers: Any = None, timeout: float = 15.0) -> Any:
+            self.calls += 1
+            if self.fail:
+                raise RuntimeError("Discord 503 outage")
+
+            class _Ok:
+                def raise_for_status(self) -> None:
+                    return None
+
+            return _Ok()
+
+    db = _AuditFakeDB()
+    http = _FlakyHttp()
+    settings = WorkerSettings(discord_webhook_url="https://discord.com/api/webhooks/1/secret")
+    dispatcher = AlertDispatcher(settings, db, http_client=http)  # type: ignore[arg-type]
+
+    r1 = await dispatcher.dispatch_alert(
+        dedupe_key="sandbox:vt-42:closed_target",
+        symbol="NVDA",
+        event_type="sandbox_closed_target",
+        trigger_source="position_monitor",
+        market_session="regular",
+        title="SANDBOX CLOSED_TARGET [NVDA]",
+        body="Closed in profit.",
+        details={"virtual_trade_id": "vt-42"},
+        owner_only=False,
+    )
+    assert r1["delivery_failed"] is True
+    assert db.tables["alert_outbox"][0]["status"] == "failed"
+    assert db.tables["alert_outbox"][0]["payload"]["title"] == "SANDBOX CLOSED_TARGET [NVDA]"
+
+    # Discord recovers -> scheduled retry_failed_outbox() replays and succeeds!
+    http.fail = False
+    retry_res = await dispatcher.retry_failed_outbox(limit=10)
+    assert retry_res["succeeded"] == 1
+    assert db.tables["alert_outbox"][0]["status"] == "sent"
+    assert len(db.tables["validation_log"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_h10_rate_limiter_persists_window_across_restarts(tmp_path: Any) -> None:
+    """H10: SlidingWindowRateLimiter shares its 60s window across container restarts via state_file."""
+    from rate_limiter import SlidingWindowRateLimiter
+
+    state_file = str(tmp_path / "finnhub_rl.json")
+    lim1 = SlidingWindowRateLimiter(max_calls=3, period_seconds=60.0, state_file=state_file)
+    await lim1.acquire()
+    await lim1.acquire()
+    await lim1.acquire()
+    assert lim1.recent_call_count == 3
+
+    # Brand new instance simulating a freshly restarted container!
+    lim2 = SlidingWindowRateLimiter(max_calls=3, period_seconds=60.0, state_file=state_file)
+    assert lim2.recent_call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_h12_ipo_graduation_rejects_reversed_penny_bars_and_prelisting_bars() -> None:
+    """H12 / M3: Reversed bars whose chronological latest close is < $10 AND pre-listing bars before ipo_date are rejected."""
+
+    class _EdgeIpoMarketData:
+        async def fetch_fast_eod_closes(self, symbol: str) -> list[dict[str, Any]]:
+            if symbol == "REVPENNY":
+                # Reverse-ordered: newest date is $5.00 (< $10 penny!), oldest date is $25.00
+                return [
+                    {"date": date.fromordinal(date(2026, 12, 20).toordinal() - i).isoformat(), "close": 5.0 if i == 0 else 25.0}
+                    for i in range(45)
+                ]
+            if symbol == "PRELIST":
+                # IPO listed 2026-12-20, but feed includes 45 pre-listing SPAC bars from Oct-Nov 2026
+                return [
+                    {"date": date.fromordinal(date(2026, 10, 1).toordinal() + i).isoformat(), "close": 30.0}
+                    for i in range(45)
+                ]
+            return []
+
+        async def fetch_historical_earnings(self, symbol: str, limit: int = 6) -> list[dict[str, Any]]:
+            return []
+
+        async def fetch_next_earnings_date(self, symbol: str) -> str | None:
+            return None
+
+    db = _AuditFakeDB()
+    db.tables["ipo_calendar_cache"] = [
+        {"id": "rp", "symbol": "REVPENNY", "company_name": "Reverse Penny", "ipo_date": "2026-01-01", "status": "priced"},
+        {"id": "pl", "symbol": "PRELIST", "company_name": "Pre Listing Co", "ipo_date": "2026-12-20", "status": "priced"},
+    ]
+    engine = DiscoveryEngine(db, _EdgeIpoMarketData(), GeminiFlashLiteClient(WorkerSettings()))  # type: ignore[arg-type]
+    res = await engine.refresh_top50_screener(max_symbols=0)
+    assert res["graduated_scored"] == 0
+
+
+def test_m4_strict_252_and_1250_bar_return_thresholds() -> None:
+    """M4: 1Y return requires >= 252 trading bars and 5Y return requires >= 1250 trading bars."""
+    from playbooks_engine import score_seasonal_candidate
+
+    bars_200 = [
+        {"date": date.fromordinal(date(2026, 1, 1).toordinal() + i).isoformat(), "close": 100.0 + i * 0.1}
+        for i in range(200)
+    ]
+    s200 = score_seasonal_candidate("SHORT200", "Short 200", "Tech", bars_200)
+    assert s200["return_1y_pct"] is None
+    assert s200["return_5y_pct"] is None
+
+    bars_500 = [
+        {"date": date.fromordinal(date(2025, 1, 1).toordinal() + i).isoformat(), "close": 100.0 + i * 0.1}
+        for i in range(500)
+    ]
+    s500 = score_seasonal_candidate("MED500", "Med 500", "Tech", bars_500)
+    assert s500["return_1y_pct"] is not None
+    assert s500["return_5y_pct"] is None
+
+
+@pytest.mark.asyncio
+async def test_m5_sec_13f_prunes_removed_holdings() -> None:
+    """M5: When a 13F manager exits a position in a newer filing, the exited row is pruned from superinvestor_holdings."""
+    from sec_13f import SEC13FTracker
+
+    class _Mock13FTracker(SEC13FTracker):
+        async def fetch_manager_latest_13f(self, manager: dict[str, str]) -> list[dict[str, Any]]:
+            if manager["cik"] == "0001067983":
+                return [
+                    {
+                        "id": "0001067983:AAPL",
+                        "cik": "0001067983",
+                        "manager_name": manager["manager_name"],
+                        "fund_name": manager["fund_name"],
+                        "symbol": "AAPL",
+                        "issuer_name": "APPLE INC",
+                        "shares": 1000,
+                        "value_usd": 200000,
+                        "portfolio_weight_pct": 100.0,
+                        "filing_date": "2027-02-14",
+                    }
+                ]
+            return []
+
+    db = _AuditFakeDB()
+    db.tables["superinvestor_holdings"] = [
+        {"id": "0001067983:EXITED", "cik": "0001067983", "symbol": "EXITED", "filing_date": "2026-11-14"},
+        {"id": "0001067983:AAPL", "cik": "0001067983", "symbol": "AAPL", "filing_date": "2026-11-14"},
+    ]
+    tracker = _Mock13FTracker(db)  # type: ignore[arg-type]
+    res = await tracker.sync_all_superinvestors()
+    assert res["holdings_pruned"] >= 1
+    remaining_syms = [r["symbol"] for r in db.tables["superinvestor_holdings"] if r["cik"] == "0001067983"]
+    assert "EXITED" not in remaining_syms
+    assert "AAPL" in remaining_syms
+
+
+@pytest.mark.asyncio
+async def test_m11_e14_e15_ws_bytes_missing_ts_and_malformed_quote_ts() -> None:
+    """M11/E14/E15: Invalid UTF-8 bytes ignored, missing trade timestamp doesn't overwrite newer trade,
+    and malformed or missing extended-hours updated_at never triggers stops."""
+    db = _AuditFakeDB()
+    db.tables["shared_tickers"] = [{"symbol": "NVDA", "status": "active", "last_price": 100.0}]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    ws = FinnhubWebSocketClient(WorkerSettings(), db, dispatcher, write_throttle_seconds=0.0)  # type: ignore[arg-type]
+
+    # Invalid binary frame -> safely ignored (no UnicodeDecodeError!)
+    await ws._consume_message(b"\xff\xfe\x00invalid")
+    # Valid timestamped trade at t=5000 ($100) followed by missing-timestamp trade ($80) -> MUST NOT overwrite!
+    await ws._consume_message('{"type": "trade", "data": [{"s": "NVDA", "p": 100.0, "t": 5000}]}')
+    await ws._consume_message('{"type": "trade", "data": [{"s": "NVDA", "p": 80.0}]}')
+    assert db.tables["shared_tickers"][0]["last_price"] == 100.0
+
+    # E15: Malformed updated_at AND missing updated_at in after_hours must NOT fire stops!
+    db.tables["shared_tickers"] = [
+        {"symbol": "NVDA", "status": "active", "last_price": 100.0, "extended_price": 60.0, "updated_at": "not-a-timestamp"},
+        {"symbol": "AMD", "status": "active", "last_price": 100.0, "extended_price": 60.0},
+    ]
+    db.tables["portfolio_lots"] = [
+        {"id": "l1", "symbol": "NVDA", "sleeve": "satellite", "shares": 1, "entry_price": 100.0, "stop_loss_pct": 15.0, "status": "open"},
+        {"id": "l2", "symbol": "AMD", "sleeve": "satellite", "shares": 1, "entry_price": 100.0, "stop_loss_pct": 15.0, "status": "open"},
+    ]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+    res = await monitor.check_positions(market_session="after_hours")
+    assert res["portfolio_lot_alerts"] == []
+
+
+@pytest.mark.asyncio
+async def test_m12_virtual_trade_close_freezes_spy_exit_price() -> None:
+    """M12: Closing a virtual trade freezes spy_exit_price inside factor_snapshot for frozen SPY benchmark."""
+    db = _AuditFakeDB()
+    db.tables["shared_tickers"] = [
+        {"symbol": "NVDA", "status": "active", "last_price": 120.0},
+        {"symbol": "SPY", "status": "active", "last_price": 612.50},
+    ]
+    db.tables["virtual_trades"] = [
+        {
+            "id": "vt-99",
+            "symbol": "NVDA",
+            "entry_price": 100.0,
+            "profit_target_pct": 15.0,
+            "stop_loss_pct": 8.0,
+            "status": "open",
+            "factor_snapshot": {"spy_entry_price": 600.0},
+        }
+    ]
+    dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
+    monitor = PositionMonitor(db, dispatcher)  # type: ignore[arg-type]
+    res = await monitor.check_positions(market_session="regular")
+    assert len(res["sandbox_alerts"]) == 1
+    vt = db.tables["virtual_trades"][0]
+    assert vt["status"] == "closed_target"
+    assert vt["factor_snapshot"]["spy_exit_price"] == 612.50
+
+
+@pytest.mark.asyncio
+async def test_h13_ready_endpoint_fails_closed_when_unconfigured() -> None:
+    """H13: GET /ready must raise HTTP 503 when scheduler isn't running or DB probe fails."""
+    from fastapi import HTTPException
+    import main as worker_main
+
+    with pytest.raises(HTTPException) as exc_info:
+        await worker_main.ready()
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.detail["status"] == "not_ready"

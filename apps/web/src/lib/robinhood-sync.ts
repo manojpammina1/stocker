@@ -73,6 +73,12 @@ export interface PersonalizedCoreOrder {
   washSaleLocked?: boolean;
 }
 
+export interface SqlWashSaleLock {
+  symbol: string;
+  latest_loss_date?: string;
+  clear_date: string;
+}
+
 export interface PersonalizedPlanSummary {
   hasHoldings: boolean;
   totalValue: number; // Invested equity value (Core + Satellites, excluding Reserve)
@@ -87,7 +93,8 @@ export interface PersonalizedPlanSummary {
   satPct: number;
   recommendedCoreUsd: number;
   recommendedSatUsd: number;
-  lockedCoreReserveUsd: number; // Core dollars routed to SGOV when ALL Core ETFs are wash-sale locked
+  lockedCoreReserveUsd: number; // Core dollars routed to Reserve/Cash when ALL Core ETFs are wash-sale locked
+  reserveSymbol: string; // 'SGOV', 'SHV', or 'CASH' if SGOV/SHV are wash-sale locked!
   coreOrders: PersonalizedCoreOrder[];
   overweightSymbols: { symbol: string; pct: number; marketValue: number }[];
   washSaleLocked: { symbol: string; clearDate: string }[];
@@ -642,6 +649,7 @@ export const BALANCED_BOOST_CORE_SPECS: CoreBasketSlice[] = [
 export function computePersonalizedNextMonthPlan(params: {
   openLots: PortfolioLot[];
   recentTransactions: TransactionRecord[];
+  sqlWashSaleLocks?: SqlWashSaleLock[];
   livePrices: Record<string, number>;
   monthlyBudget: number;
   coreTargetPct?: number;
@@ -651,13 +659,15 @@ export function computePersonalizedNextMonthPlan(params: {
   const {
     openLots,
     recentTransactions,
+    sqlWashSaleLocks = [],
     livePrices,
     monthlyBudget,
     coreTargetPct = 70,
     coreSpecs = BALANCED_BOOST_CORE_SPECS,
     asOfDateStr,
   } = params;
-  const safeBudget = Math.max(50, Math.round(monthlyBudget));
+  // Exact deposit conservation: never inflate $1/$20/$49 deposits up to $50!
+  const safeBudget = Math.max(0, Math.round(Number.isFinite(monthlyBudget) ? monthlyBudget : 0));
 
   let coreValue = 0;
   let satValue = 0;
@@ -714,16 +724,27 @@ export function computePersonalizedNextMonthPlan(params: {
   const totalPnlUsd = totalValue - totalCost;
   const totalPnlPct = totalCost > 0 ? (totalPnlUsd / totalCost) * 100 : 0;
 
-  // Inclusive 30-day Wash-Sale check (IRS Pub 550): ONLY loss sales (realized_pnl < 0 or null legacy sell)
-  const washSaleLocked: PersonalizedPlanSummary["washSaleLocked"] = [];
-  const washLockedSet = new Set<string>();
+  // Inclusive 30-day Wash-Sale check (IRS Pub 550):
+  // H7: Merge SQL lot-level loss locks (catches mixed-lot losses inside profitable net sales!)
+  // with recent sell transactions, always preserving the LATEST clearDate per symbol!
+  const washClearBySymbol = new Map<string, string>();
   const refNow = asOfDateStr ? new Date(`${asOfDateStr}T00:00:00Z`) : new Date();
   const todayUtc = Date.UTC(refNow.getUTCFullYear(), refNow.getUTCMonth(), refNow.getUTCDate());
+  const todayIso = new Date(todayUtc).toISOString().slice(0, 10);
   const msPerDay = 1000 * 60 * 60 * 24;
+
+  for (const lock of sqlWashSaleLocks) {
+    const sym = (lock.symbol || "").trim().toUpperCase();
+    const clearDate = normalizeDate(String(lock.clear_date || "").slice(0, 10));
+    if (!sym || !clearDate || clearDate <= todayIso) continue;
+    const prev = washClearBySymbol.get(sym);
+    if (!prev || clearDate > prev) {
+      washClearBySymbol.set(sym, clearDate);
+    }
+  }
 
   for (const tx of recentTransactions) {
     if (tx.action !== "sell" || !tx.symbol) continue;
-    // Profitable sales do NOT trigger IRS wash-sale rules
     if (tx.realized_pnl !== undefined && tx.realized_pnl !== null && Number(tx.realized_pnl) >= 0) {
       continue;
     }
@@ -734,13 +755,29 @@ export function computePersonalizedNextMonthPlan(params: {
     const saleUtc = Date.UTC(sy, sm - 1, sd);
     const daysSince = Math.floor((todayUtc - saleUtc) / msPerDay);
     // Inclusive 30-day boundary: day 30 is STILL locked; clears on day 31!
-    if (daysSince >= 0 && daysSince <= 30 && !washLockedSet.has(tx.symbol.toUpperCase())) {
+    if (daysSince >= 0 && daysSince <= 30) {
       const sym = tx.symbol.toUpperCase();
-      washLockedSet.add(sym);
       const clearDate = new Date(saleUtc + 31 * msPerDay).toISOString().slice(0, 10);
-      washSaleLocked.push({ symbol: sym, clearDate });
+      const prev = washClearBySymbol.get(sym);
+      if (!prev || clearDate > prev) {
+        washClearBySymbol.set(sym, clearDate);
+      }
     }
   }
+
+  const washLockedSet = new Set<string>(washClearBySymbol.keys());
+  const washSaleLocked: PersonalizedPlanSummary["washSaleLocked"] = Array.from(
+    washClearBySymbol.entries()
+  )
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([symbol, clearDate]) => ({ symbol, clearDate }));
+
+  // Never propose a wash-sale-locked SGOV as the reserve parking vehicle!
+  const reserveSymbol = !washLockedSet.has("SGOV")
+    ? "SGOV"
+    : !washLockedSet.has("SHV")
+    ? "SHV"
+    : "CASH";
 
   // Tax-free monthly steering toward target Core/Satellite split
   const baselineCoreUsd = Math.round((safeBudget * coreTargetPct) / 100);
@@ -800,7 +837,7 @@ export function computePersonalizedNextMonthPlan(params: {
     let rebalanceNote: string | null = null;
     if (locked) {
       rebalanceNote = allCoreLocked
-        ? "30-day Wash-Sale Lock — all Core ETFs locked; cash parked in SGOV Reserve"
+        ? `30-day Wash-Sale Lock — all Core ETFs locked; cash parked in ${reserveSymbol} Reserve`
         : "30-day Wash-Sale Lock — dollars routed to other Core ETFs";
     } else if (hasHoldings && trackedCoreSum > 0) {
       const diffPct = curPctOfCore - s.targetPctOfCore;
@@ -813,9 +850,10 @@ export function computePersonalizedNextMonthPlan(params: {
       }
     }
 
+    const rawPrice = Number(livePrices[sym]);
     return {
       ...s,
-      price: livePrices[sym] ?? 100,
+      price: Number.isFinite(rawPrice) && rawPrice > 0 ? rawPrice : 0,
       currentValue: curVal,
       currentPctOfCore: curPctOfCore,
       baselineUsd,
@@ -857,6 +895,7 @@ export function computePersonalizedNextMonthPlan(params: {
     recommendedCoreUsd,
     recommendedSatUsd,
     lockedCoreReserveUsd,
+    reserveSymbol,
     coreOrders,
     overweightSymbols,
     washSaleLocked,
@@ -888,7 +927,9 @@ export function selectPersonalizedSatellites(params: {
   archivedSymbols?: Set<string>;
   heldBySymbol?: PersonalizedPlanSummary["heldBySymbol"];
   currentInvestedTotal?: number;
+  coreAllocatedUsd?: number;
   monthlyBudget?: number;
+  reserveSymbol?: string;
   marketRegime?: "bull" | "correction" | "systemic_crash";
   maxSingleStockPct?: number;
 }): {
@@ -905,13 +946,20 @@ export function selectPersonalizedSatellites(params: {
     archivedSymbols,
     heldBySymbol,
     currentInvestedTotal = 0,
+    coreAllocatedUsd,
     monthlyBudget = 500,
+    reserveSymbol = "SGOV",
     marketRegime = "bull",
     maxSingleStockPct = 15,
   } = params;
 
   const safeSatUsd = Math.max(0, Math.round(satelliteUsd));
-  const projectedPortfolioTotal = Math.max(monthlyBudget, currentInvestedTotal + monthlyBudget);
+  const effectiveCoreAdded =
+    coreAllocatedUsd !== undefined
+      ? Math.max(0, Math.round(coreAllocatedUsd))
+      : Math.max(0, Math.round(monthlyBudget) - safeSatUsd);
+  const reserveLabel =
+    reserveSymbol === "CASH" ? "Brokerage Cash (SGOV/SHV wash-sale locked)" : `${reserveSymbol} Reserve`;
 
   // M2: Enforce market regime directly on generated orders (not just a banner!)
   if (marketRegime === "correction" || marketRegime === "systemic_crash") {
@@ -921,10 +969,13 @@ export function selectPersonalizedSatellites(params: {
       unallocatedReserveUsd: safeSatUsd,
       reserveRoutingNote:
         marketRegime === "systemic_crash"
-          ? `Crash Regime active: $${safeSatUsd} Satellite budget parked in SGOV (deploy into VOO/QQQM in staged tranches).`
-          : `Correction Regime active (SPY below 200-MA / -10%): $${safeSatUsd} Satellite budget auto-paused into SGOV T-Bills.`,
+          ? `Crash Regime active: $${safeSatUsd} Satellite budget parked in ${reserveLabel} (deploy into VOO/QQQM in staged tranches).`
+          : `Correction Regime active (SPY below 200-MA / -10%): $${safeSatUsd} Satellite budget auto-paused into ${reserveLabel}.`,
     };
   }
+
+  // Initial upper-bound projected invested equity (tightened below against ACTUAL post-reserve equity!)
+  const maxProjectedEquity = Math.max(0, currentInvestedTotal + effectiveCoreAdded + safeSatUsd);
 
   // H6 & E4: Exclude ALL ETFs AND archived symbols from Satellite candidate universe BEFORE ranking/pyramiding
   const archivedSet = new Set(Array.from(archivedSymbols ?? []).map((s) => s.toUpperCase()));
@@ -946,9 +997,9 @@ export function selectPersonalizedSatellites(params: {
   };
   const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
 
-  const maxAllowedForSymbol = (sym: string): number => {
+  const maxAllowedForSymbol = (sym: string, equityDenominator: number = maxProjectedEquity): number => {
     const existingVal = heldBySymbol?.[sym.toUpperCase()]?.marketValue ?? 0;
-    const capUsd = (projectedPortfolioTotal * maxSingleStockPct) / 100;
+    const capUsd = (equityDenominator * maxSingleStockPct) / 100;
     return Math.max(0, Math.floor(capUsd - existingVal));
   };
 
@@ -1048,7 +1099,7 @@ export function selectPersonalizedSatellites(params: {
     }
   }
 
-  // Water-filling allocation strictly respecting each stock's <=15% projected room + exact budget invariant
+  // Water-filling allocation strictly respecting each stock's <=15% room against ACTUAL post-reserve equity (Fixes H4!)
   let remaining = safeSatUsd;
   const allocations = new Array<number>(chosen.length).fill(0);
 
@@ -1074,12 +1125,38 @@ export function selectPersonalizedSatellites(params: {
     if (spentThisRound === 0) break;
   }
 
+  // H4 Fixed-Point Convergence: If any Satellite dollars were routed to SGOV Reserve,
+  // actual post-allocation invested equity shrinks -> tighten allocations so EVERY stock
+  // satisfies (existingVal + usd) / actualPostEquity <= maxSingleStockPct / 100!
+  const capFrac = maxSingleStockPct / 100;
+  for (let iter = 0; iter < 25 && chosen.length > 0; iter++) {
+    const satSum = allocations.reduce((a, b) => a + b, 0);
+    const actualPostEquity = currentInvestedTotal + effectiveCoreAdded + satSum;
+    if (actualPostEquity <= 0) {
+      allocations.fill(0);
+      break;
+    }
+    let trimmed = false;
+    for (let idx = 0; idx < chosen.length; idx++) {
+      const existingVal = heldBySymbol?.[chosen[idx].symbol.toUpperCase()]?.marketValue ?? 0;
+      const maxForActualEquity = Math.max(0, Math.floor(actualPostEquity * capFrac - existingVal + 1e-9));
+      if (allocations[idx] > maxForActualEquity) {
+        allocations[idx] = maxForActualEquity;
+        trimmed = true;
+      }
+    }
+    if (!trimmed) break;
+  }
+
+  const finalSatSum = allocations.reduce((a, b) => a + b, 0);
+  const finalPostEquity = Math.max(1, currentInvestedTotal + effectiveCoreAdded + finalSatSum);
+
   const satelliteOrders: SatelliteOrderPick[] = chosen
     .map((p, idx) => {
       const usd = allocations[idx];
       const existingVal = heldBySymbol?.[p.symbol.toUpperCase()]?.marketValue ?? 0;
       const projectedWeightPct = Number(
-        (((existingVal + usd) / projectedPortfolioTotal) * 100).toFixed(1)
+        (((existingVal + usd) / finalPostEquity) * 100).toFixed(1)
       );
       return { ...p, usd, projectedWeightPct };
     })
@@ -1091,7 +1168,7 @@ export function selectPersonalizedSatellites(params: {
   );
   const reserveRoutingNote =
     unallocatedReserveUsd > 0
-      ? `$${unallocatedReserveUsd} routed to SGOV Reserve to enforce the ${maxSingleStockPct}% single-stock limit (zero over-concentration).`
+      ? `$${unallocatedReserveUsd} routed to ${reserveLabel} to enforce the ${maxSingleStockPct}% single-stock equity limit (zero over-concentration).`
       : null;
 
   return {
@@ -1120,13 +1197,15 @@ export function computeSystemicMarketRegime(params: {
   spyHigh52w: number | null;
 }): SystemicMarketRegime {
   const { spyPrice, spyMa200, spyHigh52w } = params;
-  const ddPct =
+  // M2: Compare RAW unrounded drawdown before rounding for display ($90.04 on $100 = -9.96%, NOT -10%!)
+  const rawDdPct =
     spyPrice > 0 && spyHigh52w && spyHigh52w > 0
-      ? Number((((spyPrice - spyHigh52w) / spyHigh52w) * 100).toFixed(1))
+      ? ((spyPrice - spyHigh52w) / spyHigh52w) * 100
       : 0;
+  const ddPct = Number(rawDdPct.toFixed(1));
   const belowMa200 = Boolean(spyPrice > 0 && spyMa200 && spyMa200 > 0 && spyPrice < spyMa200);
 
-  if (ddPct <= -20) {
+  if (rawDdPct <= -20) {
     return {
       regime: "systemic_crash",
       label: "SYSTEMIC CRASH / 2008-COVID ZONE",
@@ -1140,7 +1219,7 @@ export function computeSystemicMarketRegime(params: {
     };
   }
 
-  if (belowMa200 || ddPct <= -10) {
+  if (belowMa200 || rawDdPct <= -10) {
     return {
       regime: "correction",
       label: "CORRECTION / EARLY WARNING",
