@@ -19,6 +19,7 @@ import type { Profile } from "@/lib/types";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { NotificationsBell } from "@/components/notifications-bell";
+import { OnlinePresenceWidget } from "@/components/online-presence-widget";
 import { cn } from "@/lib/utils";
 
 interface NavbarProps {
@@ -98,6 +99,7 @@ export function Navbar({ profile, previewMode }: NavbarProps) {
           )}
           {profile && (
             <>
+              <OnlinePresenceWidget profile={profile} previewMode={previewMode} />
               <NotificationsBell previewMode={previewMode} />
               <div className="hidden sm:flex items-center gap-2 text-xs text-slate-400">
                 <span>{profile.display_name || profile.email}</span>

@@ -49,8 +49,21 @@ export default async function RootLayout({
         <TooltipProvider delayDuration={150}>
           <Navbar profile={profile} previewMode={previewMode} />
           <div className="flex min-h-[calc(100vh-4rem)] w-full">
-            <main className="min-w-0 flex-1 px-4 py-6 sm:px-6">
-              <div className="mx-auto max-w-6xl">{children}</div>
+            <main className="min-w-0 flex-1 px-4 py-6 sm:px-6 flex flex-col justify-between">
+              <div className="mx-auto w-full max-w-6xl">{children}</div>
+              <footer className="mx-auto mt-10 w-full max-w-6xl border-t border-slate-800/80 pt-4 pb-2 text-[11px] leading-relaxed text-slate-500">
+                <p>
+                  <strong className="text-slate-400">Educational &amp; Personal Research Disclaimer:</strong>{" "}
+                  Stocker is a private, non-commercial personal research and paper-trading tool. All
+                  scores, ratings (&ldquo;Strong Add&rdquo;, &ldquo;BUY ZONE&rdquo;, &ldquo;12–1 Momentum&rdquo;),
+                  and AI news summaries are automated quantitative model outputs for educational
+                  reference only — <strong>not</strong> licensed financial, investment, legal, or tax
+                  advice, and not a solicitation to buy or sell any security. Investing involves risk
+                  of loss, and past performance does not guarantee future results. Market data and
+                  filings are displayed for personal non-commercial reference via Finnhub, Twelve Data,
+                  Financial Modeling Prep, and public U.S. SEC EDGAR filings.
+                </p>
+              </footer>
             </main>
             {profile && (
               <LiveNewsSidebar
