@@ -62,8 +62,8 @@ const CORE_BASKETS: Record<
   }
 > = {
   global_3etf: {
-    label: "3-ETF Global Diversified Core (Recommended)",
-    shortLabel: "Global 3-ETF (Recommended)",
+    label: "3-ETF Global Diversified Core (Defensive)",
+    shortLabel: "Global Defensive (VOO/VXUS/SCHD)",
     description:
       "True geographic + style diversification: U.S. S&P 500 leaders + 8,500 international companies + defensive dividend value cash-flow.",
     slices: [
@@ -134,8 +134,8 @@ const CORE_BASKETS: Record<
     ],
   },
   growth_3etf: {
-    label: "3-ETF Growth-Tilted Global Core",
-    shortLabel: "Growth 3-ETF",
+    label: "3-ETF Growth Global Core (Balanced Boost — Recommended)",
+    shortLabel: "Balanced Boost (VOO/QQQM/VXUS)",
     description:
       "Adds extra NASDAQ-100 AI/tech growth alongside U.S. S&P 500 and global international diversification.",
     slices: [
@@ -257,7 +257,7 @@ export function StrategyClient({
   const router = useRouter();
   const [monthlyBudget, setMonthlyBudget] = useState<number>(500);
   const [corePct, setCorePct] = useState<number>(70);
-  const [coreBasket, setCoreBasket] = useState<CoreBasketKey>("global_3etf");
+  const [coreBasket, setCoreBasket] = useState<CoreBasketKey>("growth_3etf");
   const [selectedManager, setSelectedManager] = useState<string>("all");
   const [watchedSet, setWatchedSet] = useState<Set<string>>(
     () => new Set(watchlistSymbols.map((s) => s.toUpperCase()))
@@ -300,7 +300,7 @@ export function StrategyClient({
     };
     const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
 
-    const targetCount = safeBudget >= 1000 ? 4 : 3;
+    const targetCount = safeBudget >= 1000 ? 3 : 2;
     const chosen: SeasonalTop50Pick[] = [];
     const seenSectors = new Set<string>();
     const waiting: { pick: SeasonalTop50Pick; waitReason: string }[] = [];

@@ -62,13 +62,13 @@ const ROBINHOOD_CHECKLIST = [
   },
   {
     id: "rh_month1_core",
-    title: "2. Buy Month 1 Core ($350) — Thu Dec 31 or Mon Jan 4 (3:30–3:50 PM ET)",
-    detail: "Use Buy in Dollars: VOO ($193) · VXUS ($88) · SCHD ($69).",
+    title: "2. Buy Month 1 Growth Core ($350) — Thu Dec 31 or Mon Jan 4 (3:30–3:50 PM ET)",
+    detail: "Use Buy in Dollars: VOO ($175) · QQQM ($88) · VXUS ($87).",
   },
   {
     id: "rh_month1_sats",
-    title: "3. Buy Month 1 Satellites ($150) — 3:30–3:50 PM ET (or ≤ VWAP)",
-    detail: "Use Buy in Dollars: TXN ($50) · LLY ($50) · MAR ($50).",
+    title: "3. Buy Top 2 Concentrated Satellites ($150) — 3:30–3:50 PM ET (or ≤ VWAP)",
+    detail: "Use Buy in Dollars: TXN ($75) · LLY ($75).",
   },
   {
     id: "rh_sgov_park",
@@ -78,8 +78,8 @@ const ROBINHOOD_CHECKLIST = [
   },
   {
     id: "rh_log_stocker",
-    title: "5. Click 'Log These 6 Orders' in Stocker",
-    detail: "Starts 366-day long-term tax timers and enables tax-free Month 2 rebalancing.",
+    title: "5. Click 'Log These 5 Orders' in Stocker",
+    detail: "Starts 366-day long-term tax timers, winner pyramiding, and tax-free Month 2 rebalancing.",
   },
 ];
 
@@ -88,9 +88,9 @@ const KEY_DATES_2027 = [
     date: "Thu, Dec 31 / Mon, Jan 4",
     badge: "LAUNCH",
     variant: "success" as const,
-    title: "Month 1 Execution ($500)",
+    title: "Month 1 Balanced Boost ($500 + $1,625 SGOV)",
     detail:
-      "Buy Core ($193 VOO / $88 VXUS / $69 SCHD) + 3 sector-diverse Satellites ($50 each) during 3:30–3:50 PM ET.",
+      "Buy Growth Core ($175 VOO / $88 QQQM / $87 VXUS) + Top 2 Satellites ($75 each) during 3:30–3:50 PM ET; park $1,625 in SGOV.",
   },
   {
     date: "Jan 25 – Feb 8",
@@ -192,7 +192,7 @@ export function PlaybookClient({
   }
 
   const monthlyBudget = phase === "jan_apr" ? 500 : 1000;
-  const satCount = phase === "jan_apr" ? 3 : 4;
+  const satCount = phase === "jan_apr" ? 2 : 3;
 
   const personalPlan = useMemo(
     () =>
@@ -220,8 +220,9 @@ export function PlaybookClient({
         count: satCount,
         satelliteUsd: personalPlan.recommendedSatUsd,
         blockedSymbols: blockedSatelliteSymbols,
+        heldBySymbol: isOwner ? personalPlan.heldBySymbol : undefined,
       }),
-    [top50, satCount, personalPlan.recommendedSatUsd, blockedSatelliteSymbols]
+    [top50, satCount, personalPlan.recommendedSatUsd, blockedSatelliteSymbols, isOwner, personalPlan.heldBySymbol]
   );
 
   const macroSignal = useMemo(
@@ -354,7 +355,7 @@ export function PlaybookClient({
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <div className="flex flex-wrap items-center gap-2">
-            <Badge variant="success">ROBINHOOD TAXABLE</Badge>
+            <Badge variant="success">BALANCED BOOST (70/30)</Badge>
             <Badge variant="secondary">MONTH 1: THU DEC 31 / MON JAN 4</Badge>
             <Badge
               variant={
@@ -475,9 +476,8 @@ export function PlaybookClient({
                       </span>
                     ) : (
                       <span className="text-xs text-slate-300">
-                        Cash ready? Place your 6 buys below in Robinhood, then click{" "}
-                        <strong className="text-emerald-300">Log Orders</strong> so next month
-                        auto-rebalances tax-free.
+                        Cash ready? Place your 5 buys below (+ SGOV cash park) in Robinhood, then click{" "}
+                        <strong className="text-emerald-300">Log Orders</strong> for tax-free Month 2 rebalancing.
                       </span>
                     )}
                   </div>
@@ -526,7 +526,7 @@ export function PlaybookClient({
                     ))}
                     {personalPlan.trailingStopAlerts.map((t) => (
                       <div key={t.symbol}>
-                        • <strong>{t.symbol}</strong> down {t.pnlPct.toFixed(1)}% (≤ -15% trailing-stop review).
+                        • <strong>{t.symbol}</strong> down {t.pnlPct.toFixed(1)}% — check Discord fundamentals (hold normal market dips; sell ONLY on thesis break).
                       </div>
                     ))}
                   </div>
@@ -550,9 +550,9 @@ export function PlaybookClient({
                     {formatCurrency(personalPlan.recommendedCoreUsd, 0)}/mo
                   </span>
                 </div>
-                <CardTitle className="text-base pt-1">3-ETF Global Diversified Core</CardTitle>
+                <CardTitle className="text-base pt-1">3-ETF Growth Global Core</CardTitle>
                 <CardDescription className="text-xs">
-                  Recurring buys on last trading day of month (3:30–3:50 PM ET). Never panic-sell.
+                  50% VOO · 25% QQQM · 25% VXUS. Buy last trading day (3:30–3:50 PM ET). Never panic-sell.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-2.5">
@@ -631,11 +631,10 @@ export function PlaybookClient({
                   </span>
                 </div>
                 <CardTitle className="text-base pt-1">
-                  Top {satelliteOrders.length} Sector-Diverse Picks (3:30–3:50 PM ET or &le; VWAP)
+                  Top {satelliteOrders.length} Concentrated Picks (3:30–3:50 PM ET or &le; VWAP)
                 </CardTitle>
                 <CardDescription className="text-xs">
-                  Price-Action-First (12–1 Mom + Volatility Drawdown Guard + RSI &le; 68 + 13F
-                  tie-breaker). Guaranteed 1 stock max per sector.
+                  Balanced Boost: Top {satelliteOrders.length} sector-diverse leaders + auto winner pyramiding (RSI &le; 68). Hold winners through normal dips.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
@@ -659,10 +658,20 @@ export function PlaybookClient({
                               {pick.symbol}
                             </Link>
                             <Badge
-                              variant={(pick.rsi_14 ?? 50) < 64 ? "success" : "warning"}
+                              variant={
+                                pick.isWaterWinner
+                                  ? "success"
+                                  : (pick.rsi_14 ?? 50) < 64
+                                  ? "success"
+                                  : "warning"
+                              }
                               className="text-[10px]"
                             >
-                              {(pick.rsi_14 ?? 50) < 64 ? "BUY ZONE" : "SCALE IN"}
+                              {pick.isWaterWinner
+                                ? "WATER WINNER"
+                                : (pick.rsi_14 ?? 50) < 64
+                                ? "BUY ZONE"
+                                : "SCALE IN"}
                             </Badge>
                           </div>
                           <span className="text-base font-bold text-emerald-400">
@@ -967,10 +976,10 @@ export function PlaybookClient({
                 Pull-Out &amp; 2008 / COVID Crash Rules
               </div>
               <ul className="space-y-1.5 text-xs text-slate-200">
-                <li>• <strong>Trailing Stop (Satellites Only):</strong> Exit if down <strong>-15% to -20%</strong> off peak.</li>
-                <li>• <strong>Correction (`SPY &lt; 200-MA`):</strong> Keep buying Core cheap; park 30% in SGOV T-Bills.</li>
-                <li>• <strong>Crash (`SPY &le; -20%`):</strong> Never sell Core; deploy SGOV in 3 tranches (-20/-30/-40%).</li>
-                <li>• <strong>Oversized Trim:</strong> Any 1 stock &gt; 15% of account → trim excess into Core after 366d.</li>
+                <li>• <strong>Hold Compounders on Normal Dips:</strong> Do NOT auto-sell a healthy stock on routine -15%/-20% pullbacks (10Y test proved mechanical stops cut off 10x winners).</li>
+                <li>• <strong>Sell Trigger 1 — Broken Thesis:</strong> Exit a Satellite ONLY if Discord flags <strong>URGENT RISK (&ge; 7/10)</strong> (fraud, SEC probe, broken moat).</li>
+                <li>• <strong>Sell Trigger 2 — Oversized Trim:</strong> Any 1 stock &gt; 15% of account → trim excess into Core <em>after 366 days</em>.</li>
+                <li>• <strong>Correction (`SPY &lt; 200-MA`) / Crash (`&le; -20%`):</strong> Pause new Satellite buys into SGOV; deploy SGOV into VOO/QQQM during crashes.</li>
               </ul>
             </div>
           </div>

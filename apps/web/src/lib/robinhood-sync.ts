@@ -312,14 +312,21 @@ export function computePersonalizedNextMonthPlan(params: {
   }
   const recommendedSatUsd = safeBudget - recommendedCoreUsd;
 
-  // 3-ETF Global Core Rebalancing (55% VOO / 25% VXUS / 20% SCHD)
+  // Balanced Boost 3-ETF Growth Global Core (50% VOO / 25% QQQM / 25% VXUS)
   const coreSpecs = [
     {
       symbol: "VOO",
       name: "Vanguard S&P 500 ETF",
-      role: "500 top U.S. companies (38.5% of total)",
+      role: "500 top U.S. companies (35.0% of total)",
       fee: "0.03%",
-      targetPctOfCore: 55,
+      targetPctOfCore: 50,
+    },
+    {
+      symbol: "QQQM",
+      name: "Invesco Nasdaq-100 ETF",
+      role: "Top 100 U.S. tech & innovation leaders (17.5% of total)",
+      fee: "0.15%",
+      targetPctOfCore: 25,
     },
     {
       symbol: "VXUS",
@@ -327,13 +334,6 @@ export function computePersonalizedNextMonthPlan(params: {
       role: "8,500+ Europe, Japan, India & Emerging stocks (17.5%)",
       fee: "0.07%",
       targetPctOfCore: 25,
-    },
-    {
-      symbol: "SCHD",
-      name: "Schwab U.S. Dividend Equity ETF",
-      role: "100 cash-rich dividend/value firms (14.0%)",
-      fee: "0.06%",
-      targetPctOfCore: 20,
     },
   ];
 
@@ -478,14 +478,15 @@ export function normalizeMacroSector(sector: string | null | undefined, symbol: 
   return s || symbol.toLowerCase();
 }
 
-/** Pick top sector-diverse satellites respecting overweight (>15%), 30-day wash-sale locks, and Wall Street volatility/correlation guardrails. */
+/** Pick concentrated sector-diverse satellites with "Water the Flowers" winner pyramiding, overweight (>15%), wash-sale, and volatility guardrails. */
 export function selectPersonalizedSatellites(params: {
   top50: SeasonalTop50Pick[];
   count: number;
   satelliteUsd: number;
   blockedSymbols: Set<string>;
+  heldBySymbol?: PersonalizedPlanSummary["heldBySymbol"];
 }) {
-  const { top50, count, satelliteUsd, blockedSymbols } = params;
+  const { top50, count, satelliteUsd, blockedSymbols, heldBySymbol } = params;
   const individuals = top50.filter((p) => !CORE_ETF_SET.has(p.symbol.toUpperCase()));
   // Automated Price-Action-First + Volatility Drawdown Guard + 13F Tie-Breaker (zero UI toggles needed)
   const compositeRank = (p: SeasonalTop50Pick) => {
@@ -497,12 +498,38 @@ export function selectPersonalizedSatellites(params: {
   };
   const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
 
-  const chosen: SeasonalTop50Pick[] = [];
+  const chosen: (SeasonalTop50Pick & { isWaterWinner: boolean })[] = [];
   const seenSectors = new Set<string>();
   const waitPicks: { symbol: string; reason: string }[] = [];
 
+  // Water-the-Flowers (Winner Pyramiding): reserve Slot #1 for best open Satellite up >= +15% still in healthy uptrend
+  if (heldBySymbol && count >= 1) {
+    const openWinners = Object.entries(heldBySymbol)
+      .filter(
+        ([sym, info]) =>
+          info.sleeve === "satellite" &&
+          info.pnlPct >= 15 &&
+          !blockedSymbols.has(sym.toUpperCase())
+      )
+      .sort((a, b) => b[1].pnlPct - a[1].pnlPct);
+
+    for (const [sym] of openWinners) {
+      const match = ranked.find((r) => r.symbol.toUpperCase() === sym.toUpperCase());
+      if (!match) continue;
+      const rsi = match.rsi_14 ?? 50;
+      const mom = match.momentum_12_1_pct ?? 0;
+      if (rsi <= 68 && mom > 0) {
+        chosen.push({ ...match, isWaterWinner: true });
+        seenSectors.add(normalizeMacroSector(match.sector, sym));
+        break;
+      }
+    }
+  }
+
   for (const p of ranked) {
+    if (chosen.length >= count) break;
     const sym = p.symbol.toUpperCase();
+    if (chosen.some((c) => c.symbol.toUpperCase() === sym)) continue;
     const rsi = p.rsi_14 ?? 50;
     const mom = p.momentum_12_1_pct ?? 0;
     const macroSector = normalizeMacroSector(p.sector, sym);
@@ -532,9 +559,8 @@ export function selectPersonalizedSatellites(params: {
     }
     if (seenSectors.has(macroSector)) continue;
 
-    chosen.push(p);
+    chosen.push({ ...p, isWaterWinner: false });
     seenSectors.add(macroSector);
-    if (chosen.length >= count) break;
   }
 
   for (const sym of ["GOOGL", "NVDA"]) {
@@ -552,7 +578,10 @@ export function selectPersonalizedSatellites(params: {
 
   const perStock = chosen.length > 0 ? Math.round(satelliteUsd / chosen.length) : 0;
   return {
-    satelliteOrders: chosen.map((p) => ({ ...p, usd: perStock })),
+    satelliteOrders: chosen.map((p, idx) => ({
+      ...p,
+      usd: idx === chosen.length - 1 ? Math.max(0, satelliteUsd - perStock * idx) : perStock,
+    })),
     waitPicks: waitPicks.slice(0, 4),
   };
 }
@@ -605,7 +634,7 @@ export function computeSystemicMarketRegime(params: {
       drawdownPct: ddPct,
       belowMa200,
       actionSummary:
-        "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. Keep auto-buying Core ETFs cheap, PAUSE new Satellite stock buys, park 30% Satellite cash in SGOV T-Bills or top positive hedge, and honor -15% trailing stops.",
+        "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. Keep auto-buying Core ETFs cheap, PAUSE new Satellite buys, park 30% Satellite cash in SGOV T-Bills, and hold quality compounders unless a fundamental URGENT RISK breaks.",
     };
   }
 
