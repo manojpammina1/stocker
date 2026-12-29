@@ -277,3 +277,20 @@ def test_momentum_12_1_and_sec_13f_xml_parsing() -> None:
     assert parsed[0]["portfolio_weight_pct"] == pytest.approx(80.0, abs=0.1)
     assert parsed[1]["symbol"] == "MSFT"
     assert parsed[1]["portfolio_weight_pct"] == pytest.approx(20.0, abs=0.1)
+
+
+def test_classify_market_regime_bull_correction_and_covid_2008_crash() -> None:
+    from playbooks_engine import classify_market_regime
+
+    bull = classify_market_regime(spy_price=740.0, spy_ma_200=680.0, spy_high_52w=755.0)
+    assert bull["regime"] == "bull"
+    assert bull["below_ma200"] is False
+
+    corr = classify_market_regime(spy_price=650.0, spy_ma_200=680.0, spy_high_52w=755.0)
+    assert corr["regime"] == "correction"
+    assert corr["below_ma200"] is True
+
+    crash = classify_market_regime(spy_price=580.0, spy_ma_200=680.0, spy_high_52w=755.0)
+    assert crash["regime"] == "systemic_crash"
+    assert crash["drawdown_pct"] <= -20.0
+    assert "3 staged tranches" in crash["action_summary"]

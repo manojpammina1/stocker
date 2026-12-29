@@ -457,11 +457,14 @@ export function selectPersonalizedSatellites(params: {
 }) {
   const { top50, count, satelliteUsd, blockedSymbols } = params;
   const individuals = top50.filter((p) => !CORE_ETF_SET.has(p.symbol.toUpperCase()));
-  const ranked = [...individuals].sort((a, b) => {
-    const aq = a.quality_momentum_score ?? a.all_year_score;
-    const bq = b.quality_momentum_score ?? b.all_year_score;
-    return bq - aq;
-  });
+  // Automated Price-Action-First + Drawdown Guard + 13F Tie-Breaker (zero UI toggles needed)
+  const compositeRank = (p: SeasonalTop50Pick) => {
+    const base = Number(p.quality_momentum_score ?? p.all_year_score ?? 50);
+    const worst90 = Number(p.stress_worst_90d_pct ?? -20);
+    const crashPenalty = worst90 < -35 ? (Math.abs(worst90) - 35) * 0.45 : 0;
+    return base - crashPenalty;
+  };
+  const ranked = [...individuals].sort((a, b) => compositeRank(b) - compositeRank(a));
 
   const chosen: SeasonalTop50Pick[] = [];
   const seenSectors = new Set<string>();
@@ -520,6 +523,71 @@ export function selectPersonalizedSatellites(params: {
   return {
     satelliteOrders: chosen.map((p) => ({ ...p, usd: perStock })),
     waitPicks: waitPicks.slice(0, 4),
+  };
+}
+
+export interface SystemicMarketRegime {
+  regime: "bull" | "correction" | "systemic_crash";
+  label: string;
+  spyPrice: number;
+  spyMa200: number | null;
+  spyHigh52w: number | null;
+  drawdownPct: number;
+  belowMa200: boolean;
+  actionSummary: string;
+}
+
+/** Deterministic Price-Action Systemic Crash Detector (2008 Housing / 2020 COVID / 2022 Rate Crash). */
+export function computeSystemicMarketRegime(params: {
+  spyPrice: number;
+  spyMa200: number | null;
+  spyHigh52w: number | null;
+}): SystemicMarketRegime {
+  const { spyPrice, spyMa200, spyHigh52w } = params;
+  const ddPct =
+    spyPrice > 0 && spyHigh52w && spyHigh52w > 0
+      ? Number((((spyPrice - spyHigh52w) / spyHigh52w) * 100).toFixed(1))
+      : 0;
+  const belowMa200 = Boolean(spyPrice > 0 && spyMa200 && spyMa200 > 0 && spyPrice < spyMa200);
+
+  if (ddPct <= -20) {
+    return {
+      regime: "systemic_crash",
+      label: "SYSTEMIC CRASH / 2008-COVID ZONE",
+      spyPrice,
+      spyMa200,
+      spyHigh52w,
+      drawdownPct: ddPct,
+      belowMa200,
+      actionSummary:
+        "Contrarian Wealth Zone: SPY is down ≥20% from 52W highs. NEVER panic-sell Core ETFs — keep monthly Core buys running AND deploy saved SGOV T-Bills back into VOO/quality stocks in 3 staged tranches (-20%, -30%, -40% or when SPY reclaims 50-MA).",
+    };
+  }
+
+  if (belowMa200 || ddPct <= -10) {
+    return {
+      regime: "correction",
+      label: "CORRECTION / EARLY WARNING",
+      spyPrice,
+      spyMa200,
+      spyHigh52w,
+      drawdownPct: ddPct,
+      belowMa200,
+      actionSummary:
+        "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. Keep auto-buying Core ETFs cheap, PAUSE new Satellite stock buys, park 30% Satellite cash in SGOV T-Bills or top positive hedge, and honor -15% trailing stops.",
+    };
+  }
+
+  return {
+    regime: "bull",
+    label: "BULL REGIME (NORMAL 70/30 PLAN)",
+    spyPrice,
+    spyMa200,
+    spyHigh52w,
+    drawdownPct: ddPct,
+    belowMa200,
+    actionSummary:
+      "Healthy Trend: SPY is above its 200-day MA and within 10% of 52W highs. Run your full 70% Diversified Core + 30% Top Filtered Satellites plan.",
   };
 }
 

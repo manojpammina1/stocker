@@ -207,11 +207,13 @@ function daysUntilDate(isoDate: string | null | undefined): number | null {
 function simulateDcaSeries(monthlyBudget: number, corePct: number) {
   const rCash = 0.04 / 12;
   const rSpy = 0.1 / 12;
+  const rQqq = 0.14 / 12; // Nasdaq-100 long-term historical benchmark (~14% avg, higher volatility)
   const satPct = (100 - corePct) / 100;
   const rBlended = ((corePct / 100) * 0.1 + satPct * 0.135) / 12;
 
   let cashBal = 0;
   let spyBal = 0;
+  let qqqBal = 0;
   let coreSatBal = 0;
   let contrib = 0;
 
@@ -221,6 +223,7 @@ function simulateDcaSeries(monthlyBudget: number, corePct: number) {
     contributed: number;
     cash: number;
     sp500: number;
+    qqq: number;
     coreSat: number;
   }[] = [];
 
@@ -228,6 +231,7 @@ function simulateDcaSeries(monthlyBudget: number, corePct: number) {
     contrib += monthlyBudget;
     cashBal = (cashBal + monthlyBudget) * (1 + rCash);
     spyBal = (spyBal + monthlyBudget) * (1 + rSpy);
+    qqqBal = (qqqBal + monthlyBudget) * (1 + rQqq);
     coreSatBal = (coreSatBal + monthlyBudget) * (1 + rBlended);
 
     if (m === 1 || m % 3 === 0) {
@@ -240,6 +244,7 @@ function simulateDcaSeries(monthlyBudget: number, corePct: number) {
         contributed: Math.round(contrib),
         cash: Math.round(cashBal),
         sp500: Math.round(spyBal),
+        qqq: Math.round(qqqBal),
         coreSat: Math.round(coreSatBal),
       });
     }
@@ -1046,10 +1051,9 @@ export function StrategyClient({
             1-Year, 3-Year &amp; 5-Year Compounding Projection ({formatCurrency(safeBudget, 0)}/Month)
           </CardTitle>
           <CardDescription>
-            Historical-average illustration comparing Cash (~4%), Broad Index (~10%), and Core-Satellite
-            Quality-Momentum-13F (~{((corePct / 100) * 10 + ((100 - corePct) / 100) * 13.5).toFixed(1)}%
-            blended). Real markets fluctuate -18% to +30% in any single year — compounding visibly
-            accelerates in Years 3–5.
+            Historical-average benchmark comparison: Cash (~4%), 100% SPY (~10%), 100% QQQ (~14%, higher
+            tech drawdown), and Core-Satellite (~{((corePct / 100) * 10 + ((100 - corePct) / 100) * 13.5).toFixed(1)}%
+            blended). Always verify live returns against BOTH SPY &amp; QQQ in your Sandbox Lab!
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
@@ -1077,7 +1081,8 @@ export function StrategyClient({
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-500">
-                    Broad Index: {formatCurrency(row.sp500, 0)} · Cash 4%: {formatCurrency(row.cash, 0)}
+                    SPY: {formatCurrency(row.sp500, 0)} · QQQ: {formatCurrency(row.qqq, 0)} · Cash:{" "}
+                    {formatCurrency(row.cash, 0)}
                   </div>
                 </div>
               ) : null
@@ -1115,8 +1120,18 @@ export function StrategyClient({
                 />
                 <Area
                   type="monotone"
+                  dataKey="qqq"
+                  name="100% QQQ Benchmark (~14% hist)"
+                  stroke="#f59e0b"
+                  fill="#f59e0b"
+                  fillOpacity={0.05}
+                  strokeDasharray="3 3"
+                  strokeWidth={1.8}
+                />
+                <Area
+                  type="monotone"
                   dataKey="sp500"
-                  name="100% Broad Index Core"
+                  name="100% SPY Benchmark (~10% hist)"
                   stroke="#38bdf8"
                   fill="#38bdf8"
                   fillOpacity={0.08}
@@ -1142,15 +1157,18 @@ export function StrategyClient({
       <Card>
         <CardHeader className="space-y-3">
           <div>
-            <CardTitle className="flex items-center gap-2">
+            <CardTitle className="flex flex-wrap items-center gap-2">
               <Building2 className="h-4 w-4 text-amber-400" />
               SEC Form 13F Super-Investor Overlap (Official Free SEC EDGAR Data)
+              <Badge variant="warning" className="text-[10px]">
+                45-Day Filing Lag · Tie-Breaker Only
+              </Badge>
             </CardTitle>
             <CardDescription>
-              Every U.S. fund managing over $100M must publicly file its U.S. stock holdings with the
-              SEC every quarter (Form 13F-HR). Tracking <strong>low-turnover multi-year compounders</strong>{" "}
-              (Buffett, Ackman, Terry Smith, Chuck Akre, Seth Klarman, Li Lu) lets you cross-verify high-conviction
-              businesses without paying hedge-fund fees.
+              Every U.S. fund managing over $100M must file Form 13F-HR up to <strong>45 days after quarter-end</strong>{" "}
+              (positions could have changed or been hedged since). That&apos;s why Price Action leads (~85% weight)
+              and we track <strong>only 6 low-turnover multi-year compounders</strong> (Buffett, Ackman, Terry Smith,
+              Chuck Akre, Seth Klarman, Li Lu) strictly as a confirmation tie-breaker.
             </CardDescription>
           </div>
 

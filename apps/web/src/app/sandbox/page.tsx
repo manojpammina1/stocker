@@ -11,7 +11,10 @@ export default async function SandboxPage() {
 
   let trades: VirtualTrade[] = [];
   const prices: Record<string, number> = {};
-  let spyLivePrice = 548.4;
+  let spyLivePrice = 740.23;
+  let qqqLivePrice = 610.0;
+  let qqqReturn1yPct: number | null = null;
+  let spyReturn1yPct: number | null = null;
 
   if (previewMode) {
     trades = PREVIEW_VIRTUAL_TRADES;
@@ -27,18 +30,27 @@ export default async function SandboxPage() {
           .select("*, profiles(display_name, email)")
           .order("opened_at", { ascending: false }),
         supabase.from("shared_tickers").select("symbol, last_price"),
-        supabase.from("seasonal_top50_picks").select("symbol, last_price"),
+        supabase.from("seasonal_top50_picks").select("symbol, last_price, return_1y_pct"),
       ]);
       trades = (tradesRes.data as VirtualTrade[] | null) ?? [];
       for (const row of top50Res.data ?? []) {
         if (row.symbol && row.last_price != null) {
           prices[row.symbol] = Number(row.last_price);
+          if (row.symbol === "QQQ") {
+            qqqLivePrice = Number(row.last_price);
+            if (row.return_1y_pct != null) qqqReturn1yPct = Number(row.return_1y_pct);
+          }
+          if (row.symbol === "SPY") {
+            spyLivePrice = Number(row.last_price);
+            if (row.return_1y_pct != null) spyReturn1yPct = Number(row.return_1y_pct);
+          }
         }
       }
       for (const row of tickersRes.data ?? []) {
         if (row.symbol && row.last_price != null) {
           prices[row.symbol] = Number(row.last_price);
           if (row.symbol === "SPY") spyLivePrice = Number(row.last_price);
+          if (row.symbol === "QQQ") qqqLivePrice = Number(row.last_price);
         }
       }
     }
@@ -48,10 +60,10 @@ export default async function SandboxPage() {
     <div className="space-y-6">
       <div>
         <h1 className="text-2xl font-bold tracking-tight text-slate-100">
-          Swing Sandbox &amp; Friend Leaderboard
+          90d Sandbox Lab &amp; SPY / QQQ Benchmark Proof
         </h1>
         <p className="text-sm text-slate-400">
-          Test trade ideas risk-free with live prices, stop/target tracking, and SPY benchmark comparisons.
+          Test trade ideas risk-free with live prices, stop/target tracking, and honest SPY &amp; QQQ benchmark comparisons.
         </p>
       </div>
       <SandboxClient
@@ -59,6 +71,9 @@ export default async function SandboxPage() {
         initialTrades={trades}
         initialPrices={prices}
         spyLivePrice={spyLivePrice}
+        qqqLivePrice={qqqLivePrice}
+        spyReturn1yPct={spyReturn1yPct}
+        qqqReturn1yPct={qqqReturn1yPct}
         previewMode={previewMode}
       />
     </div>

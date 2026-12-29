@@ -15,6 +15,9 @@ interface SandboxClientProps {
   initialTrades: VirtualTrade[];
   initialPrices: Record<string, number>;
   spyLivePrice: number;
+  qqqLivePrice: number;
+  spyReturn1yPct: number | null;
+  qqqReturn1yPct: number | null;
   previewMode: boolean;
 }
 
@@ -23,6 +26,9 @@ export function SandboxClient({
   initialTrades,
   initialPrices,
   spyLivePrice,
+  qqqLivePrice,
+  spyReturn1yPct,
+  qqqReturn1yPct,
   previewMode,
 }: SandboxClientProps) {
   const [trades, setTrades] = useState<VirtualTrade[]>(initialTrades);
@@ -112,6 +118,14 @@ export function SandboxClient({
   );
   const mySpyReturnPct = myTotalStake > 0 ? (mySpyWeightedPnl / myTotalStake) * 100 : 0;
   const myAlphaVsSpy = myReturnPct - mySpyReturnPct;
+  // Also compute live QQQ benchmark from user's QQQ open trade if present (so we benchmark vs BOTH SPY & QQQ!)
+  const qqqTrade = myTrades.find((t) => t.symbol.toUpperCase() === "QQQ");
+  const myQqqReturnPct = qqqTrade
+    ? qqqTrade.returnPct
+    : qqqLivePrice > 0 && initialPrices.QQQ
+    ? ((qqqLivePrice - initialPrices.QQQ) / initialPrices.QQQ) * 100
+    : 0;
+  const myAlphaVsQqq = myReturnPct - myQqqReturnPct;
 
   // Scientific 90-Day Prediction vs Actual & Factor Validation Scorecard
   const tradesWithPredictions = myTrades.filter(
@@ -280,10 +294,19 @@ export function SandboxClient({
               {formatCurrency(myTotalPnl)} ({formatPercent(myReturnPct)})
             </CardTitle>
             <p className="text-[11px] text-slate-500">
-              Value: {formatCurrency(myTotalStake + myTotalPnl)} · vs SPY:{" "}
+              vs SPY:{" "}
               <span className={myAlphaVsSpy >= 0 ? "text-emerald-400" : "text-amber-300"}>
-                {formatPercent(myAlphaVsSpy)} alpha
+                {formatPercent(myAlphaVsSpy)}
+              </span>{" "}
+              · vs QQQ:{" "}
+              <span className={myAlphaVsQqq >= 0 ? "text-emerald-400" : "text-amber-300"}>
+                {formatPercent(myAlphaVsQqq)}
               </span>
+              {spyReturn1yPct != null && qqqReturn1yPct != null && (
+                <span className="block text-[10px] text-slate-500 mt-0.5">
+                  1Y Benchmarks: SPY {formatPercent(spyReturn1yPct)} · QQQ {formatPercent(qqqReturn1yPct)}
+                </span>
+              )}
             </p>
           </CardHeader>
         </Card>

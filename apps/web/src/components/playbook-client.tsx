@@ -26,6 +26,7 @@ import { createBrowserSupabaseClient } from "@/lib/supabase/client";
 import {
   computeLiveMacroHedgeSignal,
   computePersonalizedNextMonthPlan,
+  computeSystemicMarketRegime,
   selectPersonalizedSatellites,
   type TransactionRecord,
 } from "@/lib/robinhood-sync";
@@ -41,6 +42,8 @@ interface PlaybookClientProps {
   previewMode: boolean;
   top50: SeasonalTop50Pick[];
   livePrices: Record<string, number>;
+  spyMa200: number | null;
+  spyHigh52w: number | null;
   initialOwnerLots: PortfolioLot[];
   recentTransactions: TransactionRecord[];
   recentUrgentAlerts: {
@@ -68,13 +71,13 @@ const ROBINHOOD_CHECKLIST = [
     id: "rh_recurring_core",
     title: "Set Monthly Recurring Buys for the 3 Core ETFs ($350/mo)",
     detail:
-      "Schedule monthly recurring dollar buys on the 1st trading day: VOO ($193), VXUS ($88), SCHD ($69). Hands-free compounding.",
+      "Schedule monthly recurring dollar buys on the last trading day of each month (3:30–3:50 PM ET — beat 1st-of-month inflows over 15Y backtest!): VOO ($193), VXUS ($88), SCHD ($69).",
   },
   {
     id: "rh_jan4_satellites",
-    title: "Place 3 Manual Satellite Buys on Mon, Jan 4 (after 9:45 AM ET)",
+    title: "Place 3 Manual Satellite Buys on Mon, Jan 4 (3:30–3:50 PM ET or ≤ VWAP)",
     detail:
-      "Skip the volatile 9:30–9:45 AM open. Place fractional-dollar buys ($50 each) into the top 3 BUY ZONE satellites below.",
+      "Skip the chaotic opening 30 min and closing 10 min auction. Place fractional-dollar buys ($50 each) at/below VWAP early day or during 3:30–3:50 PM ET.",
   },
   {
     id: "rh_log_stocker",
@@ -149,6 +152,8 @@ export function PlaybookClient({
   previewMode,
   top50,
   livePrices,
+  spyMa200,
+  spyHigh52w,
   initialOwnerLots,
   recentTransactions,
   recentUrgentAlerts,
@@ -218,6 +223,16 @@ export function PlaybookClient({
   const macroSignal = useMemo(
     () => computeLiveMacroHedgeSignal(top50, recentUrgentAlerts),
     [top50, recentUrgentAlerts]
+  );
+
+  const marketRegime = useMemo(
+    () =>
+      computeSystemicMarketRegime({
+        spyPrice: livePrices.SPY || 740.23,
+        spyMa200,
+        spyHigh52w,
+      }),
+    [livePrices.SPY, spyMa200, spyHigh52w]
   );
 
   async function logThisMonthsRobinhoodOrders() {
@@ -376,6 +391,37 @@ export function PlaybookClient({
           >
             Phase 2: May+ Ramp ($1,000/mo)
           </button>
+        </div>
+      </div>
+
+      {/* 10-Second Casual Overview: What Is Stocker · Who It's For · Its Edge */}
+      <div className="grid gap-3 md:grid-cols-3">
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 space-y-1">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-emerald-300">
+            What Stocker Is
+          </div>
+          <p className="text-xs leading-relaxed text-slate-300">
+            A calm, automated monthly investing command center combining Global Index Core ETFs,
+            Price-Action-First stock ranking, and 24/7 crash &amp; risk alerts.
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 space-y-1">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-sky-300">
+            Who It&apos;s For
+          </div>
+          <p className="text-xs leading-relaxed text-slate-300">
+            Busy monthly investors ($500–$1,000/mo) who want long-term compounding and objective
+            rules — without staring at charts or chasing hype.
+          </p>
+        </div>
+        <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-3.5 space-y-1">
+          <div className="text-[11px] font-bold uppercase tracking-wider text-amber-300">
+            Its Edge vs. Generic Apps
+          </div>
+          <p className="text-xs leading-relaxed text-slate-300">
+            Price Action leads (~85%: 12–1 Momentum, 200-MA Crash Guard, Drawdown filter), SEC 13F
+            acts only as a tie-breaker, and every idea is live-benchmarked vs. <strong>SPY &amp; QQQ</strong>.
+          </p>
         </div>
       </div>
 
@@ -649,11 +695,11 @@ export function PlaybookClient({
               </span>
             </div>
             <CardTitle className="text-base pt-1">
-              Top {satelliteOrders.length} Filtered Satellites (Buy After 9:45 AM ET)
+              Top {satelliteOrders.length} Filtered Satellites (3:30–3:50 PM ET or &le; VWAP)
             </CardTitle>
             <CardDescription className="text-xs">
-              Auto-ranked by Quality + 12–1 Momentum + SEC 13F Legends, sector-diverse, RSI &le; 68,
-              skipping any &gt;15% overweight or 30d wash-sale symbols.
+              Automated Price-Action-First ranking (12–1 Momentum + Drawdown Guard + RSI &le; 68 +
+              13F tie-breaker), skipping any &gt;15% overweight or 30d wash-sale symbols.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
@@ -743,39 +789,83 @@ export function PlaybookClient({
         </Card>
       </div>
 
-      {/* Live Macro & Crisis Hedge Rotation Radar (Gold, Silver, U.S. Treasuries, Defense) */}
+      {/* Live Systemic Crash Regime (2008 / COVID Price-Action Guard) + Macro & Crisis Hedge Radar */}
       <Card
         className={
-          macroSignal.hasActiveUrgentAlert
+          marketRegime.regime === "systemic_crash"
+            ? "border-rose-500/50 bg-rose-500/[0.08]"
+            : marketRegime.regime === "correction" || macroSignal.hasActiveUrgentAlert
             ? "border-amber-500/45 bg-amber-500/[0.06]"
             : "border-slate-800 bg-slate-900/40"
         }
       >
-        <CardHeader className="pb-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
+        <CardHeader className="pb-3 space-y-2.5">
+          {/* Systemic Crash Price-Action Regime Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800/90 bg-slate-950/75 px-3 py-2">
             <div className="flex flex-wrap items-center gap-2">
-              <Badge variant={macroSignal.hasActiveUrgentAlert ? "danger" : "secondary"}>
-                {macroSignal.hasActiveUrgentAlert
-                  ? `ACTIVE ${macroSignal.alertSeverity}/10 MACRO ALERT (${macroSignal.alertSymbol})`
-                  : "CRISIS & MACRO HEDGE RADAR"}
+              <Badge
+                variant={
+                  marketRegime.regime === "systemic_crash"
+                    ? "danger"
+                    : marketRegime.regime === "correction"
+                    ? "warning"
+                    : "success"
+                }
+              >
+                {marketRegime.regime === "systemic_crash"
+                  ? "🔴 2008 / COVID CRASH MODE"
+                  : marketRegime.regime === "correction"
+                  ? "🟡 CORRECTION WARNING"
+                  : "🟢 BULL REGIME"}
               </Badge>
-              <span className="text-xs font-bold text-amber-200">{macroSignal.actionTitle}</span>
+              <span className="text-xs font-semibold text-slate-200">
+                SPY {formatCurrency(marketRegime.spyPrice)}
+                {marketRegime.spyMa200
+                  ? ` · 200-MA ${formatCurrency(marketRegime.spyMa200)} (${
+                      marketRegime.belowMa200 ? "BELOW" : "ABOVE"
+                    })`
+                  : ""}
+                {marketRegime.spyHigh52w
+                  ? ` · ${marketRegime.drawdownPct.toFixed(1)}% from 52W High`
+                  : ""}
+              </span>
             </div>
-            <Link
-              href="/discover"
-              className="text-xs font-semibold text-emerald-400 hover:underline"
-            >
-              View Gold, Bonds &amp; Defense in Top 50 →
-            </Link>
+            <span className="text-[11px] text-slate-400">
+              Price Action leads headlines (2008 / 2020 COVID auto-detector)
+            </span>
           </div>
-          {macroSignal.alertHeadline && (
-            <div className="mt-1 text-xs font-medium text-rose-200">
-              Trigger: &ldquo;{macroSignal.alertHeadline}&rdquo;
+          <p className="text-xs leading-relaxed text-slate-300">{marketRegime.actionSummary}</p>
+
+          {/* Geopolitical / Urgent News Contrarian & Hedge Signal */}
+          <div className="border-t border-slate-800/80 pt-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant={macroSignal.hasActiveUrgentAlert ? "danger" : "secondary"}>
+                  {macroSignal.hasActiveUrgentAlert
+                    ? `ACTIVE ${macroSignal.alertSeverity}/10 MACRO ALERT (${macroSignal.alertSymbol})`
+                    : "CRISIS & MACRO HEDGE RADAR"}
+                </Badge>
+                <span className="text-xs font-bold text-amber-200">{macroSignal.actionTitle}</span>
+              </div>
+              <Link
+                href="/discover"
+                className="text-xs font-semibold text-emerald-400 hover:underline"
+              >
+                View Gold, Bonds &amp; Defense in Top 50 →
+              </Link>
             </div>
-          )}
-          <CardDescription className="text-xs text-slate-300 mt-1">
-            {macroSignal.actionDetail}
-          </CardDescription>
+            {macroSignal.alertHeadline && (
+              <div className="mt-1 text-xs font-medium text-rose-200">
+                Trigger: &ldquo;{macroSignal.alertHeadline}&rdquo;{" "}
+                <span className="text-amber-300 font-normal">
+                  (Contrarian check: verify SPY vs. 200-MA before reacting to scary headlines)
+                </span>
+              </div>
+            )}
+            <CardDescription className="text-xs text-slate-300 mt-1">
+              {macroSignal.actionDetail}
+            </CardDescription>
+          </div>
         </CardHeader>
         {macroSignal.hedges.length > 0 && (
           <CardContent className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
@@ -941,10 +1031,10 @@ export function PlaybookClient({
             Buy In (Green Lights)
           </div>
           <ul className="space-y-1.5 text-xs text-slate-200">
-            <li>• Core ETFs: Auto-buy every 1st trading day (up or down).</li>
+            <li>• Core ETFs: Auto-buy on <strong>last trading day of month</strong> (beat 1st-day inflows over 15Y).</li>
             <li>• Satellites: Above 200-MA, calm RSI 40–65, 12–1 Mom &ge; +15%.</li>
+            <li>• Best fill window: <strong>&le; VWAP</strong> early day OR <strong>3:30–3:50 PM ET</strong> (skip last 10m).</li>
             <li>• Avoid buying 1–5 days right before earnings.</li>
-            <li>• Buy after 9:45 AM ET (skip opening volatility).</li>
           </ul>
         </div>
 

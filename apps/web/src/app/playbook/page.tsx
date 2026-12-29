@@ -27,6 +27,9 @@ export default async function PlaybookPage() {
     SPY: 740.23,
   };
 
+  let spyMa200: number | null = null;
+  let spyHigh52w: number | null = null;
+
   if (!previewMode) {
     const supabase = await createServerSupabaseClient();
     if (supabase) {
@@ -37,7 +40,7 @@ export default async function PlaybookPage() {
           .select("*")
           .order("rank", { ascending: true })
           .limit(50),
-        supabase.from("shared_tickers").select("symbol,last_price"),
+        supabase.from("shared_tickers").select("symbol,last_price,ma_200,high_52w"),
         supabase
           .from("news_events")
           .select("symbol,headline,severity_score,published_at")
@@ -58,10 +61,20 @@ export default async function PlaybookPage() {
           livePrices[row.symbol.toUpperCase()] = Number(row.last_price);
         }
       }
-      for (const row of (watchRes.data as { symbol: string; last_price: number | null }[] | null) ??
-        []) {
+      for (const row of (watchRes.data as
+        | {
+            symbol: string;
+            last_price: number | null;
+            ma_200: number | null;
+            high_52w: number | null;
+          }[]
+        | null) ?? []) {
         if (row.symbol && row.last_price != null && Number(row.last_price) > 0) {
           livePrices[row.symbol.toUpperCase()] = Number(row.last_price);
+        }
+        if (row.symbol?.toUpperCase() === "SPY") {
+          if (row.ma_200 != null) spyMa200 = Number(row.ma_200);
+          if (row.high_52w != null) spyHigh52w = Number(row.high_52w);
         }
       }
 
@@ -95,6 +108,8 @@ export default async function PlaybookPage() {
       previewMode={previewMode}
       top50={top50}
       livePrices={livePrices}
+      spyMa200={spyMa200}
+      spyHigh52w={spyHigh52w}
       initialOwnerLots={ownerLots}
       recentTransactions={recentTransactions}
       recentUrgentAlerts={recentUrgentAlerts}

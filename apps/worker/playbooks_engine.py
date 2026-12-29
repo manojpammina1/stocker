@@ -379,6 +379,62 @@ def classify_season_bucket(
 BROAD_CORE_ETFS = {"SPY", "VOO", "VTI", "QQQ", "QQQM", "VXUS", "SCHD"}
 
 
+def classify_market_regime(
+    *,
+    spy_price: float | None,
+    spy_ma_200: float | None = None,
+    spy_high_52w: float | None = None,
+) -> dict[str, Any]:
+    """Deterministic Price-Action Systemic Crash Regime detector (2008 Housing / 2020 COVID / 2022).
+
+    Price breaks the 200-day MA and drawdown thresholds BEFORE headlines admit a bear market
+    (Meb Faber Tactical Asset Allocation framework).
+    """
+    price = float(spy_price or 0.0)
+    ma200 = float(spy_ma_200) if spy_ma_200 and float(spy_ma_200) > 0 else None
+    high52 = float(spy_high_52w) if spy_high_52w and float(spy_high_52w) > 0 else None
+
+    dd_pct = round(((price - high52) / high52) * 100.0, 2) if (price > 0 and high52) else 0.0
+    below_ma200 = bool(price > 0 and ma200 and price < ma200)
+
+    if dd_pct <= -20.0:
+        return {
+            "regime": "systemic_crash",
+            "label": "SYSTEMIC CRASH / BEAR MARKET (2008-COVID ZONE)",
+            "drawdown_pct": dd_pct,
+            "below_ma200": below_ma200,
+            "action_summary": (
+                "Contrarian Wealth Zone: SPY is down >= 20% from its 52W high. NEVER panic-sell Core ETFs — "
+                "keep monthly Core buys running and deploy saved SGOV cash bunker back into VOO/quality stocks "
+                "in 3 staged tranches (-20%, -30%, -40% or when SPY reclaims its 50-MA)."
+            ),
+        }
+
+    if below_ma200 or dd_pct <= -10.0:
+        return {
+            "regime": "correction",
+            "label": "CORRECTION / EARLY WARNING (PRICE ACTION ALERT)",
+            "drawdown_pct": dd_pct,
+            "below_ma200": below_ma200,
+            "action_summary": (
+                "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. "
+                "Keep auto-buying Core ETFs cheap, PAUSE new Satellite stock buys, park 30% Satellite cash "
+                "in SGOV T-Bills or top positive-momentum hedge, and honor -15% trailing stops."
+            ),
+        }
+
+    return {
+        "regime": "bull",
+        "label": "BULL REGIME (NORMAL 70/30 PLAN)",
+        "drawdown_pct": dd_pct,
+        "below_ma200": below_ma200,
+        "action_summary": (
+            "Healthy Trend: SPY is above its 200-day MA and within 10% of 52W highs. "
+            "Run your full 70% Diversified Core + 30% Top Filtered Satellites monthly plan."
+        ),
+    }
+
+
 def compute_urgent_risk_action_signal(
     *,
     symbol: str,
@@ -444,10 +500,10 @@ def compute_urgent_risk_action_signal(
         if is_geopolitical or severity_score >= 8:
             action_label = f"HOLD CORE {clean} · HEDGE NEW CASH IN {top_hedge_sym}"
             action_note = (
-                f"Model Signal ({action_label}): Do NOT panic-sell long-term Core {clean} "
-                f"(broad indexes historically recover from geopolitical shocks and selling triggers taxes). "
-                f"If data favors hedging near-term volatility, route defensive cash or trim overheated satellites "
-                f"into {hedge_desc} or {alt_desc}."
+                f"Model Signal ({action_label}): Contrarian Check — scary geopolitical headlines often "
+                f"mark short-term retail panic bottoms (price action moves first; verify SPY vs 200-MA). "
+                f"Do NOT panic-sell long-term Core {clean}. If hedging near-term volatility, route defensive "
+                f"cash or trim overheated satellites into {hedge_desc} or {alt_desc}."
             )
         else:
             action_label = f"HOLD CORE {clean} · MONITOR HEDGE ({top_hedge_sym})"
@@ -720,16 +776,21 @@ def score_seasonal_candidate(
         playbook=playbook,
     )
 
-    # Academic Quality + 12-1 Momentum + Low-Turnover 13F Overlap composite (0-100)
+    # Automated Price-Action-First + Drawdown Guard + Low-Turnover 13F Tie-Breaker (0-100)
+    # ~85% Price Action & Durability (12-1 Mom, Trend/RSI, Consistency, Drawdown Guard) + ~15% 13F/Quality tie-breaker
     mom_val = momentum_12_1 if momentum_12_1 is not None else return_1y_pct
     mom_sub = _clamp(45.0 + mom_val * 1.1)
-    si_bonus = min(100.0, 40.0 + si_count * 25.0)
+    # Drawdown Guard: rewards calm compounders (worst 90d >= -18%) and penalizes wild -40%/-50% crashers
+    worst_90d = float(stress.get("stress_worst_90d_pct") or -20.0)
+    drawdown_guard = _clamp(100.0 + worst_90d * 1.6, 15.0, 100.0)
+    si_bonus = min(100.0, 45.0 + si_count * 20.0)
     quality_momentum_score = round(
         _clamp(
-            0.35 * consistency_sub
-            + 0.30 * mom_sub
-            + 0.25 * ((trend_sub + entry_sub) / 2.0)
-            + 0.10 * si_bonus
+            0.35 * mom_sub
+            + 0.25 * consistency_sub
+            + 0.20 * ((trend_sub + entry_sub) / 2.0)
+            + 0.12 * drawdown_guard
+            + 0.08 * si_bonus
         ),
         2,
     )

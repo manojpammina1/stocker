@@ -10,6 +10,7 @@ from typing import Any
 
 from alert_dispatcher import AlertDispatcher, classify_market_session
 from db import SupabaseWorkerDB
+from playbooks_engine import classify_market_regime
 from scoring_engine import compute_risk_reward
 
 
@@ -46,10 +47,13 @@ class PositionMonitor:
 
         tickers = await self.db.select(
             "shared_tickers",
-            params={"select": "symbol,last_price,extended_price"},
+            params={"select": "symbol,last_price,extended_price,ma_200,high_52w"},
         )
+        spy_row: dict[str, Any] | None = None
         for row in tickers:
             sym = str(row["symbol"]).upper()
+            if sym == "SPY":
+                spy_row = row
             if session in ("pre_market", "after_hours"):
                 p = row.get("extended_price") or row.get("last_price")
             else:
@@ -60,12 +64,46 @@ class PositionMonitor:
             for sym, p in price_overrides.items():
                 prices[sym.upper()] = float(p)
 
+        regime_alert = await self._check_systemic_regime(spy_row, prices.get("SPY"), session)
         sandbox_alerts = await self._check_virtual_trades(prices, session)
         lot_alerts = await self._check_portfolio_lots(prices, session)
         return {
+            "regime_alert": regime_alert,
             "sandbox_alerts": sandbox_alerts,
             "portfolio_lot_alerts": lot_alerts,
         }
+
+    async def _check_systemic_regime(
+        self,
+        spy_row: dict[str, Any] | None,
+        spy_live: float | None,
+        session: str,
+    ) -> dict[str, Any] | None:
+        """Fire a deduplicated weekly Discord alert if SPY enters Correction or 2008/COVID Crash zone."""
+        if not spy_row or not spy_live:
+            return None
+        regime = classify_market_regime(
+            spy_price=spy_live,
+            spy_ma_200=spy_row.get("ma_200"),
+            spy_high_52w=spy_row.get("high_52w"),
+        )
+        if regime["regime"] == "bull":
+            return None
+
+        week_key = datetime.now(timezone.utc).strftime("%Y-W%W")
+        return await self.alert_dispatcher.dispatch_alert(
+            dedupe_key=f"regime:{regime['regime']}:{week_key}",
+            symbol="SPY",
+            event_type=f"market_regime_{regime['regime']}",
+            trigger_source="position_monitor_price_action",
+            market_session=session,
+            title=f"MARKET REGIME ALERT [SPY]: {regime['label']}",
+            body=(
+                f"SPY live ${spy_live:.2f} (drawdown {regime['drawdown_pct']:+.1f}% from 52W high, "
+                f"below 200-MA: {regime['below_ma200']}).\n{regime['action_summary']}"
+            ),
+            details=regime,
+        )
 
     async def _check_virtual_trades(
         self,
