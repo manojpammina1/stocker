@@ -1,6 +1,7 @@
 import "./register_test_modules.mjs";
 import assert from "node:assert/strict";
 const {
+  computeLiveMacroHedgeSignal,
   computePersonalizedNextMonthPlan,
   computeSystemicMarketRegime,
   getTodayNewYorkIso,
@@ -417,6 +418,24 @@ const blankDate = parseRobinhoodCsv([
   ",PRICE,broker,Sell,100,10.005,$1000.50",
 ].join("\n"), "2026-12-29");
 assert.match(blankDate.errors.join("\n"), /Row 3.*date/i);
+
+// Finding #8 (777d4bc): Malformed instrument symbol A@MD must be rejected (never sanitized to AMD)
+const badSymbol = parseRobinhoodCsv([
+  "Activity Date,Instrument,Description,Trans Code,Quantity,Price,Amount",
+  "12/01/2026,A@MD,broker,Buy,1,100,($100.00)",
+].join("\n"), "2026-12-29");
+assert.equal(badSymbol.rows.length, 0);
+assert.match(badSymbol.errors.join("\n"), /A@MD/);
+
+// Finding #4 (777d4bc): Locked SGOV + SHV with severity-9 SPY alert must recommend CASH, never SGOV!
+const lockedMacro = computeLiveMacroHedgeSignal(
+  [],
+  [{ symbol: "SPY", headline: "Severe shock", severity_score: 9, published_at: "2026-12-30T10:00:00Z" }],
+  { reserveSymbol: "CASH", blockedSymbols: new Set(["SGOV", "SHV"]) }
+);
+assert.doesNotMatch(lockedMacro.actionTitle, /Park 30% in SGOV/i);
+assert.match(lockedMacro.actionTitle, /CASH/);
+console.log("✅ 777d4bc Audit Regressions PASSED (A@MD rejected, locked SGOV/SHV banner -> CASH)");
 
 const { execFileSync } = await import("node:child_process");
 const { fileURLToPath } = await import("node:url");

@@ -130,11 +130,11 @@ export function SandboxClient({
           : typeof snap.spy_exit_price === "number" && snap.spy_exit_price > 0
           ? snap.spy_exit_price
           : null;
-      const spyReturnPct =
+      const spyReturnPct: number | null =
         t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null && spyRefPrice > 0
           ? ((spyRefPrice - t.spy_entry_price) / t.spy_entry_price) * 100
-          : 0;
-      const alphaVsSpy = spyRefPrice && t.spy_entry_price ? returnPct - spyReturnPct : NaN;
+          : null;
+      const alphaVsSpy = spyReturnPct !== null && Number.isFinite(returnPct) ? returnPct - spyReturnPct : NaN;
 
       // Progress bar mapping: 0% = stop-loss hit, 100% = profit-target hit
       const span = t.profit_target_pct + t.stop_loss_pct;
@@ -169,7 +169,7 @@ export function SandboxClient({
   });
   const hasSpyBenchmark = spyTradesWithRef.length === myTrades.length && myTotalStake > 0;
   const mySpyWeightedPnl = myTrades.reduce(
-    (acc, t) => acc + (t.stake_amount * t.spyReturnPct) / 100,
+    (acc, t) => acc + (t.spyReturnPct !== null ? (t.stake_amount * t.spyReturnPct) / 100 : 0),
     0
   );
   const mySpyReturnPct = hasSpyBenchmark ? (mySpyWeightedPnl / myTotalStake) * 100 : null;
@@ -290,11 +290,11 @@ export function SandboxClient({
       .sort((a, b) => b.avgAlpha - a.avgAlpha);
   }, [myTrades]);
 
-  // Friend Paper Portfolio Leaderboard vs SPY
+  // Friend Paper Portfolio Leaderboard vs SPY (R14: never fabricate 0.00% SPY when benchmark ref missing!)
   const leaderboard = useMemo(() => {
     const byUser = new Map<
       string,
-      { name: string; tradesCount: number; stake: number; pnl: number; spyWeighted: number }
+      { name: string; tradesCount: number; stake: number; pnl: number; spyWeighted: number; allHaveSpyRef: boolean }
     >();
     for (const t of enriched) {
       const name = t.profiles?.display_name || t.profiles?.email || "Member";
@@ -304,18 +304,24 @@ export function SandboxClient({
         stake: 0,
         pnl: 0,
         spyWeighted: 0,
+        allHaveSpyRef: true,
       };
       cur.tradesCount += 1;
       cur.stake += t.stake_amount;
       cur.pnl += t.pnlUsd;
-      cur.spyWeighted += (t.stake_amount * t.spyReturnPct) / 100;
+      if (t.spyReturnPct === null) {
+        cur.allHaveSpyRef = false;
+      } else {
+        cur.spyWeighted += (t.stake_amount * t.spyReturnPct) / 100;
+      }
       byUser.set(t.user_id, cur);
     }
 
     return Array.from(byUser.entries())
       .map(([uid, row]) => {
         const retPct = row.stake > 0 ? (row.pnl / row.stake) * 100 : 0;
-        const spyPct = row.stake > 0 ? (row.spyWeighted / row.stake) * 100 : 0;
+        const spyPct: number | null = row.allHaveSpyRef && row.stake > 0 ? (row.spyWeighted / row.stake) * 100 : null;
+        const vsSpy: number | null = spyPct !== null && Number.isFinite(retPct) ? retPct - spyPct : null;
         return {
           userId: uid,
           name: row.name,
@@ -323,7 +329,7 @@ export function SandboxClient({
           pnl: row.pnl,
           returnPct: retPct,
           spyPct,
-          vsSpy: retPct - spyPct,
+          vsSpy,
         };
       })
       .sort((a, b) => b.returnPct - a.returnPct);
@@ -640,12 +646,18 @@ export function SandboxClient({
                     >
                       {formatPercent(row.returnPct)} ({formatCurrency(row.pnl)})
                     </td>
-                    <td className="py-3 px-3 text-sky-300">{formatPercent(row.spyPct)}</td>
+                    <td className="py-3 px-3 text-sky-300">
+                      {row.spyPct !== null ? formatPercent(row.spyPct) : "N/A"}
+                    </td>
                     <td className="py-3 pl-3">
-                      <Badge variant={row.vsSpy >= 0 ? "success" : "warning"}>
-                        <TrendingUp className="mr-1 h-3 w-3" />
-                        {formatPercent(row.vsSpy)}
-                      </Badge>
+                      {row.vsSpy !== null ? (
+                        <Badge variant={row.vsSpy >= 0 ? "success" : "warning"}>
+                          <TrendingUp className="mr-1 h-3 w-3" />
+                          {formatPercent(row.vsSpy)}
+                        </Badge>
+                      ) : (
+                        <Badge variant="secondary">N/A</Badge>
+                      )}
                     </td>
                   </tr>
                 ))}

@@ -211,7 +211,15 @@ class AlertDispatcher:
                 resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
                 return True
-        except (httpx.ReadTimeout, httpx.ReadError, httpx.WriteError, httpx.WriteTimeout) as exc:
+        except (
+            httpx.ReadTimeout,
+            httpx.ReadError,
+            httpx.WriteError,
+            httpx.WriteTimeout,
+            httpx.RemoteProtocolError,
+            httpx.ProtocolError,
+            httpx.CloseError,
+        ) as exc:
             raise RuntimeError("Uncertain provider acknowledgment. Review pending channel before retry.") from exc
         except Exception as exc:
             logger.warning("Alert HTTP delivery failed (%s): %s", redact_text(url), redact_exc(exc))

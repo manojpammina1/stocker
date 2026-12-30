@@ -503,3 +503,64 @@ async def test_trade_observation_required_on_first_frame(monkeypatch):
     await ws._consume_message(json.dumps({"type":"trade", "data":[{"s":"TEST","p":95,"t":ms-1000}]}))
     assert db.tables["shared_tickers"][0]["regular_price_updated_at"] == datetime.fromtimestamp(
         (ms-1000)/1000, timezone.utc).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_r5_boolean_quote_price_rejected_before_db_write_and_stop(monkeypatch):
+    """Finding #3 (777d4bc): Quote payload with c:true must never be stored as $1.00 or close a position."""
+    import main as worker_main
+    from market_data import MarketDataClient
+
+    class _BoolQuoteHttp:
+        async def get(self, url: str, params: dict[str, Any] | None = None, headers: dict[str, str] | None = None, timeout: float = 10.0) -> Any:
+            class _Resp:
+                def raise_for_status(self) -> None:
+                    return None
+                def json(self) -> dict[str, Any]:
+                    return {"c": True, "pc": 99.0, "h": 100.0, "l": 98.0, "t": int(time.time()) - 5}
+            return _Resp()
+
+    monkeypatch.setattr("alert_dispatcher.classify_market_session", lambda now=None: "regular")
+    md = MarketDataClient(
+        WorkerSettings(finnhub_api_key="fh_test"),
+        rate_limiter=SlidingWindowRateLimiter(),
+        http_client=_BoolQuoteHttp(),  # type: ignore[arg-type]
+    )
+    assert await md.fetch_quote("AMD") == {}
+
+    db = _AuditFakeDB()
+    db.tables["shared_tickers"] = [{"symbol": "AMD", "status": "active", "last_price": 99.0, "prev_close": 100.0}]
+
+    class _BoolQuoteMD:
+        async def fetch_quote(self, sym: str) -> dict[str, Any]:
+            return {
+                "last_price": True,
+                "prev_close": 100.0,
+                "regular_price_updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+
+    monkeypatch.setattr(worker_main, "db", db)
+    monkeypatch.setattr(worker_main, "market_data", _BoolQuoteMD())
+    monkeypatch.setattr(worker_main, "settings", WorkerSettings(finnhub_api_key="fh_test"))
+    out = await worker_main.refresh_active_quotes_job()
+    assert out["refreshed"] == 0
+    assert db.tables["shared_tickers"][0]["last_price"] == 99.0
+
+
+@pytest.mark.asyncio
+async def test_r6_remote_protocol_disconnect_preserves_pending_channel() -> None:
+    """Finding #9 (777d4bc): Disconnect before HTTP response raises uncertain acknowledgment."""
+    import httpx
+
+    class _DisconnectHttp:
+        async def post(self, url: str, **kwargs: Any) -> Any:
+            raise httpx.RemoteProtocolError("Server disconnected without sending a response.")
+
+    db = _AuditFakeDB()
+    dispatcher = AlertDispatcher(
+        WorkerSettings(discord_webhook_url="https://discord.invalid/test"),
+        db,  # type: ignore[arg-type]
+        http_client=_DisconnectHttp(),  # type: ignore[arg-type]
+    )
+    with pytest.raises(RuntimeError, match="Uncertain provider acknowledgment"):
+        await dispatcher._post_json("https://discord.invalid/test", {"content": "test"})

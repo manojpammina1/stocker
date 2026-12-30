@@ -367,8 +367,12 @@ export function PlaybookClient({
   );
 
   const macroSignal = useMemo(
-    () => computeLiveMacroHedgeSignal(top50, recentUrgentAlerts),
-    [top50, recentUrgentAlerts]
+    () =>
+      computeLiveMacroHedgeSignal(top50, recentUrgentAlerts, {
+        reserveSymbol: personalPlan.reserveSymbol,
+        blockedSymbols: blockedSatelliteSymbols,
+      }),
+    [top50, recentUrgentAlerts, personalPlan.reserveSymbol, blockedSatelliteSymbols]
   );
 
   // Dynamic Launch Checklist always synchronized with live Balanced Boost orders & reserveSymbol (L1, N4, R12)

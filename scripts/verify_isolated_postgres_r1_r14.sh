@@ -125,16 +125,16 @@ ON CONFLICT (id) DO UPDATE SET role = EXCLUDED.role, display_name = EXCLUDED.dis
 SQL
 }
 
-echo "=== [1/5] Fresh Install Test (Migrations 001 -> 015) + RLS Verification ==="
+echo "=== [1/5] Fresh Install Test (Migrations 001 -> 016) + RLS Verification ==="
 psql_test -d postgres -c "CREATE DATABASE stocker_fresh;" >/dev/null
 bootstrap_supabase_shims stocker_fresh
-apply_migrations_range stocker_fresh 1 15
+apply_migrations_range stocker_fresh 1 16
 seed_users stocker_fresh
 
 # Run official RLS verification harness against isolated DB!
 ISOLATED_TEST_DB_URL="dbname=stocker_fresh user=postgres host=${PG_SOCK} port=${PG_PORT}"
 "${PG_BIN}/psql" -X "${ISOLATED_TEST_DB_URL:?}" -v ON_ERROR_STOP=1 -f "${REPO_DIR}/supabase/tests/rls_verification.sql" >/dev/null
-echo "✅ Official supabase/tests/rls_verification.sql PASSED on isolated PostgreSQL (001->015)!"
+echo "✅ Official supabase/tests/rls_verification.sql PASSED on isolated PostgreSQL (001->016)!"
 
 echo "=== [2/5] Functional SQL Regression Tests (R1, R3, R5, R6b, R7, R8, R9, R13, 1250-tx Wash-Sale, Friend Isolation) ==="
 psql_test -d stocker_fresh <<'SQL'
@@ -391,9 +391,11 @@ SQL
 echo "✅ Fresh Install Functional SQL Tests PASSED!"
 
 psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/tests/015_regressions.sql"
-# Verify Migration 015 repeat-safety (re-applying 015 succeeds and preserves post-015 certified timestamps!)
+psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/tests/016_regressions.sql"
+# Verify Migration 015 & 016 repeat-safety (re-applying succeeds and preserves post-015 certified timestamps!)
 psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/migrations/015_ledger_and_runtime_safety.sql" >/dev/null
-psql_test -d stocker_fresh -c "DO \$\$ BEGIN IF (SELECT regular_price_updated_at FROM public.shared_tickers WHERE symbol='CAP01') IS NULL THEN RAISE EXCEPTION 'Repeat 015 wiped certified regular_price_updated_at!'; END IF; END \$\$;" >/dev/null
+psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/migrations/016_audit_777d4bc_fixes.sql" >/dev/null
+psql_test -d stocker_fresh -c "DO \$\$ BEGIN IF (SELECT regular_price_updated_at FROM public.shared_tickers WHERE symbol='CAP01') IS NULL THEN RAISE EXCEPTION 'Repeat 015/016 wiped certified regular_price_updated_at!'; END IF; END \$\$;" >/dev/null
 
 echo "=== [3/5] Populated Upgrade Path Test: 012 -> 013 -> 015 (R2 Zero-Fee Historical FIFO Repair + Dry-Run + Incomplete Flag) ==="
 psql_test -d postgres -c "CREATE DATABASE stocker_upg_012;" >/dev/null
@@ -513,8 +515,9 @@ SQL
   if (( version < 14 )); then
     apply_migrations_range "${db}" "$((version+1))" 13
     psql_test -d "${db}" -f "${REPO_DIR}/supabase/tests/preflight_before_014.sql" >/dev/null
-    apply_migrations_range "${db}" 14 15
-    # Verify legacy manual-priced reconciliation is explicitly flagged as broker_evidence_required before CSV replay!
+    apply_migrations_range "${db}" 14 16
+    # Verify legacy manual-priced reconciliation is explicitly flagged as broker_evidence_required
+    # AND fail-closed wash-sale lock blocks PRICE BEFORE CSV replay!
     psql_test -d "${db}" >/dev/null <<'SQL'
 BEGIN;
 SET LOCAL ROLE authenticated;
@@ -523,11 +526,14 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM public.dry_run_historical_fifo_audit() WHERE symbol='PRICE' AND status='broker_evidence_required') THEN
     RAISE EXCEPTION 'Expected pre-014 reconciliation to flag broker_evidence_required before CSV replay';
   END IF;
+  IF NOT EXISTS (SELECT 1 FROM public.get_active_wash_sale_locks('2026-12-31'::date) WHERE symbol='PRICE') THEN
+    RAISE EXCEPTION 'Expected unresolved broker_evidence_required to fail-closed wash-sale lock PRICE on Dec 31!';
+  END IF;
 END $$;
 COMMIT;
 SQL
   else
-    apply_migrations_range "${db}" 15 15
+    apply_migrations_range "${db}" 15 16
   fi
   psql_test -d "${db}" -v rows="${rows}" >/dev/null <<'SQL'
 BEGIN;
@@ -551,6 +557,43 @@ COMMIT;
 SQL
   echo "✅ Populated Upgrade ${version} -> 015 PASSED!"
 done
+
+# Finding #5 (777d4bc): Pre-014 manual 2@$10 ($0 fee) -> CSV $21 ($1 fee) -> upgrade 014..016 -> CSV replay -> manual replay = no-op!
+psql_test -d postgres -c "CREATE DATABASE stocker_upg_fee_replay;" >/dev/null
+bootstrap_supabase_shims stocker_upg_fee_replay
+apply_migrations_range stocker_upg_fee_replay 1 13
+seed_users stocker_upg_fee_replay
+fee_rows="$("${NODE_CMD}" --import "${REPO_DIR}/scripts/register_test_modules.mjs" --input-type=module - "${REPO_DIR}" <<'JS'
+const { parseRobinhoodCsv } = await import(process.argv[2] + "/apps/web/src/lib/robinhood-sync.ts");
+const { rows, errors } = parseRobinhoodCsv("Activity Date,Instrument,Description,Trans Code,Quantity,Price,Amount\n12/01/2026,FEE013,broker,Buy,2,10.00,($21.00)", "2026-12-29");
+if (errors.length || rows.length !== 1) throw Error(JSON.stringify(errors));
+console.log(JSON.stringify(rows));
+JS
+)"
+psql_test -d stocker_upg_fee_replay -v rows="${fee_rows}" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.record_confirmed_fills('[{"externalRef":"manual:fee013","symbol":"FEE013","purchaseDate":"2026-12-01","shares":2,"price":10,"fees":0}]');
+SELECT public.import_robinhood_csv(:'rows'::jsonb);
+COMMIT;
+SQL
+apply_migrations_range stocker_upg_fee_replay 14 16
+psql_test -d stocker_upg_fee_replay -v rows="${fee_rows}" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.import_robinhood_csv(:'rows'::jsonb);
+SELECT public.record_confirmed_fills('[{"externalRef":"manual:fee013","symbol":"FEE013","purchaseDate":"2026-12-01","shares":2,"price":10,"fees":0}]');
+DO $$ BEGIN
+  IF (SELECT total_amount FROM public.transactions WHERE symbol='FEE013' AND action='buy') IS DISTINCT FROM 21.00 OR
+     (SELECT acquisition_fees FROM public.portfolio_lots WHERE symbol='FEE013') IS DISTINCT FROM 1.00 THEN
+    RAISE EXCEPTION 'Finding #5 FAILED: did not preserve reconciled $21 cost / $1 fee after manual replay';
+  END IF;
+END $$;
+COMMIT;
+SQL
+echo "✅ Finding #5 (013 -> 016 Fee Reconciliation + Manual Replay) PASSED!"
 
 echo "=== [5/5] True Concurrent Multi-Session PostgreSQL Locking Test (2 Parallel psql Sessions at Slot 50) ==="
 psql_test -d stocker_fresh -c "DELETE FROM public.shared_tickers;" >/dev/null

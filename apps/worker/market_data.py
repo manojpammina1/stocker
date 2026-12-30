@@ -107,12 +107,25 @@ class MarketDataClient:
         observation = datetime.fromtimestamp(stamp, timezone.utc)
         if classify_market_session(observation) != "regular":
             return {}
+
+        def _valid_px(val: Any) -> float | None:
+            if val is None or isinstance(val, bool):
+                return None
+            try:
+                px = float(val)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            return px if (px == px and px not in (float("inf"), float("-inf")) and px > 0) else None
+
+        last_price = _valid_px(data.get("c"))
+        if last_price is None:
+            return {}
         return {
             "regular_price_updated_at": observation.isoformat(),
-            "last_price": data.get("c"),
-            "prev_close": data.get("pc"),
-            "high": data.get("h"),
-            "low": data.get("l"),
+            "last_price": last_price,
+            "prev_close": _valid_px(data.get("pc")),
+            "high": _valid_px(data.get("h")),
+            "low": _valid_px(data.get("l")),
         }
 
     async def fetch_company_news(self, symbol: str, days_back: int = 3) -> list[dict[str, Any]]:

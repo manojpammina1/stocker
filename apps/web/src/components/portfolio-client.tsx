@@ -98,6 +98,7 @@ export function PortfolioClient({
   const [refreshingLedger, setRefreshingLedger] = useState(false);
   const [liveSpyStale, setLiveSpyStale] = useState(spyQuoteStale);
   const [livePrices, setLivePrices] = useState<Record<string, number>>(initialLivePrices);
+  const [archivedSymbols, setArchivedSymbols] = useState<Set<string>>(() => new Set());
   const [monthlyCash, setMonthlyCash] = useState<string>("500");
 
   // R3: Monotonic request sequence prevents stale async SQL responses from overwriting newer portfolio data!
@@ -208,6 +209,14 @@ export function PortfolioClient({
             const px = Number(row.last_price);
             const nextPrices = { ...livePricesRef.current };
             const fresh = isFreshRegularObservation(row.regular_price_updated_at);
+            if (String(row.status || "").toLowerCase() === "archived") {
+              setArchivedSymbols((prev) => {
+                if (prev.has(sym)) return prev;
+                const next = new Set(prev);
+                next.add(sym);
+                return next;
+              });
+            }
             if (sym === "SPY") setLiveSpyStale(!fresh);
             if (fresh && row.status === "active" && Number.isFinite(px) && px > 0) nextPrices[sym] = px;
             else delete nextPrices[sym];
@@ -375,8 +384,9 @@ export function PortfolioClient({
     ]);
     // R4c: ALWAYS run the shared Satellite allocator (even when top50 is empty!) so Portfolio,
     // Quick View, and Strategy produce 100% identical Core / Satellite / Reserve splits!
+    const activeTop50 = top50.filter((p) => !archivedSymbols.has((p.symbol || "").toUpperCase()));
     const satSelection = selectPersonalizedSatellites({
-      top50,
+      top50: activeTop50,
       count: 2,
       satelliteUsd: plan.recommendedSatUsd,
       blockedSymbols: blocked,
@@ -408,6 +418,7 @@ export function PortfolioClient({
   }, [
     openLots,
     top50,
+    archivedSymbols,
     recentTransactions,
     sqlWashSaleLocks,
     livePrices,

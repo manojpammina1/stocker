@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+import math
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -85,9 +86,17 @@ async def refresh_active_quotes_job() -> dict[str, int]:
         sym = str(row["symbol"]).upper()
         try:
             quote = await market_data.fetch_quote(sym)
-            last_price = quote.get("last_price")
-            prev_close = quote.get("prev_close") or row.get("prev_close")
-            if quote.get("regular_price_updated_at") and last_price is not None and float(last_price) > 0:
+            raw_last = quote.get("last_price")
+            raw_prev = quote.get("prev_close") if quote.get("prev_close") is not None else row.get("prev_close")
+            if raw_last is None or isinstance(raw_last, bool):
+                continue
+            last_price = float(raw_last)
+            prev_close: float | None = None
+            if raw_prev is not None and not isinstance(raw_prev, bool):
+                pc = float(raw_prev)
+                if math.isfinite(pc) and pc > 0:
+                    prev_close = pc
+            if quote.get("regular_price_updated_at") and math.isfinite(last_price) and last_price > 0:
                 now_iso = datetime.now(timezone.utc).isoformat()
                 # R5: Update regular_price_updated_at ONLY; NEVER refresh extended_price_updated_at!
                 updated = await db.update(
@@ -95,8 +104,8 @@ async def refresh_active_quotes_job() -> dict[str, int]:
                     {"symbol": f"eq.{sym}", "status": "eq.active",
                      "or": f"(regular_price_updated_at.is.null,regular_price_updated_at.lt.{quote['regular_price_updated_at']})"},
                     {
-                        "last_price": round(float(last_price), 4),
-                        "prev_close": round(float(prev_close), 4) if prev_close else None,
+                        "last_price": round(last_price, 4),
+                        "prev_close": round(prev_close, 4) if prev_close is not None else None,
                         "regular_price_updated_at": quote["regular_price_updated_at"],
                         "updated_at": now_iso,
                     },

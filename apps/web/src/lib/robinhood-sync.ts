@@ -388,12 +388,9 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
     }
 
     const rawDate = cols[idx.date] || "";
-    // Normalize share-class slash notation (e.g. BRK/B -> BRK-B) instead of dropping separator
-    const symbol = (cols[idx.instrument] || "")
-      .trim()
-      .toUpperCase()
-      .replace(/\//g, "-")
-      .replace(/[^A-Z0-9.-]/g, "");
+    const rawInstrument = (cols[idx.instrument] || "").trim().toUpperCase();
+    // Normalize share-class slash notation (e.g. BRK/B -> BRK-B) and strictly reject malformed symbols (e.g. A@MD)
+    const symbol = rawInstrument.replace(/\//g, "-");
     const transCode = (cols[idx.transCode] || "").trim().toUpperCase();
     const description = (idx.description >= 0 ? cols[idx.description] || "" : "")
       .replace(/\s+/g, " ")
@@ -401,6 +398,11 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
 
     if (CASH_TRANSFER_CODES.has(transCode)) {
       skippedCount++;
+      continue;
+    }
+
+    if (symbol && (symbol === "CASH" || !/^[A-Z0-9][A-Z0-9.-]*$/.test(symbol))) {
+      errors.push(`Row ${i + 1}: Invalid instrument symbol "${rawInstrument}".`);
       continue;
     }
 
@@ -1399,11 +1401,16 @@ export interface MacroRotationSignal {
 /** Deterministic Macro & Crisis Rotation Signal (Gold, Silver, U.S. Treasuries, Defense). */
 export function computeLiveMacroHedgeSignal(
   top50: SeasonalTop50Pick[],
-  recentUrgentAlerts: { symbol: string; headline: string; severity_score: number; published_at: string }[]
+  recentUrgentAlerts: { symbol: string; headline: string; severity_score: number; published_at: string }[],
+  options?: { reserveSymbol?: string; blockedSymbols?: Set<string> }
 ): MacroRotationSignal {
   const hedgeSet = new Set<string>(CRISIS_HEDGE_SYMBOLS);
+  const blocked = options?.blockedSymbols ?? new Set<string>();
+  const reserveSym = (options?.reserveSymbol || "SGOV").toUpperCase();
   const rawHedges = top50.filter(
-    (p) => hedgeSet.has(p.symbol.toUpperCase()) || p.season_bucket === "crisis_hedge"
+    (p) =>
+      (hedgeSet.has(p.symbol.toUpperCase()) || p.season_bucket === "crisis_hedge") &&
+      !blocked.has(p.symbol.toUpperCase())
   );
 
   const hedges: MacroHedgeRow[] = rawHedges
@@ -1439,12 +1446,15 @@ export function computeLiveMacroHedgeSignal(
     });
 
   const topHedge = hedges[0] ?? null;
+  const fallbackSymbol = topHedge?.symbol || (reserveSym === "CASH" ? "CASH" : reserveSym);
   const latestAlert = recentUrgentAlerts[0] ?? null;
   const hasActiveUrgentAlert = Boolean(latestAlert && latestAlert.severity_score >= 7);
 
   const topLabel = topHedge
     ? `${topHedge.symbol} (12–1 Mom ${topHedge.mom121 >= 0 ? "+" : ""}${topHedge.mom121.toFixed(1)}%, RSI ${topHedge.rsi14.toFixed(0)})`
-    : "SGOV (0–3M T-Bills)";
+    : fallbackSymbol === "CASH"
+    ? "CASH (SGOV & SHV wash-sale locked)"
+    : `${fallbackSymbol} (0–3M T-Bills)`;
 
   if (hasActiveUrgentAlert && latestAlert) {
     const isBroad = CORE_ETF_SET.has(latestAlert.symbol.toUpperCase());
@@ -1454,7 +1464,7 @@ export function computeLiveMacroHedgeSignal(
         alertHeadline: latestAlert.headline,
         alertSymbol: latestAlert.symbol.toUpperCase(),
         alertSeverity: latestAlert.severity_score,
-        actionTitle: `HOLD Core ETFs · Pause New Satellites · Park 30% in ${topHedge?.symbol || "SGOV"}`,
+        actionTitle: `HOLD Core ETFs · Pause New Satellites · Park 30% in ${fallbackSymbol}`,
         actionDetail: `Active ${latestAlert.severity_score}/10 macro risk on ${latestAlert.symbol}. Never panic-sell long-term Core ETFs, but route new 30% Satellite cash into ${topLabel} until volatility stabilizes.`,
         topHedge,
         hedges,
@@ -1465,7 +1475,7 @@ export function computeLiveMacroHedgeSignal(
       alertHeadline: latestAlert.headline,
       alertSymbol: latestAlert.symbol.toUpperCase(),
       alertSeverity: latestAlert.severity_score,
-      actionTitle: `REVIEW ${latestAlert.symbol} · Top Defensive Hedge: ${topHedge?.symbol || "SGOV"}`,
+      actionTitle: `REVIEW ${latestAlert.symbol} · Top Defensive Hedge: ${fallbackSymbol}`,
       actionDetail: `Urgent ${latestAlert.severity_score}/10 risk on ${latestAlert.symbol}. Verify if the business moat is broken before adding or holding; top defensive hedge right now is ${topLabel}.`,
       topHedge,
       hedges,
