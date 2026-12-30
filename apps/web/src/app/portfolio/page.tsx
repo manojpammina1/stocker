@@ -1,9 +1,10 @@
+import { isFreshRegularObservation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 import { requireOwnerProfile } from "@/lib/supabase/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import { PREVIEW_PORTFOLIO_LOTS, PREVIEW_TICKERS } from "@/lib/sample-data";
 import type { PortfolioLot, SeasonalTop50Pick } from "@/lib/types";
 import type { SqlWashSaleLock, TransactionRecord } from "@/lib/robinhood-sync";
-import { PortfolioClient, type SqlPortfolioSummaryRow } from "@/components/portfolio-client";
+import { PortfolioClient } from "@/components/portfolio-client";
 
 export const dynamic = "force-dynamic";
 
@@ -18,7 +19,7 @@ export default async function PortfolioPage() {
   const livePrices: Record<string, number> = {};
   let spyMa200: number | null = previewMode ? 680.0 : null;
   let spyHigh52w: number | null = previewMode ? 750.0 : null;
-  let spyQuoteStale = false;
+  let spyQuoteStale = !previewMode;
   let washSaleUnavailable = false;
   let summaryUnavailable = false;
   let ledgerLoadError: string | null = null;
@@ -37,7 +38,7 @@ export default async function PortfolioPage() {
           .from("portfolio_lots")
           .select("*")
           .order("purchase_date", { ascending: false }),
-        supabase.from("shared_tickers").select("symbol, status, last_price, ma_200, high_52w, updated_at"),
+        supabase.from("shared_tickers").select("symbol, status, last_price, ma_200, high_52w, regular_price_updated_at"),
         supabase
           .from("seasonal_top50_picks")
           .select("*")
@@ -72,7 +73,7 @@ export default async function PortfolioPage() {
               last_price: number | null;
               ma_200: number | null;
               high_52w: number | null;
-              updated_at?: string | null;
+              regular_price_updated_at?: string | null;
             }[]
           | null) ?? [];
       const archivedSymbols = new Set(
@@ -87,27 +88,25 @@ export default async function PortfolioPage() {
 
       for (const row of top50) {
         const sym = row.symbol?.toUpperCase();
-        if (sym && !archivedSymbols.has(sym) && row.last_price != null && Number(row.last_price) > 0) {
+        if (sym && isFreshRegularObservation(row.updated_at) && !archivedSymbols.has(sym) && row.last_price != null && Number(row.last_price) > 0) {
           livePrices[sym] = Number(row.last_price);
         }
       }
       for (const row of watchRows) {
         const sym = row.symbol?.toUpperCase();
         if (!sym || String(row.status || "").toLowerCase() !== "active") continue;
-        if (row.last_price != null && Number(row.last_price) > 0) {
+        if (isFreshRegularObservation(row.regular_price_updated_at) && Number(row.last_price) > 0) {
           livePrices[sym] = Number(row.last_price);
+        } else {
+          delete livePrices[sym];
         }
         if (sym === "SPY") {
           if (row.ma_200 != null) spyMa200 = Number(row.ma_200);
           if (row.high_52w != null) spyHigh52w = Number(row.high_52w);
-          if (row.updated_at) {
-            const ageMs = Date.now() - Date.parse(row.updated_at);
-            if (Number.isNaN(ageMs) || ageMs > 5 * 24 * 60 * 60 * 1000) {
-              spyQuoteStale = true;
-            }
-          }
+          spyQuoteStale = !isFreshRegularObservation(row.regular_price_updated_at) || !(Number(row.last_price) > 0);
         }
       }
+      top50 = top50.map(pick => ({...pick, last_price: livePrices[pick.symbol.toUpperCase()] ?? null}));
       for (const archSym of archivedSymbols) {
         delete livePrices[archSym];
       }

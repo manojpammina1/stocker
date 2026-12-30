@@ -120,25 +120,18 @@ async def test_r6a_outbox_claim_fails_closed_on_db_outage_and_concurrent_dispatc
                     return {"claimed": False, "reason": "already_sent", "channels_delivered": {"discord": True}}
                 if st == "sending":
                     return {"claimed": False, "reason": "in_flight", "channels_delivered": {}}
+                self.tables["alert_outbox"].append({"dedupe_key": key, "attempts": 1, "status": "claimed"})
                 self.claimed_keys[key] = "sending"
-                return {"claimed": True, "reason": "new_claim", "channels_delivered": {}, "attempts": 0}
+                return {"claimed": True, "reason": "new_claim", "channels_delivered": {}, "attempts": 1}
             return []
 
-        async def insert(
-            self,
-            table: str,
-            rows: dict[str, Any] | list[dict[str, Any]],
-            *,
-            upsert: bool = False,
-            on_conflict: str | None = None,
-        ) -> list[dict[str, Any]]:
-            if table == "alert_outbox" and self.persist_fail:
+        async def update(self, table, match, payload):
+            if payload.get("status") == "sent" and self.persist_fail:
                 raise RuntimeError("Transient DB timeout on outbox persist")
-            res = await super().insert(table, rows, upsert=upsert, on_conflict=on_conflict)
-            if table == "alert_outbox":
-                row = rows if isinstance(rows, dict) else rows[0]
-                self.claimed_keys[str(row["dedupe_key"])] = str(row.get("status") or "sent")
-            return res
+            rows = await super().update(table, match, payload)
+            if table == "alert_outbox" and rows and payload.get("status"):
+                self.claimed_keys[rows[0]["dedupe_key"]] = payload["status"]
+            return rows
 
     class _CountingHttp:
         def __init__(self) -> None:
@@ -318,7 +311,7 @@ async def test_r9_hydration_enforces_50_ticker_cap_and_requires_reservation(monk
 
     class _StubMarketData:
         async def fetch_quote(self, symbol: str) -> dict[str, Any]:
-            return {"last_price": 120.0, "prev_close": 118.0}
+            return {"last_price": 120.0, "prev_close": 118.0, "regular_price_updated_at": datetime.now(timezone.utc).isoformat()}
 
         async def fetch_historical_closes(self, symbol: str, outputsize: int = 1260) -> list[dict[str, Any]]:
             return []
@@ -469,3 +462,44 @@ async def test_r11_ready_endpoint_validates_dependencies_session_feed_and_sha(
     ok_open = await worker_main.ready(expected_sha="abc123def")
     assert ok_open["status"] == "ready"
     assert ok_open["checks"]["rate_limiter_ok"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [None, '[true]', '["2"]', '[NaN]', '[1e999]'])
+async def test_rate_state_loss_blocks_restart_and_recovers_after_full_window(tmp_path, monkeypatch, invalid):
+    clock = [1_800_000_000.0]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    path = tmp_path / "limit.json"
+    limiter = SlidingWindowRateLimiter(state_file=path)
+    for _ in range(60):
+        await limiter.acquire()
+    if invalid is None:
+        path.unlink()
+    else:
+        path.write_text(invalid)
+    restarted = SlidingWindowRateLimiter(state_file=path)
+    with pytest.raises(RateLimitPersistenceError):
+        await restarted.acquire()
+    assert not restarted.check_health()[0]
+    clock[0] += 61
+    assert restarted.check_health()[0]
+    await restarted.acquire()
+    assert restarted.recent_call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_trade_observation_required_on_first_frame(monkeypatch):
+    import json
+    db = _AuditFakeDB()
+    settings = WorkerSettings()
+    ws = FinnhubWebSocketClient(settings, db, AlertDispatcher(settings, db))
+    db.tables["shared_tickers"] = [{"symbol": "TEST", "status": "active", "last_price": 99}]
+    monkeypatch.setattr("finnhub_ws.classify_market_session", lambda now=None: "regular")
+    ms = int(time.time() * 1000)
+    for stamp in [None, ms // 1000, ms + 60_000, ms - 8 * 3600_000, str(ms), True]:
+        await ws._consume_message(json.dumps({"type":"trade", "data":[{"s":"TEST","p":50,"t":stamp}]}))
+    assert not ws._last_write_ts
+    assert db.tables["shared_tickers"][0]["last_price"] == 99
+    await ws._consume_message(json.dumps({"type":"trade", "data":[{"s":"TEST","p":95,"t":ms-1000}]}))
+    assert db.tables["shared_tickers"][0]["regular_price_updated_at"] == datetime.fromtimestamp(
+        (ms-1000)/1000, timezone.utc).isoformat()

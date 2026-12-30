@@ -1,3 +1,4 @@
+import { isFreshRegularObservation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 import { requireAuthenticatedProfile } from "@/lib/supabase/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import type { PortfolioLot, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
@@ -12,6 +13,7 @@ export default async function StrategyPage() {
 
   let top50: SeasonalTop50Pick[] = [];
   let holdings: SuperInvestorHolding[] = [];
+  let summary: SqlPortfolioSummaryRow[] = [];
   let ownerLots: PortfolioLot[] = [];
   let recentTransactions: TransactionRecord[] = [];
   let sqlWashSaleLocks: SqlWashSaleLock[] = [];
@@ -22,7 +24,7 @@ export default async function StrategyPage() {
   let spyPrice = previewMode ? 740.23 : 0;
   let spyMa200: number | null = previewMode ? 680.0 : null;
   let spyHigh52w: number | null = previewMode ? 750.0 : null;
-  let spyQuoteStale = false;
+  let spyQuoteStale = !previewMode;
   let washSaleUnavailable = false;
   let ledgerLoadError: string | null = null;
 
@@ -42,7 +44,7 @@ export default async function StrategyPage() {
           .limit(150),
         supabase
           .from("shared_tickers")
-          .select("symbol,status,last_price,ma_200,high_52w,updated_at"),
+          .select("symbol,status,last_price,ma_200,high_52w,regular_price_updated_at"),
       ]);
 
       top50 = (top50Res.data as SeasonalTop50Pick[] | null) ?? [];
@@ -55,7 +57,7 @@ export default async function StrategyPage() {
               last_price: number | null;
               ma_200: number | null;
               high_52w: number | null;
-              updated_at?: string | null;
+              regular_price_updated_at?: string | null;
             }[]
           | null) ?? [];
       const archivedSymbols = new Set(
@@ -72,28 +74,26 @@ export default async function StrategyPage() {
 
       for (const p of top50) {
         const sym = p.symbol?.toUpperCase();
-        if (sym && !archivedSymbols.has(sym) && p.last_price != null && Number(p.last_price) > 0) {
+        if (sym && isFreshRegularObservation(p.updated_at) && !archivedSymbols.has(sym) && p.last_price != null && Number(p.last_price) > 0) {
           corePrices[sym] = Number(p.last_price);
         }
       }
       for (const r of activeWatchRows) {
         const sym = r.symbol?.toUpperCase();
         if (!sym) continue;
-        if (r.last_price != null && Number(r.last_price) > 0) {
+        if (isFreshRegularObservation(r.regular_price_updated_at) && Number(r.last_price) > 0) {
           corePrices[sym] = Number(r.last_price);
+        } else {
+          delete corePrices[sym];
         }
         if (sym === "SPY") {
           if (r.last_price != null && Number(r.last_price) > 0) spyPrice = Number(r.last_price);
           if (r.ma_200 != null) spyMa200 = Number(r.ma_200);
           if (r.high_52w != null) spyHigh52w = Number(r.high_52w);
-          if (r.updated_at) {
-            const ageMs = Date.now() - Date.parse(r.updated_at);
-            if (Number.isNaN(ageMs) || ageMs > 5 * 24 * 60 * 60 * 1000) {
-              spyQuoteStale = true;
-            }
-          }
+          spyQuoteStale = !isFreshRegularObservation(r.regular_price_updated_at) || !(Number(r.last_price) > 0);
         }
       }
+      top50 = top50.map(pick => ({...pick, last_price: corePrices[pick.symbol.toUpperCase()] ?? null}));
       for (const archSym of archivedSymbols) {
         delete corePrices[archSym];
       }
@@ -102,7 +102,7 @@ export default async function StrategyPage() {
       // distinguish empty success from failed RPC!
       if (isOwner) {
         const fortyFiveDaysAgo = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
-        const [lotsRes, txRes, washRes] = await Promise.all([
+        const [lotsRes, txRes, washRes, sumRes] = await Promise.all([
           supabase
             .from("portfolio_lots")
             .select("*")
@@ -115,11 +115,13 @@ export default async function StrategyPage() {
             .gte("executed_at", fortyFiveDaysAgo)
             .order("executed_at", { ascending: false }),
           supabase.rpc("get_active_wash_sale_locks"),
+          supabase.rpc("get_owner_portfolio_summary", { p_live_prices: corePrices }),
         ]);
-        if (lotsRes.error || txRes.error || washRes.error) {
+        summary = sumRes.data ?? [];
+        if (sumRes.error || lotsRes.error || txRes.error || washRes.error) {
           washSaleUnavailable = Boolean(washRes.error || txRes.error);
           ledgerLoadError =
-            washRes.error?.message ||
+            sumRes.error?.message || washRes.error?.message ||
             lotsRes.error?.message ||
             txRes.error?.message ||
             "Could not load authoritative owner holdings or wash-sale locks.";
@@ -152,7 +154,8 @@ export default async function StrategyPage() {
         recentTransactions={recentTransactions}
         sqlWashSaleLocks={sqlWashSaleLocks}
         washSaleUnavailable={washSaleUnavailable}
-        ledgerLoadError={ledgerLoadError}
+        sqlSummary={summary}
+      ledgerLoadError={ledgerLoadError}
         top50={top50}
         holdings={holdings}
         corePrices={corePrices}

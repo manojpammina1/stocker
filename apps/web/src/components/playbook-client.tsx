@@ -1,4 +1,5 @@
 "use client";
+import { incompleteValuation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -47,6 +48,7 @@ import {
 import { formatCurrency, formatPercent } from "@/lib/utils";
 
 interface PlaybookClientProps {
+  sqlSummary?: SqlPortfolioSummaryRow[];
   userId: string;
   isOwner: boolean;
   previewMode: boolean;
@@ -174,6 +176,7 @@ export function PlaybookClient({
   spyHigh52w,
   spyQuoteStale = false,
   initialOwnerLots,
+  sqlSummary: initialSummary = [],
   recentTransactions: initialTransactions,
   sqlWashSaleLocks: initialWashLocks = [],
   washSaleUnavailable: initialWashUnavailable = false,
@@ -185,6 +188,7 @@ export function PlaybookClient({
   const [viewTab, setViewTab] = useState<"everyday" | "playbook">("everyday");
   const [phase, setPhase] = useState<"jan_apr" | "may_ramp">("jan_apr");
   const [checked, setChecked] = useState<Record<string, boolean>>({});
+  const [sqlSummary, setSummary] = useState(initialSummary);
   const [ownerLots, setOwnerLots] = useState<PortfolioLot[]>(initialOwnerLots);
   const [recentTransactions, setRecentTransactions] =
     useState<TransactionRecord[]>(initialTransactions);
@@ -236,9 +240,10 @@ export function PlaybookClient({
     const supabase = createBrowserSupabaseClient();
     if (!supabase) return;
     setRetryingLedger(true);
+    setLedgerLoadError("Refreshing ledger.");
     try {
       const fortyFiveDaysAgo = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
-      const [lotsRes, txRes, washRes] = await Promise.all([
+      const [lotsRes, txRes, washRes, sumRes] = await Promise.all([
         supabase
           .from("portfolio_lots")
           .select("*")
@@ -251,8 +256,9 @@ export function PlaybookClient({
           .gte("executed_at", fortyFiveDaysAgo)
           .order("executed_at", { ascending: false }),
         supabase.rpc("get_active_wash_sale_locks"),
+        supabase.rpc("get_owner_portfolio_summary", { p_live_prices: livePrices }),
       ]);
-      if (lotsRes.error || txRes.error || washRes.error) {
+      if (sumRes.error || lotsRes.error || txRes.error || washRes.error) {
         setWashSaleUnavailable(Boolean(washRes.error || txRes.error));
         setLedgerLoadError(
           washRes.error?.message ||
@@ -262,18 +268,21 @@ export function PlaybookClient({
         );
         return;
       }
+      setSummary(sumRes.data ?? []);
       setOwnerLots((lotsRes.data as PortfolioLot[] | null) ?? []);
       setRecentTransactions((txRes.data as TransactionRecord[] | null) ?? []);
       setSqlWashSaleLocks((washRes.data as SqlWashSaleLock[] | null) ?? []);
       setWashSaleUnavailable(false);
       setLedgerLoadError(null);
+    } catch {
+      setLedgerLoadError("Could not refresh ledger.");
     } finally {
       setRetryingLedger(false);
     }
   }
 
   const ordersPausedForSafety = Boolean(
-    isOwner && !previewMode && (washSaleUnavailable || ledgerLoadError)
+    isOwner && !previewMode && (washSaleUnavailable || ledgerLoadError || incompleteValuation(ownerLots, livePrices, sqlSummary, todayEt))
   );
   const monthlyBudget = phase === "jan_apr" ? 500 : 1000;
   // H5: Consistent Top 2 Concentrated Balanced Boost policy across $500 and $1,000
@@ -293,6 +302,7 @@ export function PlaybookClient({
   const personalPlan = useMemo(
     () =>
       computePersonalizedNextMonthPlan({
+        sqlSummary,
         openLots: isOwner ? ownerLots : [],
         recentTransactions: isOwner ? recentTransactions : [],
         sqlWashSaleLocks: isOwner ? sqlWashSaleLocks : [],
@@ -303,6 +313,7 @@ export function PlaybookClient({
       }),
     [
       isOwner,
+      sqlSummary,
       ownerLots,
       recentTransactions,
       sqlWashSaleLocks,
@@ -380,7 +391,7 @@ export function PlaybookClient({
         ? satelliteOrders.map((s) => `${s.symbol} ($${s.usd})`).join(" · ")
         : `Paused into ${reserveDest} ($${unallocatedReserveUsd})`;
 
-    return ROBINHOOD_CHECKLIST.map((item) => {
+    return ROBINHOOD_CHECKLIST.filter(item => !ordersPausedForSafety || item.id === "rh_log_stocker").map((item) => {
       if (item.id === "rh_month1_core") {
         return {
           ...item,
@@ -430,6 +441,7 @@ export function PlaybookClient({
       return item;
     });
   }, [
+    ordersPausedForSafety,
     personalPlan.coreOrders,
     personalPlan.lockedCoreReserveUsd,
     personalPlan.reserveSymbol,
@@ -449,7 +461,7 @@ export function PlaybookClient({
       satelliteOrders.length > 0
         ? satelliteOrders.map((s) => `$${s.usd} ${s.symbol}`).join(" / ")
         : `Satellites paused ($${unallocatedReserveUsd} -> ${personalPlan.reserveSymbol})`;
-    return KEY_DATES_2027.map((item) =>
+    return KEY_DATES_2027.filter(item => !ordersPausedForSafety || item.badge !== "LAUNCH").map((item) =>
       item.badge === "LAUNCH"
         ? {
             ...item,
@@ -459,6 +471,7 @@ export function PlaybookClient({
         : item
     );
   }, [
+    ordersPausedForSafety,
     personalPlan.coreOrders,
     personalPlan.lockedCoreReserveUsd,
     personalPlan.reserveSymbol,
@@ -533,8 +546,8 @@ export function PlaybookClient({
     // R4d: When automated orders are paused, still allow manual entry of an independently verified fill!
     if (rows.length === 0) {
       rows.push({
-        symbol: "VOO",
-        sleeve: "core",
+        symbol: "",
+        sleeve: "satellite",
         shares: "",
         price: "",
         fees: "0.00",
@@ -577,7 +590,7 @@ export function PlaybookClient({
       const rawPrice = Number(r.price);
       const rawFees = Number(r.fees || 0);
       if (
-        !sym ||
+        !/^[A-Z][A-Z0-9.-]*$/.test(sym) || sym === "CASH" ||
         !Number.isFinite(rawShares) ||
         rawShares <= 0 ||
         !Number.isFinite(rawPrice) ||
@@ -804,7 +817,7 @@ export function PlaybookClient({
                       <Lock className="mr-1 h-3 w-3" />
                       MY ROBINHOOD (OWNER ONLY)
                     </Badge>
-                    {personalPlan.hasHoldings || personalPlan.reserveValue > 0 ? (
+                    {ordersPausedForSafety ? <span>Portfolio valuation unavailable.</span> : personalPlan.hasHoldings || personalPlan.reserveValue > 0 ? (
                       <span className="text-xs text-slate-200">
                         Invested <strong>{formatCurrency(personalPlan.totalValue)}</strong> (
                         <span
@@ -955,7 +968,7 @@ export function PlaybookClient({
                 )}
 
                 {/* R12: Optional one-time $1,625 initial cash reserve (separate from recurring monthly overflow; honors SGOV -> SHV -> CASH!) */}
-                <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3">
+                {!ordersPausedForSafety && <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       {personalPlan.reserveSymbol === "CASH" ? (
@@ -988,7 +1001,7 @@ export function PlaybookClient({
                         : "Quote unavailable"}
                     </div>
                   </div>
-                </div>
+                </div>}
               </CardContent>
             </Card>
 
@@ -1355,7 +1368,7 @@ export function PlaybookClient({
                 <li>• <strong>Hold Compounders on Normal Dips:</strong> Do NOT auto-sell a healthy stock on routine -15%/-20% pullbacks (10Y test proved mechanical stops cut off 10x winners).</li>
                 <li>• <strong>Sell Trigger 1 — Broken Thesis:</strong> Exit a Satellite ONLY if Discord flags <strong>URGENT RISK (&ge; 7/10)</strong> (fraud, SEC probe, broken moat).</li>
                 <li>• <strong>Sell Trigger 2 — Oversized Trim:</strong> Any 1 stock &gt; 15% of account → trim excess into Core <em>after 366 days</em>.</li>
-                <li>• <strong>Correction (`SPY &lt; 200-MA`) / Crash (`&le; -20%`):</strong> Pause new Satellite buys into SGOV; deploy SGOV into VOO/QQQM during crashes.</li>
+                <li>• <strong>Correction (`SPY &lt; 200-MA`) / Crash (`&le; -20%`):</strong> Pause new Satellite buys. Check current reserve routing before moving cash.</li>
               </ul>
             </div>
           </div>
@@ -1381,16 +1394,16 @@ export function PlaybookClient({
                 </p>
               </div>
               <div className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1">
-                <div className="font-bold text-sky-300">2. Park Extra Cash in SGOV &ldquo;Dip Sniper&rdquo;</div>
+                <div className="font-bold text-sky-300">2. Park Extra Cash in the Verified Reserve &ldquo;Dip Sniper&rdquo;</div>
                 <p className="text-slate-300 leading-relaxed">
-                  Put any <em>extra</em> spare cash/bonuses into <strong>SGOV</strong> (0–3M T-Bills
+                  Put any <em>extra</em> spare cash/bonuses in <strong>{ordersPausedForSafety ? "brokerage cash" : personalPlan.reserveSymbol}</strong> (0–3M T-Bills
                   earning ~4–5% yield) so it earns interest while waiting for a true sale.
                 </p>
               </div>
               <div className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1">
                 <div className="font-bold text-amber-300">3. Only Pull the Trigger on Real Dips</div>
                 <p className="text-slate-300 leading-relaxed">
-                  Ignore tiny -1% to -2% noise. Deploy SGOV dip cash mid-month ONLY if Core drops{" "}
+                  Ignore tiny -1% to -2% noise. Deploy available reserve cash mid-month ONLY if Core drops{" "}
                   <strong>≥ -5%</strong> (RSI &lt; 38) OR a healthy Satellite pulls back{" "}
                   <strong>-5% to -8%</strong> to its 50-MA while still above its 200-MA (no fraud alert).
                 </p>
@@ -1501,7 +1514,7 @@ export function PlaybookClient({
               <div className="max-h-72 overflow-y-auto space-y-2">
                 {draftFills.map((row, idx) => (
                   <div
-                    key={`${row.symbol}-${idx}`}
+                    key={idx}
                     className="grid grid-cols-12 items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/60 p-2 text-xs"
                   >
                     <label className="col-span-3 flex items-center gap-2 font-bold text-slate-100">
@@ -1516,7 +1529,9 @@ export function PlaybookClient({
                           )
                         }
                       />
-                      {row.symbol}
+                      {ordersPausedForSafety ? <Input aria-label="Executed symbol" value={row.symbol}
+                        onChange={e => setDraftFills(prev => prev.map((item, i) =>
+                          i === idx ? { ...item, symbol: e.target.value.toUpperCase() } : item))} /> : row.symbol}
                       <span className="text-[10px] font-normal text-slate-400">({row.sleeve})</span>
                     </label>
                     <div className="col-span-3">

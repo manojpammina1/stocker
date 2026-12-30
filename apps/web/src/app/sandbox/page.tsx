@@ -11,8 +11,8 @@ export default async function SandboxPage() {
 
   let trades: VirtualTrade[] = [];
   const prices: Record<string, number> = {};
-  let spyLivePrice = 740.23;
-  let qqqLivePrice = 610.0;
+  let spyLivePrice: number | null = null;
+  let qqqLivePrice: number | null = null;
   let qqqReturn1yPct: number | null = null;
   let spyReturn1yPct: number | null = null;
 

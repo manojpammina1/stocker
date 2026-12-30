@@ -87,20 +87,21 @@ async def refresh_active_quotes_job() -> dict[str, int]:
             quote = await market_data.fetch_quote(sym)
             last_price = quote.get("last_price")
             prev_close = quote.get("prev_close") or row.get("prev_close")
-            if last_price is not None and float(last_price) > 0:
+            if quote.get("regular_price_updated_at") and last_price is not None and float(last_price) > 0:
                 now_iso = datetime.now(timezone.utc).isoformat()
                 # R5: Update regular_price_updated_at ONLY; NEVER refresh extended_price_updated_at!
-                await db.update(
+                updated = await db.update(
                     "shared_tickers",
-                    {"symbol": f"eq.{sym}"},
+                    {"symbol": f"eq.{sym}", "status": "eq.active",
+                     "or": f"(regular_price_updated_at.is.null,regular_price_updated_at.lt.{quote['regular_price_updated_at']})"},
                     {
                         "last_price": round(float(last_price), 4),
                         "prev_close": round(float(prev_close), 4) if prev_close else None,
-                        "regular_price_updated_at": now_iso,
+                        "regular_price_updated_at": quote["regular_price_updated_at"],
                         "updated_at": now_iso,
                     },
                 )
-                refreshed += 1
+                refreshed += bool(updated)
         except Exception as exc:
             logger.warning("Quote refresh failed for %s: %s", sym, redact_exc(exc))
     return {"refreshed": refreshed}
@@ -334,7 +335,7 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
         "beginner_card": beginner_card,
         "traffic_lights": traffic_lights,
         "fundamentals": fundamentals,
-        "regular_price_updated_at": now_iso if (last_price is not None and float(last_price) > 0) else None,
+        "regular_price_updated_at": quote.get("regular_price_updated_at"),
         "updated_at": now_iso,
     }
 
@@ -353,7 +354,7 @@ async def hydrate_ticker_background(symbol: str, company_name: str | None = None
     existing_match = next((r for r in cur_rows if str(r.get("symbol") or "").upper() == clean), None)
     if existing_match and str(existing_match.get("status") or "").lower() == "archived":
         return {"symbol": clean, "status": "archived", "skipped_archived": True}
-    if existing_match is None:
+    if existing_match is None or existing_match.get("status") not in ("active", "hydrating"):
         active_syms = [
             str(r["symbol"]).upper()
             for r in cur_rows
@@ -387,7 +388,11 @@ async def ready(expected_sha: str | None = None) -> dict[str, Any]:
     rl_ok, rl_reason = market_data.finnhub_limiter.check_health()
     session = classify_market_session()
     git_sha = os.getenv("STOCKER_GIT_SHA", "unknown")
-    sha_ok = True if not expected_sha else (git_sha == expected_sha)
+    sha_ok = bool(git_sha and git_sha != "unknown" and (not expected_sha or git_sha == expected_sha))
+
+    image_sha = os.getenv("STOCKER_IMAGE_SHA")
+    if image_sha is not None:
+        sha_ok = sha_ok and image_sha == git_sha
 
     # Market feed health appropriate to the trading session:
     # - Closed market (weekends/holidays/overnight): WS feed not required to be actively streaming.
@@ -400,7 +405,7 @@ async def ready(expected_sha: str | None = None) -> dict[str, Any]:
         "finnhub_configured": bool(settings.finnhub_api_key),
         "scheduler_running": bool(scheduler.running),
         "db_ok": False,
-        "rate_limiter_ok": rl_ok,
+        "rate_limiter_ok": rl_ok and rl_reason != "in_memory_mode",
         "market_feed_ok": market_feed_ok,
         "git_sha_ok": sha_ok,
     }

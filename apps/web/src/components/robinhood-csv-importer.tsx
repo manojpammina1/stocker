@@ -17,7 +17,7 @@ interface RobinhoodCsvImporterProps {
   userId: string;
   previewMode: boolean;
   existingLots: PortfolioLot[];
-  onImported: (newLots: PortfolioLot[]) => void;
+  onImported: (newLots?: PortfolioLot[]) => void;
 }
 
 export function RobinhoodCsvImporter({
@@ -120,27 +120,8 @@ export function RobinhoodCsvImporter({
       setReviewWarnings([]);
       if (fileInputRef.current) fileInputRef.current.value = "";
 
-      try {
-        const { data: updatedLots, error: reloadErr } = await supabase
-          .from("portfolio_lots")
-          .select("*")
-          .order("purchase_date", { ascending: false });
-
-        if (reloadErr) {
-          setStatusMsg(
-            `${summaryText} (Note: automatic table refresh failed — reload the page to view updated lots.)`
-          );
-        } else {
-          if (updatedLots) {
-            onImported(updatedLots as PortfolioLot[]);
-          }
-          setStatusMsg(summaryText);
-        }
-      } catch {
-        setStatusMsg(
-          `${summaryText} (Note: automatic table refresh threw a network error — reload the page to view updated lots.)`
-        );
-      }
+      setStatusMsg(summaryText);
+      onImported();
     } catch (err) {
       setErrorMsg(
         `Import rolled back (zero partial changes saved): ${

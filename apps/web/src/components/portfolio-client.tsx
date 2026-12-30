@@ -38,23 +38,8 @@ import {
 } from "@/components/ui/dialog";
 import { RobinhoodCsvImporter } from "@/components/robinhood-csv-importer";
 
-export interface SqlPortfolioSummaryRow {
-  lot_id: string;
-  symbol: string;
-  sleeve: string;
-  shares: number;
-  entry_price: number;
-  acquisition_fees: number;
-  live_price: number | null;
-  cost_basis: number;
-  market_value: number | null;
-  pnl_usd: number | null;
-  pnl_pct: number | null;
-  days_held: number;
-  days_remaining: number;
-  is_long_term: boolean;
-  eligible_date: string;
-}
+import { isFreshRegularObservation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
+
 
 interface PortfolioClientProps {
   profile: Profile;
@@ -111,11 +96,13 @@ export function PortfolioClient({
   const [summaryUnavailable, setSummaryUnavailable] = useState<boolean>(initialSummaryUnavailable);
   const [ledgerLoadError, setLedgerLoadError] = useState<string | null>(initialLedgerError);
   const [refreshingLedger, setRefreshingLedger] = useState(false);
+  const [liveSpyStale, setLiveSpyStale] = useState(spyQuoteStale);
   const [livePrices, setLivePrices] = useState<Record<string, number>>(initialLivePrices);
   const [monthlyCash, setMonthlyCash] = useState<string>("500");
 
   // R3: Monotonic request sequence prevents stale async SQL responses from overwriting newer portfolio data!
-  const refreshVersionRef = useRef(0);
+  const ledgerVersion = useRef(0);
+  const quoteVersion = useRef(0);
   const livePricesRef = useRef<Record<string, number>>(initialLivePrices);
   useEffect(() => {
     livePricesRef.current = livePrices;
@@ -126,12 +113,13 @@ export function PortfolioClient({
       if (previewMode) return;
       const supabase = createBrowserSupabaseClient();
       if (!supabase) return;
-      const reqId = ++refreshVersionRef.current;
+      const reqId = ++quoteVersion.current;
       const pricePayload = pricesOverride ?? livePricesRef.current;
-      const { data, error } = await supabase.rpc("get_owner_portfolio_summary", {
+      setSummaryUnavailable(true);
+      const { data, error } = await Promise.resolve(supabase.rpc("get_owner_portfolio_summary", {
         p_live_prices: pricePayload,
-      });
-      if (reqId !== refreshVersionRef.current) return; // Stale response discarded!
+      })).catch(() => ({data: null, error: {message: "Summary request failed"}}));
+      if (reqId !== quoteVersion.current) return; // Stale response discarded!
       if (error) {
         setSummaryUnavailable(true);
         setLedgerLoadError((prev) => prev || `Authoritative P&L refresh failed: ${error.message}`);
@@ -148,8 +136,10 @@ export function PortfolioClient({
     async (pricesOverride?: Record<string, number>) => {
       if (previewMode) return;
       const supabase = createBrowserSupabaseClient();
+      setLedgerLoadError("Refreshing committed ledger.");
       if (!supabase) return;
-      const reqId = ++refreshVersionRef.current;
+      const summaryId = ++quoteVersion.current;
+      const reqId = ++ledgerVersion.current;
       setRefreshingLedger(true);
       try {
         const fortyFiveDaysAgo = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000).toISOString();
@@ -168,7 +158,7 @@ export function PortfolioClient({
           supabase.rpc("get_active_wash_sale_locks"),
           supabase.rpc("get_owner_portfolio_summary", { p_live_prices: pricePayload }),
         ]);
-        if (reqId !== refreshVersionRef.current) return; // Stale response discarded!
+        if (reqId !== ledgerVersion.current) return; // Stale response discarded!
         if (lotsRes.error || txRes.error || washRes.error || sumRes.error) {
           setWashSaleUnavailable(Boolean(washRes.error || txRes.error));
           setSummaryUnavailable(Boolean(sumRes.error));
@@ -184,12 +174,16 @@ export function PortfolioClient({
         setLots((lotsRes.data as PortfolioLot[] | null) ?? []);
         setRecentTransactions((txRes.data as TransactionRecord[] | null) ?? []);
         setSqlWashSaleLocks((washRes.data as SqlWashSaleLock[] | null) ?? []);
-        setSqlPortfolioSummary((sumRes.data as SqlPortfolioSummaryRow[] | null) ?? []);
+        if (summaryId === quoteVersion.current) {
+          setSqlPortfolioSummary((sumRes.data as SqlPortfolioSummaryRow[] | null) ?? []);
+          setSummaryUnavailable(false);
+        }
         setWashSaleUnavailable(false);
-        setSummaryUnavailable(false);
         setLedgerLoadError(null);
+      } catch {
+        if (reqId === ledgerVersion.current) setLedgerLoadError("Ledger refresh failed.");
       } finally {
-        if (reqId === refreshVersionRef.current) {
+        if (reqId === ledgerVersion.current) {
           setRefreshingLedger(false);
         }
       }
@@ -208,11 +202,15 @@ export function PortfolioClient({
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "shared_tickers" },
         (payload) => {
-          const row = payload.new as { symbol?: string; status?: string; last_price?: number | null };
-          if (row.symbol && row.status === "active" && row.last_price != null && Number(row.last_price) > 0) {
+          const row = payload.new as { symbol?: string; status?: string; last_price?: number | null; regular_price_updated_at?: string };
+          if (row.symbol) {
             const sym = row.symbol.toUpperCase();
             const px = Number(row.last_price);
-            const nextPrices = { ...livePricesRef.current, [sym]: px };
+            const nextPrices = { ...livePricesRef.current };
+            const fresh = isFreshRegularObservation(row.regular_price_updated_at);
+            if (sym === "SPY") setLiveSpyStale(!fresh);
+            if (fresh && row.status === "active" && Number.isFinite(px) && px > 0) nextPrices[sym] = px;
+            else delete nextPrices[sym];
             livePricesRef.current = nextPrices;
             setLivePrices(nextPrices);
             // R3: Re-query authoritative PostgreSQL summary so live P&L preserves prorated acquisition fees!
@@ -274,58 +272,32 @@ export function PortfolioClient({
       const live: number | null =
         Number.isFinite(rawLive) && rawLive > 0
           ? rawLive
-          : sqlRow && sqlRow.live_price !== null && Number(sqlRow.live_price) > 0
-          ? Number(sqlRow.live_price)
           : null;
 
       const useSqlExact = Boolean(
         sqlRow &&
           Number(sqlRow.shares) === Number(lot.shares) &&
+          Number(sqlRow.entry_price) === Number(lot.entry_price) &&
+          Number(sqlRow.acquisition_fees) === Number(lot.acquisition_fees ?? 0) &&
           ((live === null && sqlRow.live_price === null) ||
             (live !== null &&
               sqlRow.live_price !== null &&
               Math.abs(live - Number(sqlRow.live_price)) < 0.0001))
       );
 
-      // Exact prorated acquisition-fee basis formula matching SQL get_owner_portfolio_summary!
-      const origShares = Math.max(Number(lot.shares), Number(lot.original_shares ?? lot.shares));
-      const acqFees = Math.max(0, Number(lot.acquisition_fees ?? 0));
-      const proratedFee = origShares > 0 ? acqFees * (Number(lot.shares) / origShares) : 0;
-      const fallbackCostBasis = Number(
-        (Number(lot.shares) * Number(lot.entry_price) + proratedFee).toFixed(2)
-      );
+      const costBasis = useSqlExact ? Number(sqlRow!.cost_basis) : NaN;
+      const marketValue = useSqlExact ? sqlRow!.market_value : null;
+      const pnlUsd = useSqlExact ? sqlRow!.pnl_usd : null;
+      const pnlPct = useSqlExact ? sqlRow!.pnl_pct : null;
 
-      const costBasis = useSqlExact ? Number(sqlRow!.cost_basis) : fallbackCostBasis;
-      const marketValue: number | null = useSqlExact
-        ? sqlRow!.market_value !== null
-          ? Number(sqlRow!.market_value)
-          : null
-        : live !== null
-        ? Number((Number(lot.shares) * live).toFixed(2))
-        : null;
-      const pnlUsd: number | null = useSqlExact
-        ? sqlRow!.pnl_usd !== null
-          ? Number(sqlRow!.pnl_usd)
-          : null
-        : marketValue !== null
-        ? Number((marketValue - costBasis).toFixed(2))
-        : null;
-      const pnlPct: number | null = useSqlExact
-        ? sqlRow!.pnl_pct !== null
-          ? Number(sqlRow!.pnl_pct)
-          : null
-        : pnlUsd !== null && costBasis > 0
-        ? Number(((pnlUsd / costBasis) * 100).toFixed(2))
-        : null;
-
-      const tax = sqlRow
+      const tax = useSqlExact && sqlRow
         ? {
             daysHeld: Number(sqlRow.days_held),
             daysRemaining: Number(sqlRow.days_remaining),
             isLongTerm: Boolean(sqlRow.is_long_term),
             eligibleDate: String(sqlRow.eligible_date),
           }
-        : computeTaxTimerDays(lot.purchase_date, todayEt);
+        : null;
 
       const effectiveSleeve = classifySleeve(lot.symbol, lot.sleeve);
       if (marketValue === null) {
@@ -345,7 +317,8 @@ export function PortfolioClient({
     const totalValue = coreValue + satValue;
     const corePct = totalValue > 0 ? (coreValue / totalValue) * 100 : 0;
     const satPct = totalValue > 0 ? (satValue / totalValue) * 100 : 0;
-    const totalPnl = totalValue - pricedCost;
+    const totalPnl = rows.filter(row => classifySleeve(row.symbol, row.sleeve) !== "reserve")
+      .reduce((sum, row) => sum + Number(row.pnlUsd ?? NaN), 0);
     const totalPnlPct = pricedCost > 0 ? (totalPnl / pricedCost) * 100 : 0;
 
     return {
@@ -366,7 +339,7 @@ export function PortfolioClient({
   // H5, R4b, R4c, R4d: Unified Balanced Boost Monthly Cash Allocator — ALWAYS calls selectPersonalizedSatellites
   // (including empty top50!) and fails closed when wash-sale / ledger RPC data is unavailable!
   const deposit = Math.max(0, Math.round(Number(monthlyCash) || 0));
-  const allocatorPaused = Boolean(!previewMode && (washSaleUnavailable || ledgerLoadError));
+  const allocatorPaused = Boolean(!previewMode && (washSaleUnavailable || ledgerLoadError || refreshingLedger || summaryUnavailable || metrics.missingQuoteCount > 0));
   const allocator = useMemo(() => {
     if (deposit <= 0 || allocatorPaused) {
       return {
@@ -383,10 +356,11 @@ export function PortfolioClient({
       spyPrice: livePrices.SPY || 0,
       spyMa200,
       spyHigh52w,
-      spyQuoteStale,
+      spyQuoteStale: liveSpyStale,
     });
     const plan = computePersonalizedNextMonthPlan({
       openLots,
+      sqlSummary: sqlPortfolioSummary,
       recentTransactions,
       sqlWashSaleLocks,
       livePrices,
@@ -439,9 +413,10 @@ export function PortfolioClient({
     livePrices,
     spyMa200,
     spyHigh52w,
-    spyQuoteStale,
+    liveSpyStale,
     todayEt,
     allocatorPaused,
+    sqlPortfolioSummary,
     metrics.totalValue,
     metrics.coreValue,
     metrics.corePct,
@@ -573,7 +548,7 @@ export function PortfolioClient({
           <CardHeader className="pb-2">
             <CardDescription>Total Portfolio Value (Base {formatCurrency(STARTING_CAPITAL, 0)})</CardDescription>
             <CardTitle className="text-2xl">
-              {summaryUnavailable ? "Unavailable" : formatCurrency(metrics.totalValue)}
+              {summaryUnavailable || metrics.missingQuoteCount > 0 ? "Unavailable" : formatCurrency(metrics.totalValue)}
             </CardTitle>
             {metrics.missingQuoteCount > 0 && (
               <p className="text-[11px] text-amber-300">
@@ -588,7 +563,7 @@ export function PortfolioClient({
             <CardTitle
               className={`text-2xl ${metrics.totalPnl >= 0 ? "text-emerald-400" : "text-rose-400"}`}
             >
-              {summaryUnavailable
+              {summaryUnavailable || metrics.missingQuoteCount > 0
                 ? "Unavailable"
                 : `${formatCurrency(metrics.totalPnl)} (${formatPercent(metrics.totalPnlPct)})`}
             </CardTitle>
@@ -598,7 +573,7 @@ export function PortfolioClient({
           <CardHeader className="pb-2">
             <CardDescription>Core Sleeve (Target 70%)</CardDescription>
             <CardTitle className="text-2xl text-emerald-300">
-              {metrics.corePct.toFixed(1)}%
+              {metrics.missingQuoteCount ? "Unavailable" : `${metrics.corePct.toFixed(1)}%`}
             </CardTitle>
           </CardHeader>
         </Card>
@@ -606,7 +581,7 @@ export function PortfolioClient({
           <CardHeader className="pb-2">
             <CardDescription>Satellite Sleeve (Target 30%)</CardDescription>
             <CardTitle className="text-2xl text-sky-300">
-              {metrics.satPct.toFixed(1)}%
+              {metrics.missingQuoteCount ? "Unavailable" : `${metrics.satPct.toFixed(1)}%`}
             </CardTitle>
           </CardHeader>
         </Card>
@@ -618,7 +593,7 @@ export function PortfolioClient({
         previewMode={previewMode}
         existingLots={lots}
         onImported={(updatedLots) => {
-          setLots(updatedLots);
+          if (updatedLots) setLots(updatedLots);
           // R3 & R4d: Refresh SQL summary, recent sales, and wash-sale locks together after CSV commit!
           void refreshFullLedgerState();
         }}
@@ -646,17 +621,17 @@ export function PortfolioClient({
               <div
                 className="bg-emerald-500 transition-all"
                 style={{ width: `${Math.min(100, metrics.corePct)}%` }}
-                title={`Core: ${metrics.corePct.toFixed(1)}%`}
+                title={`Core: ${metrics.missingQuoteCount ? "Unavailable" : `${metrics.corePct.toFixed(1)}%`}`}
               />
               <div
                 className="bg-sky-500 transition-all"
                 style={{ width: `${Math.min(100, metrics.satPct)}%` }}
-                title={`Satellite: ${metrics.satPct.toFixed(1)}%`}
+                title={`Satellite: ${metrics.missingQuoteCount ? "Unavailable" : `${metrics.satPct.toFixed(1)}%`}`}
               />
             </div>
             <div className="flex justify-between text-xs text-slate-300">
-              <span>Core: {formatCurrency(metrics.coreValue)} ({metrics.corePct.toFixed(1)}%)</span>
-              <span>Satellite: {formatCurrency(metrics.satValue)} ({metrics.satPct.toFixed(1)}%)</span>
+              <span>Core: {metrics.missingQuoteCount ? "Unavailable" : formatCurrency(metrics.coreValue)} ({metrics.missingQuoteCount ? "Unavailable" : `${metrics.corePct.toFixed(1)}%`})</span>
+              <span>Satellite: {metrics.missingQuoteCount ? "Unavailable" : formatCurrency(metrics.satValue)} ({metrics.missingQuoteCount ? "Unavailable" : `${metrics.satPct.toFixed(1)}%`})</span>
             </div>
 
             <div className="pt-2">
@@ -943,7 +918,7 @@ export function PortfolioClient({
                           : "Unavailable"}
                       </td>
                       <td className="py-3 pl-3">
-                        {row.tax.isLongTerm ? (
+                        {!row.tax ? "Unavailable" : row.tax.isLongTerm ? (
                           <Badge variant="success">Long-Term Qualified ({row.tax.daysHeld}d)</Badge>
                         ) : (
                           <Badge variant="warning" className="gap-1">

@@ -14,8 +14,8 @@ interface SandboxClientProps {
   profile: Profile;
   initialTrades: VirtualTrade[];
   initialPrices: Record<string, number>;
-  spyLivePrice: number;
-  qqqLivePrice: number;
+  spyLivePrice: number | null;
+  qqqLivePrice: number | null;
   spyReturn1yPct: number | null;
   qqqReturn1yPct: number | null;
   previewMode: boolean;
@@ -25,8 +25,8 @@ export function SandboxClient({
   profile,
   initialTrades,
   initialPrices,
-  spyLivePrice,
-  qqqLivePrice,
+  spyLivePrice: initialSpy,
+
   spyReturn1yPct,
   qqqReturn1yPct,
   previewMode,
@@ -34,6 +34,7 @@ export function SandboxClient({
   const [trades, setTrades] = useState<VirtualTrade[]>(initialTrades);
   const [prices, setPrices] = useState<Record<string, number>>(initialPrices);
 
+  const spyLivePrice = prices.SPY ?? initialSpy;
   useEffect(() => {
     if (previewMode) return;
     const supabase = createBrowserSupabaseClient();
@@ -45,9 +46,9 @@ export function SandboxClient({
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "shared_tickers" },
         (payload) => {
-          const row = payload.new as { symbol?: string; last_price?: number | null };
-          if (row.symbol && row.last_price != null) {
-            setPrices((prev) => ({ ...prev, [row.symbol!]: Number(row.last_price) }));
+          const row = payload.new as { symbol?: string; status?: string; last_price?: number | null };
+          if (row.symbol) {
+            setPrices((prev) => ({ ...prev, [row.symbol!]: row.status === "active" && Number(row.last_price) > 0 ? Number(row.last_price) : NaN }));
           }
         }
       )
@@ -63,7 +64,11 @@ export function SandboxClient({
   async function closeTradeManually(trade: VirtualTrade) {
     setCloseError(null);
     const prevTrade = trade;
-    const exitPrice = prices[trade.symbol] ?? trade.entry_price;
+    const exitPrice = prices[trade.symbol];
+    if (!(exitPrice > 0)) {
+      setCloseError("A current quote is required to close this trade.");
+      return;
+    }
     const nowIso = new Date().toISOString();
     const updatedSnap = {
       ...(trade.factor_snapshot || {}),
@@ -114,7 +119,7 @@ export function SandboxClient({
 
   const enriched = useMemo(() => {
     return trades.map((t) => {
-      const current = t.status === "open" ? (prices[t.symbol] ?? t.entry_price) : (t.exit_price ?? t.entry_price);
+      const current = t.status === "open" ? (prices[t.symbol] ?? NaN) : (t.exit_price ?? NaN);
       const returnPct = ((current - t.entry_price) / t.entry_price) * 100;
       const pnlUsd = (t.stake_amount * returnPct) / 100;
       // M12: Closed trades freeze SPY benchmark at recorded spy_exit_price instead of mutating with live SPY!
@@ -126,10 +131,10 @@ export function SandboxClient({
           ? snap.spy_exit_price
           : null;
       const spyReturnPct =
-        t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null
+        t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null && spyRefPrice > 0
           ? ((spyRefPrice - t.spy_entry_price) / t.spy_entry_price) * 100
           : 0;
-      const alphaVsSpy = returnPct - spyReturnPct;
+      const alphaVsSpy = spyRefPrice && t.spy_entry_price ? returnPct - spyReturnPct : NaN;
 
       // Progress bar mapping: 0% = stop-loss hit, 100% = profit-target hit
       const span = t.profit_target_pct + t.stop_loss_pct;
@@ -160,20 +165,21 @@ export function SandboxClient({
         : typeof snap.spy_exit_price === "number" && snap.spy_exit_price > 0
         ? snap.spy_exit_price
         : null;
-    return Boolean(t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null);
+    return Boolean(t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null && spyRefPrice > 0);
   });
-  const hasSpyBenchmark = spyTradesWithRef.length > 0 && myTotalStake > 0;
+  const hasSpyBenchmark = spyTradesWithRef.length === myTrades.length && myTotalStake > 0;
   const mySpyWeightedPnl = myTrades.reduce(
     (acc, t) => acc + (t.stake_amount * t.spyReturnPct) / 100,
     0
   );
   const mySpyReturnPct = hasSpyBenchmark ? (mySpyWeightedPnl / myTotalStake) * 100 : null;
-  const myAlphaVsSpy = mySpyReturnPct !== null ? myReturnPct - mySpyReturnPct : null;
+  const myAlphaVsSpy = Number.isFinite(myReturnPct) && mySpyReturnPct !== null ? myReturnPct - mySpyReturnPct : null;
   // R14: Distinguish genuinely flat QQQ return (0.00%) from untracked/missing QQQ benchmark (null -> N/A)!
   const qqqTrade = myTrades.find((t) => t.symbol.toUpperCase() === "QQQ");
-  const myQqqReturnPct: number | null = qqqTrade ? qqqTrade.returnPct : null;
+  const myQqqReturnPct: number | null = qqqTrade && Number.isFinite(qqqTrade.returnPct) ? qqqTrade.returnPct : null;
   const myAlphaVsQqq: number | null =
-    myQqqReturnPct !== null && myTotalStake > 0 ? myReturnPct - myQqqReturnPct : null;
+    myQqqReturnPct !== null && Number.isFinite(myReturnPct) && myTotalStake > 0 &&
+    myTrades.every(t => t.opened_at === qqqTrade?.opened_at && t.closed_at === qqqTrade?.closed_at) ? myReturnPct - myQqqReturnPct : null;
 
   // Scientific 90-Day Prediction vs Actual & Factor Validation Scorecard
   const tradesWithPredictions = myTrades.filter(

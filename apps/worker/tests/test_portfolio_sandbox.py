@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,7 @@ WORKER_DIR = Path(__file__).resolve().parents[1]
 if str(WORKER_DIR) not in sys.path:
     sys.path.insert(0, str(WORKER_DIR))
 
+from rate_limiter import SlidingWindowRateLimiter
 from alert_dispatcher import AlertDispatcher  # noqa: E402
 from config import WorkerSettings  # noqa: E402
 from position_monitor import PositionMonitor  # noqa: E402
@@ -27,8 +28,8 @@ class FakeDB:
     def __init__(self) -> None:
         self.tables: dict[str, list[dict[str, Any]]] = {
             "shared_tickers": [
-                {"symbol": "MSFT", "last_price": 465.0, "extended_price": 465.0},
-                {"symbol": "NVDA", "last_price": 90.0, "extended_price": 90.0},
+                {"symbol": "MSFT", "regular_price_updated_at": datetime.now(timezone.utc).isoformat(), "last_price": 465.0, "extended_price": 465.0},
+                {"symbol": "NVDA", "regular_price_updated_at": datetime.now(timezone.utc).isoformat(), "last_price": 90.0, "extended_price": 90.0},
             ],
             "virtual_trades": [
                 {
@@ -149,8 +150,8 @@ async def test_position_monitor_skips_when_market_closed() -> None:
 async def test_dip_sniper_fires_only_above_200ma() -> None:
     db = FakeDB()
     db.tables["shared_tickers"] = [
-        {"symbol": "VOO", "last_price": 650.0, "ma_50": 690.0, "ma_200": 620.0, "rsi_14": 36.0},
-        {"symbol": "FALLING", "last_price": 80.0, "ma_50": 95.0, "ma_200": 100.0, "rsi_14": 29.0},
+        {"symbol": "VOO", "regular_price_updated_at": datetime.now(timezone.utc).isoformat(), "last_price": 650.0, "ma_50": 690.0, "ma_200": 620.0, "rsi_14": 36.0},
+        {"symbol": "FALLING", "regular_price_updated_at": datetime.now(timezone.utc).isoformat(), "last_price": 80.0, "ma_50": 95.0, "ma_200": 100.0, "rsi_14": 29.0},
     ]
     db.tables["virtual_trades"] = []
     db.tables["portfolio_lots"] = []
@@ -180,8 +181,8 @@ async def test_dip_sniper_fires_only_above_200ma() -> None:
 async def test_dip_sniper_skips_archived_tickers_and_premarket() -> None:
     db = FakeDB()
     db.tables["shared_tickers"] = [
-        {"symbol": "MSFT", "status": "archived", "last_price": 466.0, "ma_50": 500.0, "ma_200": 450.0, "rsi_14": 34.0},
-        {"symbol": "VOO", "status": "active", "last_price": 650.0, "ma_50": 690.0, "ma_200": 620.0, "rsi_14": 36.0},
+        {"symbol": "MSFT", "status": "archived", "regular_price_updated_at": datetime.now(timezone.utc).isoformat(), "last_price": 466.0, "ma_50": 500.0, "ma_200": 450.0, "rsi_14": 34.0},
+        {"symbol": "VOO", "status": "active", "regular_price_updated_at": datetime.now(timezone.utc).isoformat(), "last_price": 650.0, "ma_50": 690.0, "ma_200": 620.0, "rsi_14": 36.0},
     ]
     db.tables["virtual_trades"] = []
     db.tables["portfolio_lots"] = []
@@ -231,6 +232,7 @@ async def test_fetch_fundamentals_and_peers_populates_fcf_and_sector_pe() -> Non
 
     client = MarketDataClient(
         WorkerSettings(finnhub_api_key="fh_test", fmp_api_key="fmp_test"),
+        rate_limiter=SlidingWindowRateLimiter(),
         http_client=StubHttp(),  # type: ignore[arg-type]
     )
     data = await client.fetch_fundamentals_and_peers("MSFT")

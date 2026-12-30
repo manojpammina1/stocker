@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -44,7 +44,7 @@ class MarketDataClient:
             max_calls=FINNHUB_MAX_REST_CALLS_PER_MIN,
             period_seconds=60.0,
             state_file=state_file,
-            require_persistence=bool(state_file),
+            require_persistence=bool(settings.finnhub_api_key),
         )
         self.twelve_data_limiter = SlidingWindowRateLimiter(max_calls=7, period_seconds=62.0)
         self._spy_bars_cache: tuple[float, list[dict[str, Any]]] | None = None
@@ -99,7 +99,16 @@ class MarketDataClient:
         data = await self._finnhub_get("/quote", {"symbol": symbol.upper()})
         if not isinstance(data, dict):
             return {}
+        from alert_dispatcher import classify_market_session
+
+        stamp = data.get("t")
+        if type(stamp) is not int or not 0 <= time.time() - stamp <= 5 * 86400:
+            return {}
+        observation = datetime.fromtimestamp(stamp, timezone.utc)
+        if classify_market_session(observation) != "regular":
+            return {}
         return {
+            "regular_price_updated_at": observation.isoformat(),
             "last_price": data.get("c"),
             "prev_close": data.get("pc"),
             "high": data.get("h"),

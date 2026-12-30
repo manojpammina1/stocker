@@ -1,6 +1,43 @@
 import type { PortfolioLot, SeasonalTop50Pick } from "@/lib/types";
 import { computeTaxTimerDays } from "@/lib/utils";
 
+export interface SqlPortfolioSummaryRow {
+  lot_id: string;
+  symbol: string;
+  sleeve: string;
+  shares: number;
+  entry_price: number;
+  acquisition_fees: number;
+  live_price: number | null;
+  cost_basis: number;
+  market_value: number | null;
+  pnl_usd: number | null;
+  pnl_pct: number | null;
+  days_held: number;
+  days_remaining: number;
+  is_long_term: boolean;
+  eligible_date: string;
+}
+
+export function isFreshRegularObservation(stamp: string | null | undefined, now = Date.now()): boolean {
+  const age = now - Date.parse(stamp ?? "");
+  return age >= 0 && age <= 5 * 86400000;
+}
+
+export function incompleteValuation(lots: PortfolioLot[], prices: Record<string, number>,
+  summary: SqlPortfolioSummaryRow[], today: string): boolean {
+  const byId = new Map(summary.map(row => [row.lot_id, row]));
+  return lots.some(lot => {
+    if (lot.status === "closed" || lot.shares <= 0 || lot.purchase_date > today) return false;
+    const price = prices[lot.symbol.toUpperCase()];
+    const row = byId.get(lot.id);
+    return !(Number.isFinite(price) && price > 0 && row && row.market_value != null &&
+      Number(row.live_price) === price && Number(row.shares) === Number(lot.shares) &&
+      Number(row.entry_price) === Number(lot.entry_price) &&
+      Number(row.acquisition_fees) === Number(lot.acquisition_fees ?? 0));
+  });
+}
+
 export const CORE_ETF_SET = new Set(["VOO", "VXUS", "SCHD", "QQQM", "SPY", "VTI", "QQQ"]);
 export const RESERVE_ETF_SET = new Set(["SGOV", "SHV", "BIL", "USFR", "TFLO"]);
 export const NON_SATELLITE_ETF_SET = new Set([
@@ -346,7 +383,7 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
   for (let i = 1; i < records.length; i++) {
     const cols = records[i];
     if (cols.length < 3) {
-      skippedCount++;
+      errors.push(`Row ${i + 1}: incomplete activity row.`);
       continue;
     }
 
@@ -397,7 +434,7 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
       if (rawDate.trim().length > 0) {
         errors.push(`Row ${i + 1} (${symbol || "unknown"}): invalid calendar date "${rawDate}".`);
       } else {
-        skippedCount++;
+        errors.push(`Row ${i + 1} (${symbol || "unknown"}): missing activity date.`);
       }
       continue;
     }
@@ -463,8 +500,11 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
         errors.push(`Row ${i + 1} (${symbol}): missing positive quantity or price.`);
         continue;
       }
-      const effectivePrice =
-        price > 0 ? price : Number((Math.abs(rawAmount) / qty).toFixed(4));
+      if (price <= 0 || !(cols[idx.amount] || "").trim()) {
+        errors.push(`Row ${i + 1} (${symbol}): missing execution price or cash amount.`);
+        continue;
+      }
+      const effectivePrice = price;
       const gross = qty * effectivePrice;
       const hasExplicitAmount = idx.amount >= 0 && (cols[idx.amount] || "").trim().length > 0;
       const absAmt = hasExplicitAmount ? Math.abs(rawAmount) : Number(gross.toFixed(2));
@@ -549,6 +589,10 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
       });
     } else {
       // Dividend: preserve signed amount & provide pre-010 legacyRef for E9 compatibility
+      if (!Number.isFinite(rawAmount) || rawAmount === 0) {
+        errors.push(`Row ${i + 1} (${symbol}): missing or zero dividend cash amount.`);
+        continue;
+      }
       const signedAmt = Number(rawAmount.toFixed(2));
       const divQty = Math.abs(qty);
       const divPx = Math.abs(price);
@@ -702,6 +746,7 @@ export const BALANCED_BOOST_CORE_SPECS: CoreBasketSlice[] = [
  */
 export function computePersonalizedNextMonthPlan(params: {
   openLots: PortfolioLot[];
+  sqlSummary?: SqlPortfolioSummaryRow[];
   recentTransactions: TransactionRecord[];
   sqlWashSaleLocks?: SqlWashSaleLock[];
   livePrices: Record<string, number>;
@@ -721,7 +766,7 @@ export function computePersonalizedNextMonthPlan(params: {
     asOfDateStr,
   } = params;
   // Exact deposit conservation: never inflate $1/$20/$49 deposits up to $50!
-  const safeBudget = Math.max(0, Math.round(Number.isFinite(monthlyBudget) ? monthlyBudget : 0));
+  let safeBudget = Math.max(0, Math.round(Number.isFinite(monthlyBudget) ? monthlyBudget : 0));
 
   let coreValue = 0;
   let satValue = 0;
@@ -736,21 +781,19 @@ export function computePersonalizedNextMonthPlan(params: {
   const todayUtc = Date.UTC(ty, tm - 1, td);
   const todayIso = todayEt;
 
+  const byId = new Map(params.sqlSummary?.map(row => [row.lot_id, row]));
   for (const lot of openLots) {
     if (lot.status === "closed") continue;
     // R7: Exclude any future-dated acquisitions from current portfolio valuations!
     if (lot.purchase_date && lot.purchase_date.slice(0, 10) > todayIso) continue;
     const sym = lot.symbol.toUpperCase();
-    const rawLive = livePrices[sym];
-    const live = Number.isFinite(rawLive) && rawLive > 0 ? rawLive : Number(lot.entry_price);
     const shares = Number(lot.shares);
     if (shares <= 0) continue;
-    // R3: Include prorated acquisition fees in lot cost basis (matches SQL get_owner_portfolio_summary!)
-    const origShares = Math.max(shares, Number(lot.original_shares ?? shares));
-    const acqFees = Math.max(0, Number(lot.acquisition_fees ?? 0));
-    const proratedFee = origShares > 0 ? acqFees * (shares / origShares) : 0;
-    const cost = shares * Number(lot.entry_price) + proratedFee;
-    const val = shares * live;
+    const row = byId.get(lot.id);
+    const matches = row && Number(row.shares) === shares &&
+      Number(row.live_price) === livePrices[sym] && livePrices[sym] > 0;
+    const val = matches && row.market_value != null ? Number(row.market_value) : NaN;
+    const cost = row ? Number(row.cost_basis) : NaN;
     const sleeve = classifySleeve(sym, lot.sleeve);
 
     if (sleeve === "reserve") {
@@ -763,7 +806,7 @@ export function computePersonalizedNextMonthPlan(params: {
       totalCost += cost;
     }
 
-    if (sleeve !== "reserve" && computeTaxTimerDays(lot.purchase_date, todayIso).isLongTerm) {
+    if (sleeve !== "reserve" && row?.is_long_term) {
       longTermReadyCount++;
     }
 
@@ -784,6 +827,7 @@ export function computePersonalizedNextMonthPlan(params: {
   // Invested equity value EXCLUDES Reserve cash (SGOV/SHV/BIL) so 70/30 math stays exact!
   const totalValue = coreValue + satValue;
   const totalAccountValue = totalValue + reserveValue;
+  if (!Number.isFinite(totalAccountValue)) safeBudget = 0;
   const hasHoldings = totalValue > 0;
   const corePct = hasHoldings ? (coreValue / totalValue) * 100 : coreTargetPct;
   const satPct = hasHoldings ? 100 - corePct : 100 - coreTargetPct;

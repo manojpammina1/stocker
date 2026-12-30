@@ -16,11 +16,14 @@ RUN pip install --upgrade pip && pip install -r /app/requirements.txt
 RUN useradd --uid 1000 --create-home --shell /bin/bash worker
 COPY --chown=worker:worker . /app
 
+ARG WORKER_REVISION=unknown
+ENV STOCKER_IMAGE_SHA=$WORKER_REVISION
+
 USER worker
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
   CMD python -c "import os, urllib.request; urllib.request.urlopen(f'http://127.0.0.1:{os.getenv(\"PORT\", \"8000\")}/ready')"
 
 CMD ["sh", "-c", "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"]

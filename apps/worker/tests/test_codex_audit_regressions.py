@@ -221,9 +221,9 @@ async def test_h9_durable_outbox_survives_300_events_and_retries_429() -> None:
 async def test_h11_and_h6_monitor_checks_partial_skips_archived_and_reserve() -> None:
     db = _AuditFakeDB()
     db.tables["shared_tickers"] = [
-        {"symbol": "ARCH", "status": "archived", "last_price": 50.0},
-        {"symbol": "PART", "status": "active", "last_price": 80.0},
-        {"symbol": "SGOV", "status": "active", "last_price": 100.0},
+        {"symbol": "ARCH", "status": "archived", "regular_price_updated_at": datetime.now(ZoneInfo("UTC")).isoformat(), "last_price": 50.0},
+        {"symbol": "PART", "status": "active", "regular_price_updated_at": datetime.now(ZoneInfo("UTC")).isoformat(), "last_price": 80.0},
+        {"symbol": "SGOV", "status": "active", "regular_price_updated_at": datetime.now(ZoneInfo("UTC")).isoformat(), "last_price": 100.0},
     ]
     db.tables["portfolio_lots"] = [
         {"id": "l-arch", "symbol": "ARCH", "sleeve": "satellite", "entry_price": 100.0, "stop_loss_pct": 15.0, "profit_target_pct": 25.0, "status": "open"},
@@ -606,16 +606,19 @@ async def test_e13_zero_dollar_quote_never_triggers_stop_or_sandbox_closure() ->
 
 
 @pytest.mark.asyncio
-async def test_e14_out_of_order_ws_trades_never_overwrite_newer_price() -> None:
+async def test_e14_out_of_order_ws_trades_never_overwrite_newer_price(monkeypatch) -> None:
     db = _AuditFakeDB()
     db.tables["shared_tickers"] = [{"symbol": "NVDA", "status": "active", "last_price": 100.0}]
     dispatcher = AlertDispatcher(WorkerSettings(), db)  # type: ignore[arg-type]
     ws = FinnhubWebSocketClient(WorkerSettings(), db, dispatcher, write_throttle_seconds=0.0)  # type: ignore[arg-type]
 
-    # Newer trade at t=2000 ($100) followed by late older trade at t=1000 ($80)
-    await ws._consume_message('{"type": "trade", "data": [{"s": "NVDA", "p": 100.0, "t": 2000}]}')
-    await ws._consume_message('{"type": "trade", "data": [{"s": "NVDA", "p": 80.0, "t": 1000}]}')
-    assert ws._last_trade_ts_ms["NVDA"] == 2000
+    import json
+    import time
+    monkeypatch.setattr("finnhub_ws.classify_market_session", lambda now=None: "regular")
+    newest = int(time.time() * 1000) - 10
+    for timestamp, price in [(newest, 100), (newest - 1000, 80)]:
+        await ws._consume_message(json.dumps({"type": "trade", "data": [{"s": "NVDA", "p": price, "t": timestamp}]}))
+    assert ws._last_trade_ts_ms["NVDA"] == newest
     assert db.tables["shared_tickers"][0]["last_price"] == 100.0
 
 
@@ -642,7 +645,7 @@ async def test_e15_stale_extended_hours_quote_never_triggers_alert() -> None:
 @pytest.mark.asyncio
 async def test_e16_24_monthly_lots_consolidate_into_one_notification() -> None:
     db = _AuditFakeDB()
-    db.tables["shared_tickers"] = [{"symbol": "NVDA", "status": "active", "last_price": 80.0}]
+    db.tables["shared_tickers"] = [{"symbol": "NVDA", "status": "active", "regular_price_updated_at": datetime.now(ZoneInfo("UTC")).isoformat(), "last_price": 80.0}]
     db.tables["portfolio_lots"] = [
         {
             "id": f"lot-{i}",
@@ -678,10 +681,12 @@ async def test_e17_restart_safe_reclaim_never_resends_succeeded_email() -> None:
             key = (payload or {})["p_dedupe_key"]
             existing = next((r for r in self.tables["alert_outbox"] if r["dedupe_key"] == key), None)
             if existing is None:
-                return {"claimed": True, "reason": "new_claim", "channels_delivered": {}}
+                existing = {"dedupe_key": key, "channels_delivered": {}, "attempts": 0}
+                self.tables["alert_outbox"].append(existing)
+            existing.update(status="claimed", attempts=existing["attempts"] + 1)
             return {
                 "claimed": True,
-                "reason": "reclaimed_retry",
+                "reason": "reclaimed_retry", "attempts": existing["attempts"],
                 "channels_delivered": dict(existing.get("channels_delivered") or {}),
             }
 
@@ -1040,8 +1045,8 @@ async def test_m12_virtual_trade_close_freezes_spy_exit_price() -> None:
     """M12: Closing a virtual trade freezes spy_exit_price inside factor_snapshot for frozen SPY benchmark."""
     db = _AuditFakeDB()
     db.tables["shared_tickers"] = [
-        {"symbol": "NVDA", "status": "active", "last_price": 120.0},
-        {"symbol": "SPY", "status": "active", "last_price": 612.50},
+        {"symbol": "NVDA", "status": "active", "regular_price_updated_at": datetime.now(ZoneInfo("UTC")).isoformat(), "last_price": 120.0},
+        {"symbol": "SPY", "status": "active", "regular_price_updated_at": datetime.now(ZoneInfo("UTC")).isoformat(), "last_price": 612.50},
     ]
     db.tables["virtual_trades"] = [
         {

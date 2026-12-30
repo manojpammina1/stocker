@@ -7,7 +7,26 @@
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PG_BASE="/tmp/stocker_isolated_pg_$$"
+if [[ -n "${PG_BINDIR:-}" ]]; then
+  PG_BIN="$PG_BINDIR"
+elif command -v initdb >/dev/null 2>&1; then
+  PG_BIN="$(dirname "$(command -v initdb)")"
+elif [[ -x /opt/homebrew/bin/initdb ]]; then
+  PG_BIN="/opt/homebrew/bin"
+elif [[ -x /usr/local/bin/initdb ]]; then
+  PG_BIN="/usr/local/bin"
+else
+  PG_BIN="$(pg_config --bindir)"
+fi
+
+if [[ -n "${NODE_BIN:-}" ]]; then
+  NODE_CMD="$NODE_BIN"
+elif command -v node >/dev/null 2>&1 && [[ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -ge 22 ]]; then
+  NODE_CMD="$(command -v node)"
+else
+  NODE_CMD="$(ls -1 "${NVM_DIR:-$HOME/.nvm}"/versions/node/v24*/bin/node 2>/dev/null | tail -n 1 || command -v node)"
+fi
+PG_BASE="$(mktemp -d /tmp/stocker-pg.XXXXXXXX)"
 PG_DATA="${PG_BASE}/data"
 PG_SOCK="${PG_BASE}/sock"
 PG_LOG="${PG_BASE}/pg.log"
@@ -15,21 +34,24 @@ PG_PORT="$(( 55400 + ($$ % 400) ))"
 
 cleanup() {
   if [ -d "${PG_DATA}" ]; then
-    /opt/homebrew/bin/pg_ctl -D "${PG_DATA}" -m immediate stop >/dev/null 2>&1 || true
+    "${PG_BIN}/pg_ctl" -D "${PG_DATA}" -m immediate stop >/dev/null 2>&1 || true
   fi
   rm -rf "${PG_BASE}"
 }
 trap cleanup EXIT
 
 mkdir -p "${PG_DATA}" "${PG_SOCK}"
-/opt/homebrew/bin/initdb -D "${PG_DATA}" -U postgres --auth=trust --no-locale --encoding=UTF8 >/dev/null
-/opt/homebrew/bin/pg_ctl -D "${PG_DATA}" -l "${PG_LOG}" -o "-p ${PG_PORT} -k ${PG_SOCK} -c listen_addresses=127.0.0.1" start >/dev/null
+"${PG_BIN}/initdb" -D "${PG_DATA}" -U postgres --auth=trust --no-locale --encoding=UTF8 >/dev/null
+"${PG_BIN}/pg_ctl" -D "${PG_DATA}" -l "${PG_LOG}" -o "-p ${PG_PORT} -k ${PG_SOCK} -c listen_addresses=''" start >/dev/null
 
-PSQL="/opt/homebrew/bin/psql -h 127.0.0.1 -p ${PG_PORT} -U postgres -v ON_ERROR_STOP=1"
+psql_test() {
+  "${PG_BIN}/psql" -X -h "${PG_SOCK}" -p "${PG_PORT}" -U postgres -v ON_ERROR_STOP=1 "$@"
+}
+[[ "$(psql_test -d postgres -Atc 'SHOW data_directory')" == "${PG_DATA}" ]]
 
 bootstrap_supabase_shims() {
   local db="$1"
-  ${PSQL} -d "${db}" >/dev/null <<'SQL'
+  psql_test -d "${db}" >/dev/null <<'SQL'
 DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN; END IF;
@@ -64,6 +86,8 @@ BEGIN
   END IF;
 END $$;
 
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO authenticated, service_role;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO authenticated, service_role;
 GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
 GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION auth.uid() TO anon, authenticated, service_role;
@@ -75,24 +99,20 @@ apply_migrations_range() {
   local db="$1"
   local min_num="$2"
   local max_num="$3"
-  for f in $(ls "${REPO_DIR}"/supabase/migrations/*.sql | sort); do
+  for f in "${REPO_DIR}"/supabase/migrations/*.sql; do
     local base num
     base="$(basename "${f}")"
     num="${base%%_*}"
     if [ "$((10#${num}))" -ge "$((10#${min_num}))" ] && [ "$((10#${num}))" -le "$((10#${max_num}))" ]; then
-      ${PSQL} -d "${db}" -f "${f}" >/dev/null
+      psql_test -d "${db}" -f "${f}" >/dev/null
     fi
   done
-  # Ensure authenticated & service_role have base schema/table privileges matching Supabase PostgREST defaults
-  ${PSQL} -d "${db}" >/dev/null <<'SQL'
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO authenticated, service_role;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO authenticated, service_role;
-SQL
+
 }
 
 seed_users() {
   local db="$1"
-  ${PSQL} -d "${db}" >/dev/null <<'SQL'
+  psql_test -d "${db}" >/dev/null <<'SQL'
 INSERT INTO auth.users (id, email) VALUES
   ('11111111-1111-1111-1111-111111111111', 'owner@stocker.local'),
   ('22222222-2222-2222-2222-222222222222', 'friend@stocker.local')
@@ -105,19 +125,19 @@ ON CONFLICT (id) DO UPDATE SET role = EXCLUDED.role, display_name = EXCLUDED.dis
 SQL
 }
 
-echo "=== [1/5] Fresh Install Test (Migrations 001 -> 014) + RLS Verification ==="
-${PSQL} -d postgres -c "CREATE DATABASE stocker_fresh;" >/dev/null
+echo "=== [1/5] Fresh Install Test (Migrations 001 -> 015) + RLS Verification ==="
+psql_test -d postgres -c "CREATE DATABASE stocker_fresh;" >/dev/null
 bootstrap_supabase_shims stocker_fresh
-apply_migrations_range stocker_fresh 1 14
+apply_migrations_range stocker_fresh 1 15
 seed_users stocker_fresh
 
 # Run official RLS verification harness against isolated DB!
-ISOLATED_TEST_DB_URL="postgresql://postgres@127.0.0.1:${PG_PORT}/stocker_fresh"
-/opt/homebrew/bin/psql "${ISOLATED_TEST_DB_URL}" -v ON_ERROR_STOP=1 -f "${REPO_DIR}/supabase/tests/rls_verification.sql" >/dev/null
-echo "✅ Official supabase/tests/rls_verification.sql PASSED on isolated PostgreSQL (001->014)!"
+ISOLATED_TEST_DB_URL="dbname=stocker_fresh user=postgres host=${PG_SOCK} port=${PG_PORT}"
+"${PG_BIN}/psql" -X "${ISOLATED_TEST_DB_URL:?}" -v ON_ERROR_STOP=1 -f "${REPO_DIR}/supabase/tests/rls_verification.sql" >/dev/null
+echo "✅ Official supabase/tests/rls_verification.sql PASSED on isolated PostgreSQL (001->015)!"
 
 echo "=== [2/5] Functional SQL Regression Tests (R1, R3, R5, R6b, R7, R8, R9, R13, 1250-tx Wash-Sale, Friend Isolation) ==="
-${PSQL} -d stocker_fresh <<'SQL'
+psql_test -d stocker_fresh <<'SQL'
 DO $$
 DECLARE
   v_owner uuid := '11111111-1111-1111-1111-111111111111';
@@ -288,6 +308,18 @@ BEGIN
     INSERT INTO public.transactions (user_id, symbol, action, total_amount, executed_at, external_ref)
     VALUES (v_owner, 'MSFT', 'dividend', 1.00, NOW(), 'div:flood:' || v_i);
   END LOOP;
+  RESET ROLE;
+  UPDATE public.lot_sale_allocations SET realized_pnl = 1.50 WHERE symbol = 'VOO';
+  SET LOCAL ROLE authenticated;
+  IF NOT EXISTS (SELECT 1 FROM public.dry_run_historical_fifo_audit()
+                 WHERE symbol = 'VOO' AND status = 'needs_repair') THEN
+    RAISE EXCEPTION 'Equal aggregate concealed corrupt FIFO allocations';
+  END IF;
+  PERFORM public.repair_owner_historical_fifo();
+  IF EXISTS (SELECT 1 FROM public.dry_run_historical_fifo_audit()
+             WHERE symbol = 'VOO' AND status <> 'ok') THEN
+    RAISE EXCEPTION 'Allocation repair incomplete';
+  END IF;
   SELECT COUNT(*) INTO v_cnt FROM public.get_active_wash_sale_locks('2026-12-29'::date) WHERE symbol = 'VOO';
   IF v_cnt <> 1 THEN RAISE EXCEPTION 'MIXED-LOT 1250-TX WASH-SALE FAILED: expected VOO locked, got %', v_cnt; END IF;
 
@@ -303,15 +335,17 @@ BEGIN
   -- === service_role checks: R5 timestamps, R6b starvation-free retry, R9 50-ticker cap ===
   PERFORM set_config('role', 'service_role', true);
 
-  -- R6b: 20 exhausted rows + 1 eligible row -> get_retryable_alert_outbox(20) returns the 21st!
+  -- R6b: 20 exhausted rows + 20 empty-payload rows + 1 eligible row -> get_retryable_alert_outbox(20) returns the valid row!
   FOR v_i IN 1..20 LOOP
     INSERT INTO public.alert_outbox (dedupe_key, event_type, symbol, trading_date_et, status, attempts, payload, next_retry_at)
-    VALUES ('r6b:ex:' || v_i, 'wildcard_mover', 'EX', '2026-12-29', 'failed', 10, '{"title":"Old"}'::jsonb, NOW() - INTERVAL '1 hour');
+    VALUES ('r6b:ex:' || v_i, 'wildcard_mover', 'EX', '2026-12-29', 'failed', 10, '{"title":"Old"}'::jsonb, NOW() - INTERVAL '2 hours');
+    INSERT INTO public.alert_outbox (dedupe_key, event_type, symbol, trading_date_et, status, attempts, payload, next_retry_at)
+    VALUES ('r6b:empty:' || v_i, 'wildcard_mover', 'EMPTY', '2026-12-29', 'failed', 1, '{}'::jsonb, NOW() - INTERVAL '90 minutes');
   END LOOP;
   INSERT INTO public.alert_outbox (dedupe_key, event_type, symbol, trading_date_et, status, attempts, payload, next_retry_at)
   VALUES ('r6b:ok:21', 'sandbox_closed_target', 'NVDA', '2026-12-29', 'failed', 1, '{"title":"Valid 21"}'::jsonb, NOW() - INTERVAL '1 minute');
   SELECT COUNT(*) INTO v_cnt FROM public.get_retryable_alert_outbox(20) WHERE dedupe_key = 'r6b:ok:21';
-  IF v_cnt <> 1 THEN RAISE EXCEPTION 'R6b FAILED: 21st valid retry starved by 20 exhausted rows!'; END IF;
+  IF v_cnt <> 1 THEN RAISE EXCEPTION 'R6b FAILED: valid retry starved by 20 exhausted + 20 empty-payload rows!'; END IF;
 
   -- R9 & R5: Fill 50 active slots, test symbol 51 rejected, missing row rejected, archived skipped, extended ts untouched!
   DELETE FROM public.shared_tickers;
@@ -330,7 +364,7 @@ BEGIN
   UPDATE public.shared_tickers
   SET extended_price = 50, extended_price_updated_at = v_ext_before
   WHERE symbol = 'CAP01';
-  PERFORM public.upsert_hydrated_ticker('{"symbol":"CAP01","last_price":99}'::jsonb);
+  PERFORM public.upsert_hydrated_ticker('{"symbol":"CAP01","last_price":99,"regular_price_updated_at":"2026-12-28T17:00:00Z"}'::jsonb);
   SELECT extended_price_updated_at, regular_price_updated_at INTO v_ext_after, v_reg_after
   FROM public.shared_tickers WHERE symbol = 'CAP01';
   IF v_ext_after IS DISTINCT FROM v_ext_before OR v_reg_after IS NULL THEN
@@ -356,14 +390,19 @@ END $$;
 SQL
 echo "✅ Fresh Install Functional SQL Tests PASSED!"
 
-echo "=== [3/5] Populated Upgrade Path Test: 012 -> 013 -> 014 (R2 Zero-Fee Historical FIFO Repair + Dry-Run + Incomplete Flag) ==="
-${PSQL} -d postgres -c "CREATE DATABASE stocker_upg_012;" >/dev/null
+psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/tests/015_regressions.sql"
+# Verify Migration 015 repeat-safety (re-applying 015 succeeds and preserves post-015 certified timestamps!)
+psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/migrations/015_ledger_and_runtime_safety.sql" >/dev/null
+psql_test -d stocker_fresh -c "DO \$\$ BEGIN IF (SELECT regular_price_updated_at FROM public.shared_tickers WHERE symbol='CAP01') IS NULL THEN RAISE EXCEPTION 'Repeat 015 wiped certified regular_price_updated_at!'; END IF; END \$\$;" >/dev/null
+
+echo "=== [3/5] Populated Upgrade Path Test: 012 -> 013 -> 015 (R2 Zero-Fee Historical FIFO Repair + Dry-Run + Incomplete Flag) ==="
+psql_test -d postgres -c "CREATE DATABASE stocker_upg_012;" >/dev/null
 bootstrap_supabase_shims stocker_upg_012
 apply_migrations_range stocker_upg_012 1 12
 seed_users stocker_upg_012
 
 # Reproduce R2 directly on Migration 012 (all fees zero!):
-${PSQL} -d stocker_upg_012 <<'SQL'
+psql_test -d stocker_upg_012 <<'SQL'
 DO $$
 DECLARE
   v_owner uuid := '11111111-1111-1111-1111-111111111111';
@@ -392,15 +431,20 @@ END $$;
 SQL
 
 # Upgrade to 013 -> verify 013 STILL skipped zero-fee R2ZERO (+40 / -20)!
-${PSQL} -d stocker_upg_012 -f "${REPO_DIR}/supabase/migrations/013_p0_fifo_rebuild_washsale_quota_hardening.sql" >/dev/null
-${PSQL} -d stocker_upg_012 -c "DO \$\$ DECLARE p10 numeric; p15 numeric; BEGIN SELECT realized_pnl INTO p10 FROM public.transactions WHERE external_ref='r2:s10'; SELECT realized_pnl INTO p15 FROM public.transactions WHERE external_ref='r2:s15'; IF p10 <> 40 OR p15 <> -20 THEN RAISE EXCEPTION 'Expected 013 to still miss zero-fee R2'; END IF; END \$\$;" >/dev/null
+psql_test -d stocker_upg_012 -f "${REPO_DIR}/supabase/migrations/013_p0_fifo_rebuild_washsale_quota_hardening.sql" >/dev/null
+psql_test -d stocker_upg_012 -c "DO \$\$ DECLARE p10 numeric; p15 numeric; BEGIN SELECT realized_pnl INTO p10 FROM public.transactions WHERE external_ref='r2:s10'; SELECT realized_pnl INTO p15 FROM public.transactions WHERE external_ref='r2:s15'; IF p10 <> 40 OR p15 <> -20 THEN RAISE EXCEPTION 'Expected 013 to still miss zero-fee R2'; END IF; END \$\$;" >/dev/null
 
 # Also inject an incomplete history symbol (orphan sell with no buy) to verify 014 flags it and NEVER invents missing buys!
-${PSQL} -d stocker_upg_012 -c "INSERT INTO public.transactions (user_id, symbol, action, shares, price, total_amount, executed_at, external_ref) VALUES ('11111111-1111-1111-1111-111111111111', 'ORPHAN', 'sell', 5, 100, 500, '2026-12-10T19:45:00Z', 'orphan:s1');" >/dev/null
+psql_test -d stocker_upg_012 -c "INSERT INTO public.transactions (user_id, symbol, action, shares, price, total_amount, executed_at, external_ref) VALUES ('11111111-1111-1111-1111-111111111111', 'ORPHAN', 'sell', 5, 100, 500, '2026-12-10T19:45:00Z', 'orphan:s1');" >/dev/null
 
+if psql_test -d stocker_upg_012 -f "${REPO_DIR}/supabase/tests/preflight_before_014.sql" >"${PG_BASE}/preflight" 2>&1; then
+  echo "Expected orphan history to block 014"; exit 1
+fi
+grep -q "Review ledger history for symbol ORPHAN" "${PG_BASE}/preflight"
+# Historical simulation of an already-upgraded 014 database.
 # Upgrade to 014 -> verify R2ZERO repaired to Dec 10 = -$10, Dec 15 = +$30, ORPHAN flagged as incomplete_history with 0 invented buys, AND repeat repair is idempotent!
-${PSQL} -d stocker_upg_012 -f "${REPO_DIR}/supabase/migrations/014_final_ledger_and_runtime_hardening.sql" >/dev/null
-${PSQL} -d stocker_upg_012 <<'SQL'
+apply_migrations_range stocker_upg_012 14 15
+psql_test -d stocker_upg_012 <<'SQL'
 DO $$
 DECLARE
   v_owner uuid := '11111111-1111-1111-1111-111111111111';
@@ -434,37 +478,101 @@ BEGIN
   END IF;
 END $$;
 SQL
-echo "✅ Populated Upgrade 012 -> 013 -> 014 (R2 Zero-Fee Repair + Dry-Run + Incomplete Flag) PASSED!"
+echo "✅ Populated Upgrade 012 -> 013 -> 015 (R2 Zero-Fee Repair + Dry-Run + Incomplete Flag) PASSED!"
+psql_test -d stocker_upg_012 <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT symbol, status, sales_count, mismatched_sales, inventory_mismatches FROM public.dry_run_historical_fifo_audit() ORDER BY symbol;
+COMMIT;
+SQL
 
-echo "=== [4/5] Populated Upgrade Paths: 010 -> 014 and 013 -> 014 ==="
-${PSQL} -d postgres -c "CREATE DATABASE stocker_upg_010;" >/dev/null
-bootstrap_supabase_shims stocker_upg_010
-apply_migrations_range stocker_upg_010 1 10
-seed_users stocker_upg_010
-apply_migrations_range stocker_upg_010 11 14
-echo "✅ Upgrade 010 -> 014 PASSED!"
-
-${PSQL} -d postgres -c "CREATE DATABASE stocker_upg_013;" >/dev/null
-bootstrap_supabase_shims stocker_upg_013
-apply_migrations_range stocker_upg_013 1 13
-seed_users stocker_upg_013
-apply_migrations_range stocker_upg_013 14 14
-echo "✅ Upgrade 013 -> 014 PASSED!"
+echo "=== [4/5] Populated Upgrade Paths: 010 -> 015, 013 -> 015, and 014 -> 015 ==="
+for version in 10 13 14; do
+  db="stocker_upgrade_${version}"
+  psql_test -d postgres -c "CREATE DATABASE ${db}" >/dev/null
+  bootstrap_supabase_shims "${db}"
+  apply_migrations_range "${db}" 1 "${version}"
+  seed_users "${db}"
+  # Use the same parser and owner RPC as the importer.
+  rows="$("${NODE_CMD}" --import "${REPO_DIR}/scripts/register_test_modules.mjs" --input-type=module - "${REPO_DIR}" <<'JS'
+const { parseRobinhoodCsv } = await import(process.argv[2] + "/apps/web/src/lib/robinhood-sync.ts");
+const { rows, errors } = parseRobinhoodCsv("Activity Date,Instrument,Description,Trans Code,Quantity,Price,Amount\n12/01/2026,PRICE,broker,Buy,100,10.009,($1000.90)\n12/02/2026,PRICE,broker,Sell,100,10.005,$1000.50", "2026-12-29");
+if (errors.length || rows.length !== 2) throw Error(JSON.stringify(errors));
+console.log(JSON.stringify(rows));
+JS
+)"
+  psql_test -d "${db}" -v rows="${rows}" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.record_confirmed_fills('[{"externalRef":"manual:price","symbol":"PRICE","purchaseDate":"2026-12-01","shares":100,"price":10,"fees":0}]');
+SELECT public.import_robinhood_csv(:'rows'::jsonb);
+COMMIT;
+SQL
+  if (( version < 14 )); then
+    apply_migrations_range "${db}" "$((version+1))" 13
+    psql_test -d "${db}" -f "${REPO_DIR}/supabase/tests/preflight_before_014.sql" >/dev/null
+    apply_migrations_range "${db}" 14 15
+    # Verify legacy manual-priced reconciliation is explicitly flagged as broker_evidence_required before CSV replay!
+    psql_test -d "${db}" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM public.dry_run_historical_fifo_audit() WHERE symbol='PRICE' AND status='broker_evidence_required') THEN
+    RAISE EXCEPTION 'Expected pre-014 reconciliation to flag broker_evidence_required before CSV replay';
+  END IF;
+END $$;
+COMMIT;
+SQL
+  else
+    apply_migrations_range "${db}" 15 15
+  fi
+  psql_test -d "${db}" -v rows="${rows}" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.import_robinhood_csv(:'rows'::jsonb);
+SELECT public.import_robinhood_csv(:'rows'::jsonb);
+SELECT public.record_confirmed_fills('[{"externalRef":"manual:price","symbol":"PRICE","purchaseDate":"2026-12-01","shares":100,"price":10,"fees":0}]');
+DO $$ BEGIN
+  IF (SELECT count(*) FROM public.transactions WHERE symbol='PRICE') <> 2 OR
+     (SELECT total_amount FROM public.transactions WHERE symbol='PRICE' AND action='buy') IS DISTINCT FROM 1000.90 OR
+     (SELECT total_amount FROM public.transactions WHERE symbol='PRICE' AND action='sell') IS DISTINCT FROM 1000.50 OR
+     (SELECT realized_pnl FROM public.transactions WHERE symbol='PRICE' AND action='sell') IS DISTINCT FROM -0.40 OR
+     (SELECT status FROM public.dry_run_historical_fifo_audit() WHERE symbol='PRICE') IS DISTINCT FROM 'ok' OR
+     NOT EXISTS (SELECT FROM public.get_active_wash_sale_locks('2027-01-01') WHERE symbol='PRICE') OR
+     EXISTS (SELECT FROM public.get_active_wash_sale_locks('2027-01-02') WHERE symbol='PRICE') THEN
+    RAISE EXCEPTION 'Populated upgrade lost broker economics, wash-sale boundary, or duplicated trade';
+  END IF;
+END $$;
+COMMIT;
+SQL
+  echo "✅ Populated Upgrade ${version} -> 015 PASSED!"
+done
 
 echo "=== [5/5] True Concurrent Multi-Session PostgreSQL Locking Test (2 Parallel psql Sessions at Slot 50) ==="
-${PSQL} -d stocker_fresh -c "DELETE FROM public.shared_tickers;" >/dev/null
-${PSQL} -d stocker_fresh -c "DO \$\$ BEGIN FOR i IN 1..49 LOOP PERFORM public.reserve_shared_ticker_slot('CONC' || LPAD(i::text, 2, '0'), '11111111-1111-1111-1111-111111111111', 'core', 'test'); END LOOP; END \$\$;" >/dev/null
+psql_test -d stocker_fresh -c "DELETE FROM public.shared_tickers;" >/dev/null
+psql_test -d stocker_fresh -c "DO \$\$ BEGIN FOR i IN 1..49 LOOP PERFORM public.reserve_shared_ticker_slot('CONC' || LPAD(i::text, 2, '0'), '11111111-1111-1111-1111-111111111111', 'core', 'test'); END LOOP; END \$\$;" >/dev/null
 
 # Launch two independent concurrent psql sessions racing for slot #50!
-(${PSQL} -d stocker_fresh -c "SET ROLE service_role; SELECT public.reserve_shared_ticker_slot('RACE_A', '11111111-1111-1111-1111-111111111111', 'core', 'race');" >/dev/null 2>&1 || true) &
-P1=$!
-(${PSQL} -d stocker_fresh -c "SET ROLE service_role; SELECT public.reserve_shared_ticker_slot('RACE_B', '11111111-1111-1111-1111-111111111111', 'core', 'race');" >/dev/null 2>&1 || true) &
-P2=$!
-wait ${P1} ${P2}
+race() {
+  psql_test -d stocker_fresh -Atqc "SET ROLE service_role; SELECT public.reserve_shared_ticker_slot('$1', NULL, 'core', 'race')->>'admitted'"
+}
+race RACE_A >"${PG_BASE}/a" 2>&1 & P1=$!
+race RACE_B >"${PG_BASE}/b" 2>&1 & P2=$!
+rc_a=0; wait "${P1}" || rc_a=$?
+rc_b=0; wait "${P2}" || rc_b=$?
+[[ $(( (rc_a == 0) + (rc_b == 0) )) == 1 ]]
+grep -qx true "${PG_BASE}/a" "${PG_BASE}/b"
+grep -q 'Hard cap of 50' "${PG_BASE}/a" "${PG_BASE}/b"
 
-ACTIVE_CNT="$(${PSQL} -d stocker_fresh -tAc "SELECT COUNT(*) FROM public.shared_tickers WHERE status IN ('active','hydrating');")"
+ACTIVE_CNT="$(psql_test -d stocker_fresh -tAc "SELECT COUNT(*) FROM public.shared_tickers WHERE status IN ('active','hydrating');")"
 if [ "${ACTIVE_CNT}" -ne 50 ]; then
   echo "CONCURRENT CAP TEST FAILED: expected exactly 50 active/hydrating rows, got ${ACTIVE_CNT}"
   exit 1
 fi
 echo "✅ Concurrent Multi-Session Cap Test PASSED (exactly ${ACTIVE_CNT}/50 admitted; 2nd racer rejected cleanly)!"
+TEST_SOCKET="$PG_SOCK" TEST_DATA="$PG_DATA" TEST_PORT="$PG_PORT" TEST_PSQL="$PG_BIN/psql" \
+  "$REPO_DIR/apps/worker/.venv/bin/python" "$REPO_DIR/scripts/verify_outbox_postgres.py"

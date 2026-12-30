@@ -1,17 +1,19 @@
+import "./register_test_modules.mjs";
 import assert from "node:assert/strict";
-import {
+const {
   computePersonalizedNextMonthPlan,
   computeSystemicMarketRegime,
   getTodayNewYorkIso,
   parseRobinhoodCsv,
   selectPersonalizedSatellites,
-} from "/Users/manojpammina/Desktop/stocks/apps/web/src/lib/robinhood-sync.ts";
-import { computeTaxTimerDays } from "/Users/manojpammina/Desktop/stocks/apps/web/src/lib/utils.ts";
+} = await import("../apps/web/src/lib/robinhood-sync.ts");
+import { computeTaxTimerDays } from "../apps/web/src/lib/utils.ts";
 
 console.log("=== Stocker Final Pre-Launch Frontend & Allocator Audit (R3, R4, R7, R12, R13, R14 + 525k/1.8k Grids) ===");
 
 // 1. R3: Prorated acquisition fees match authoritative SQL (2 @ $10 + $1 fee -> -$0.50; 1 remaining -> basis $10.50, P&L -$0.25)
 const planTwoShares = computePersonalizedNextMonthPlan({
+  sqlSummary: [{lot_id: "l1", shares: 2, cost_basis: 21, market_value: 20.5, live_price: 10.25, is_long_term: false}],
   openLots: [
     {
       id: "l1",
@@ -40,6 +42,7 @@ assert.equal(Number(planTwoShares.totalValue.toFixed(2)), 20.5);
 assert.equal(Number(planTwoShares.totalPnlUsd.toFixed(2)), -0.5);
 
 const planOneShareRemaining = computePersonalizedNextMonthPlan({
+  sqlSummary: [{lot_id: "l1", shares: 1, cost_basis: 10.5, market_value: 10.25, live_price: 10.25, is_long_term: false}],
   openLots: [
     {
       id: "l1",
@@ -322,6 +325,10 @@ for (const budget of coreBudgets) {
           lots.push({ id: "x", user_id: "u", symbol: "VXUS", sleeve: "core", shares: vxVal / 65, entry_price: 65, purchase_date: "2026-01-01", target_weight_pct: 25, profit_target_pct: 25, stop_loss_pct: 20, status: "open", notes: null });
         }
         const plan = computePersonalizedNextMonthPlan({
+          sqlSummary: lots.map(lot => ({
+            lot_id: lot.id, shares: lot.shares, live_price: lot.entry_price,
+            market_value: lot.entry_price * lot.shares, cost_basis: lot.entry_price * lot.shares,
+          })),
           openLots: lots,
           recentTransactions: [],
           livePrices: corePricesGrid,
@@ -403,3 +410,14 @@ assert.equal(capTested, 1800);
 assert.equal(capBudgetFailures, 0);
 assert.equal(capFailures, 0);
 console.log(`✅ 1,800 Concentration-Cap Scenarios PASSED (${capTested} tested, 0 budget failures, 0 cap failures)`);
+
+const blankDate = parseRobinhoodCsv([
+  "Activity Date,Instrument,Description,Trans Code,Quantity,Price,Amount",
+  "12/01/2026,PRICE,broker,Buy,100,10.009,($1000.90)",
+  ",PRICE,broker,Sell,100,10.005,$1000.50",
+].join("\n"), "2026-12-29");
+assert.match(blankDate.errors.join("\n"), /Row 3.*date/i);
+
+const { execFileSync } = await import("node:child_process");
+const { fileURLToPath } = await import("node:url");
+execFileSync(process.execPath, [fileURLToPath(new URL("./verify_order_screens.cjs", import.meta.url))], {stdio:"inherit"});

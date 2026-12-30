@@ -1,4 +1,5 @@
 "use client";
+import { incompleteValuation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 
 import { useMemo, useState } from "react";
 import Link from "next/link";
@@ -41,6 +42,7 @@ import { formatCurrency, formatPercent } from "@/lib/utils";
 
 interface StrategyClientProps {
   profile: Profile;
+  sqlSummary?: SqlPortfolioSummaryRow[];
   isOwner?: boolean;
   ownerLots?: PortfolioLot[];
   recentTransactions?: TransactionRecord[];
@@ -263,6 +265,7 @@ export function StrategyClient({
   profile,
   isOwner = false,
   ownerLots = [],
+  sqlSummary = [],
   recentTransactions = [],
   sqlWashSaleLocks = [],
   washSaleUnavailable = false,
@@ -291,7 +294,7 @@ export function StrategyClient({
   const [banner, setBanner] = useState<string | null>(null);
 
   const ordersPausedForSafety = Boolean(
-    isOwner && !previewMode && (washSaleUnavailable || ledgerLoadError)
+    isOwner && !previewMode && (washSaleUnavailable || ledgerLoadError || incompleteValuation(ownerLots, corePrices, sqlSummary, todayEt))
   );
   const safeBudget = ordersPausedForSafety ? 0 : Math.max(0, Math.round(Number(monthlyBudget) || 0));
   const activeBasket = CORE_BASKETS[coreBasket];
@@ -311,6 +314,7 @@ export function StrategyClient({
   const personalPlan = useMemo(
     () =>
       computePersonalizedNextMonthPlan({
+        sqlSummary,
         openLots: isOwner ? ownerLots : [],
         recentTransactions: isOwner ? recentTransactions : [],
         sqlWashSaleLocks: isOwner ? sqlWashSaleLocks : [],
@@ -328,6 +332,7 @@ export function StrategyClient({
       }),
     [
       isOwner,
+      sqlSummary,
       ownerLots,
       recentTransactions,
       sqlWashSaleLocks,

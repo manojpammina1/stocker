@@ -211,6 +211,8 @@ class AlertDispatcher:
                 resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
                 return True
+        except (httpx.ReadTimeout, httpx.ReadError, httpx.WriteError, httpx.WriteTimeout) as exc:
+            raise RuntimeError("Uncertain provider acknowledgment. Review pending channel before retry.") from exc
         except Exception as exc:
             logger.warning("Alert HTTP delivery failed (%s): %s", redact_text(url), redact_exc(exc))
             return False
@@ -312,6 +314,12 @@ class AlertDispatcher:
             prior_attempts = 0
             claimed_via_rpc = False
 
+            retry_payload = {
+                "title": title, "body": body, "trigger_source": trigger_source,
+                "market_session": market_session, "owner_only": owner_only,
+                "details": details, "daily_limit": daily_limit,
+            }
+
             if db_configured and hasattr(self.db, "rpc"):
                 try:
                     claim = await self.db.rpc(
@@ -322,6 +330,7 @@ class AlertDispatcher:
                             "p_symbol": symbol,
                             "p_trading_date_et": et_day,
                             "p_daily_limit": daily_limit,
+                            "p_payload": retry_payload,
                         },
                     )
                     if not isinstance(claim, dict):
@@ -347,7 +356,8 @@ class AlertDispatcher:
                         return {
                             "dispatched": False,
                             "deduplicated": True,
-                            "in_flight": True,
+                            "in_flight": reason == "in_flight",
+                            "reason": reason,
                             "dedupe_key": dedupe_key,
                         }
                 except Exception as exc:
@@ -405,46 +415,37 @@ class AlertDispatcher:
                             "dedupe_key": dedupe_key,
                         }
 
-            # Live production guard: never silently mark an alert sent when 0 channels are configured
-            if db_configured and not channels_configured:
-                try:
-                    await self.db.insert(
-                        "alert_outbox",
-                        {
-                            "dedupe_key": dedupe_key,
-                            "event_type": event_type,
-                            "symbol": symbol,
-                            "trading_date_et": et_day,
-                            "status": "failed",
-                            "channels_delivered": {},
-                            "last_error": "No alert delivery channels configured",
-                            "updated_at": datetime.now(timezone.utc).isoformat(),
-                        },
-                        upsert=True,
-                        on_conflict="dedupe_key",
-                    )
-                except Exception:
-                    pass
-                return {
-                    "dispatched": False,
-                    "deduplicated": False,
-                    "delivery_failed": True,
-                    "dedupe_key": dedupe_key,
-                    "reason": "no_channels_configured",
-                }
+            async def checkpoint(**changes: Any) -> None:
+                if not claimed_via_rpc:
+                    return
+                result = await self.db.update("alert_outbox", {
+                    "dedupe_key": f"eq.{dedupe_key}", "attempts": f"eq.{prior_attempts}",
+                    "status": "eq.claimed",
+                }, {**changes, "updated_at": datetime.now(timezone.utc).isoformat()})
+                if not result:
+                    raise RuntimeError("Lost alert outbox claim")
 
             # Only invoke channels that have not yet succeeded for this dedupe_key (prevents duplicate email on Discord retry!)
             discord_ok = bool(prior_channels.get("discord"))
             if discord_cfg and not discord_ok:
+                await checkpoint(pending_channel="discord")
                 discord_ok = await self._send_discord(title, body)
+                prior_channels["discord"] = discord_ok
+                await checkpoint(pending_channel=None, channels_delivered=prior_channels)
 
             resend_ok = bool(prior_channels.get("resend"))
             if resend_cfg and not resend_ok:
+                await checkpoint(pending_channel="resend")
                 resend_ok = await self._send_resend_email(title, body)
+                prior_channels["resend"] = resend_ok
+                await checkpoint(pending_channel=None, channels_delivered=prior_channels)
 
             push_count = int(prior_channels.get("web_push_count") or 0)
             if push_cfg and push_count == 0:
+                await checkpoint(pending_channel="web_push")
                 push_count = await self._send_web_push(title, body, owner_only=owner_only)
+                prior_channels["web_push_count"] = push_count
+                await checkpoint(pending_channel=None, channels_delivered=prior_channels)
 
             merged_channels = {
                 "discord": discord_ok,
@@ -461,7 +462,9 @@ class AlertDispatcher:
             if push_cfg and not (discord_cfg or resend_cfg) and push_count == 0:
                 failed_channels.append("web_push")
 
-            delivery_failed = channels_configured and len(failed_channels) > 0
+            if db_configured and not channels_configured:
+                failed_channels.append("no_channels_configured")
+            delivery_failed = (db_configured or channels_configured) and len(failed_channels) > 0
 
             # Record durable state + retry payload + exponential backoff in alert_outbox (R6a & R6b)
             next_attempts = prior_attempts + 1
@@ -472,41 +475,33 @@ class AlertDispatcher:
                 if delivery_failed
                 else None
             )
-            retry_payload = (
-                {
-                    "title": title,
-                    "body": body,
-                    "trigger_source": trigger_source,
-                    "market_session": market_session,
-                    "owner_only": owner_only,
-                    "details": details,
-                    "daily_limit": daily_limit,
-                }
-                if delivery_failed
-                else None
-            )
             outbox_persisted = False
             try:
-                await self.db.insert(
-                    "alert_outbox",
-                    {
-                        "dedupe_key": dedupe_key,
-                        "event_type": event_type,
-                        "symbol": symbol,
-                        "trading_date_et": et_day,
-                        "status": "failed" if delivery_failed else "sent",
-                        "attempts": next_attempts,
-                        "channels_delivered": merged_channels,
-                        "payload": retry_payload,
-                        "next_retry_at": next_retry_iso,
-                        "last_error": (
-                            f"Failed channels: {', '.join(failed_channels)}" if delivery_failed else None
-                        ),
-                        "updated_at": now_utc.isoformat(),
-                    },
-                    upsert=True,
-                    on_conflict="dedupe_key",
-                )
+                if claimed_via_rpc:
+                    await checkpoint(status="failed" if delivery_failed else "sent",
+                                     channels_delivered=merged_channels,
+                                     last_error=", ".join(failed_channels) or None)
+                else:
+                    await self.db.insert(
+                        "alert_outbox",
+                        {
+                            "dedupe_key": dedupe_key,
+                            "event_type": event_type,
+                            "symbol": symbol,
+                            "trading_date_et": et_day,
+                            "status": "failed" if delivery_failed else "sent",
+                            "attempts": next_attempts,
+                            "channels_delivered": merged_channels,
+                            "payload": retry_payload,
+                            "next_retry_at": next_retry_iso,
+                            "last_error": (
+                                f"Failed channels: {', '.join(failed_channels)}" if delivery_failed else None
+                            ),
+                            "updated_at": now_utc.isoformat(),
+                        },
+                        upsert=True,
+                        on_conflict="dedupe_key",
+                    )
                 outbox_persisted = True
             except Exception as exc:
                 logger.warning("Could not write alert_outbox for %s: %s", dedupe_key, redact_exc(exc))
@@ -552,6 +547,7 @@ class AlertDispatcher:
                 "dispatched": True,
                 "deduplicated": False,
                 "outbox_persisted": outbox_persisted,
+                "uncertain_acknowledgment": not outbox_persisted,
                 "dedupe_key": dedupe_key,
                 "channels": merged_channels,
                 "validation_log": log_row,

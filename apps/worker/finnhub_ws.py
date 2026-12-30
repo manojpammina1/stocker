@@ -93,6 +93,7 @@ class FinnhubWebSocketClient:
         *,
         market_session: str | None = None,
         force_write: bool = False,
+        observation: datetime | None = None,
     ) -> dict[str, Any]:
         """Process a single Finnhub trade tick: update Supabase Realtime & check drop alerts."""
         clean = symbol.strip().upper()
@@ -104,7 +105,7 @@ class FinnhubWebSocketClient:
         wrote = False
         if force_write or (now_mono - self._last_write_ts.get(clean, 0.0)) >= self.write_throttle_seconds:
             self._last_write_ts[clean] = now_mono
-            now_iso = datetime.now(timezone.utc).isoformat()
+            now_iso = (observation or datetime.now(timezone.utc)).isoformat()
             payload: dict[str, Any] = {
                 "updated_at": now_iso,
             }
@@ -115,7 +116,13 @@ class FinnhubWebSocketClient:
             else:
                 payload["extended_price"] = round(price, 4)
                 payload["extended_price_updated_at"] = now_iso
-            await self.db.update("shared_tickers", {"symbol": f"eq.{clean}"}, payload)
+            match = {"symbol": f"eq.{clean}"}
+            if getattr(self.db, "configured", False):
+                column = "regular_price_updated_at" if session == "regular" else "extended_price_updated_at"
+                match.update(status="eq.active", **{"or": f"({column}.is.null,{column}.lt.{now_iso})"})
+            updated = await self.db.update("shared_tickers", match, payload)
+            if observation and not updated:
+                return {"symbol": clean, "wrote": False, "rejected": True}
             wrote = True
 
         alert_result: dict[str, Any] = {"dispatched": False}
@@ -150,7 +157,7 @@ class FinnhubWebSocketClient:
             return
 
         # Keep latest valid trade per symbol within each WS batch frame (M11 & E14: reject malformed & out-of-order frames).
-        latest_by_symbol: dict[str, tuple[int | None, float]] = {}
+        latest_by_symbol: dict[str, tuple[int, float]] = {}
         for item in data:
             if not isinstance(item, dict):
                 continue
@@ -167,33 +174,24 @@ class FinnhubWebSocketClient:
             clean_sym = sym.strip().upper()
 
             raw_t = item.get("t")
-            trade_ts_ms: int | None = None
-            if raw_t is not None and not isinstance(raw_t, bool):
-                try:
-                    t_val = int(raw_t)
-                    if t_val > 0:
-                        trade_ts_ms = t_val
-                except (TypeError, ValueError, OverflowError):
-                    trade_ts_ms = None
-
-            # E14 & M11: Ignore older OR untimestamped/malformed-timestamp ticks once a newer timestamped trade exists!
-            prev_global_ts = self._last_trade_ts_ms.get(clean_sym)
-            if prev_global_ts is not None:
-                if trade_ts_ms is None or trade_ts_ms < prev_global_ts:
-                    continue
-
+            now_ms = int(time.time() * 1000)
+            if type(raw_t) is not int or not 0 <= now_ms - raw_t <= 60_000:
+                continue
+            observation = datetime.fromtimestamp(raw_t / 1000, timezone.utc)
+            session = classify_market_session(observation)
+            if session == "closed" or session != classify_market_session():
+                continue
+            if raw_t <= self._last_trade_ts_ms.get(clean_sym, 0):
+                continue
             existing = latest_by_symbol.get(clean_sym)
-            if existing is not None:
-                prev_batch_ts = existing[0]
-                if prev_batch_ts is not None:
-                    if trade_ts_ms is None or trade_ts_ms < prev_batch_ts:
-                        continue
-            latest_by_symbol[clean_sym] = (trade_ts_ms, price)
+            if existing is None or raw_t > existing[0]:
+                latest_by_symbol[clean_sym] = (raw_t, price)
 
         for sym, (ts_ms, price) in latest_by_symbol.items():
-            if ts_ms is not None:
-                self._last_trade_ts_ms[sym] = max(self._last_trade_ts_ms.get(sym, 0), ts_ms)
-            await self.handle_trade_tick(sym, price)
+            self._last_trade_ts_ms[sym] = ts_ms
+            observation = datetime.fromtimestamp(ts_ms / 1000, timezone.utc)
+            await self.handle_trade_tick(sym, price, market_session=classify_market_session(observation),
+                                         observation=observation)
 
     async def run_forever(self) -> None:
         """Connect to Finnhub WS with exponential-backoff reconnect until stopped."""

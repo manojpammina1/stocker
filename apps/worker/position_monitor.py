@@ -39,7 +39,7 @@ def _is_quote_fresh(updated_at: Any, session: str, now_utc: datetime) -> bool:
     """E15: Reject malformed, stale (>2h extended / >24h regular), or missing extended-hours timestamps."""
     if not updated_at:
         # Extended hours MUST have a fresh timestamp; regular allows omitted timestamp in unit fixtures
-        return session == "regular"
+        return False
     try:
         dt = datetime.fromisoformat(str(updated_at).replace("Z", "+00:00"))
         if dt.tzinfo is None:
@@ -47,7 +47,7 @@ def _is_quote_fresh(updated_at: Any, session: str, now_utc: datetime) -> bool:
     except (ValueError, TypeError):
         return False  # E15: Malformed timestamps are NEVER treated as fresh!
     age_sec = (now_utc - dt).total_seconds()
-    if age_sec < -300:  # Reject absurd future-dated timestamps (>5 min ahead)
+    if age_sec < 0:  # Reject absurd future-dated timestamps (>5 min ahead)
         return False
     max_age = (
         MAX_EXTENDED_QUOTE_AGE_SECONDS
@@ -98,24 +98,6 @@ class PositionMonitor:
 
         now_utc = datetime.now(timezone.utc)
         prices: dict[str, float] = {}
-        try:
-            top50 = await self.db.select(
-                "seasonal_top50_picks",
-                params={"select": "symbol,last_price,updated_at"},
-            )
-            for row in top50:
-                sym = str(row.get("symbol") or "").upper()
-                px = _valid_positive_price(row.get("last_price"))
-                if (
-                    sym
-                    and sym not in archived_symbols
-                    and px is not None
-                    and _is_quote_fresh(row.get("updated_at"), session, now_utc)
-                ):
-                    prices[sym] = px
-        except Exception:
-            pass
-
         spy_row: dict[str, Any] | None = None
         for row in tickers:
             sym = str(row["symbol"]).upper()
@@ -125,16 +107,11 @@ class PositionMonitor:
             # R5: Check regular and extended-hours freshness using INDEPENDENT observation timestamps!
             # A regular quote refresh or hydration MUST NEVER make an old extended_price look fresh!
             reg_ts = row.get("regular_price_updated_at")
-            if reg_ts is None:
-                reg_ts = row.get("updated_at")
             reg_fresh = _is_quote_fresh(reg_ts, "regular", now_utc)
             reg_px = _valid_positive_price(row.get("last_price")) if reg_fresh else None
 
             if session in ("pre_market", "after_hours"):
                 ext_ts = row.get("extended_price_updated_at")
-                # Backward-compat only when neither new timestamp column exists on legacy fixture rows
-                if ext_ts is None and "extended_price_updated_at" not in row and "regular_price_updated_at" not in row:
-                    ext_ts = row.get("updated_at")
                 ext_fresh = _is_quote_fresh(ext_ts, session, now_utc)
                 ext_px = _valid_positive_price(row.get("extended_price")) if ext_fresh else None
                 if ext_px is not None:
@@ -376,7 +353,9 @@ class PositionMonitor:
                     try:
                         q = await self.market_data.fetch_quote(sym)
                         px = _valid_positive_price(q.get("last_price") if isinstance(q, dict) else None)
-                        if px is not None:
+                        if px is not None and _is_quote_fresh(
+                            q.get("regular_price_updated_at"), session, datetime.now(timezone.utc)
+                        ):
                             private_quotes[sym] = px
                     except Exception as exc:
                         logger.warning("Private quote lookup failed for %s: %s", sym, redact_exc(exc))
