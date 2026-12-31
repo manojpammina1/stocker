@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import random
 import time
 from datetime import datetime, timezone
@@ -20,6 +19,7 @@ from typing import Any
 import websockets
 
 from alert_dispatcher import AlertDispatcher, classify_market_session
+from market_data import quote_price
 from config import MAX_ACTIVE_TICKERS, WorkerSettings
 from db import SupabaseWorkerDB
 from redaction import redact_exc
@@ -97,7 +97,7 @@ class FinnhubWebSocketClient:
     ) -> dict[str, Any]:
         """Process a single Finnhub trade tick: update Supabase Realtime & check drop alerts."""
         clean = symbol.strip().upper()
-        if isinstance(price, bool) or not math.isfinite(float(price)) or float(price) <= 0:
+        if quote_price(price) is None:
             return {"symbol": clean, "price": price, "wrote": False, "rejected": True}
         session = market_session or classify_market_session()
         now_mono = time.monotonic()
@@ -162,14 +162,8 @@ class FinnhubWebSocketClient:
             if not isinstance(item, dict):
                 continue
             sym = item.get("s")
-            raw_price = item.get("p")
-            if not isinstance(sym, str) or not sym.strip() or raw_price is None or isinstance(raw_price, bool):
-                continue
-            try:
-                price = float(raw_price)
-            except (TypeError, ValueError, OverflowError):
-                continue
-            if not math.isfinite(price) or price <= 0:
+            price = quote_price(item.get("p"))
+            if not isinstance(sym, str) or not sym.strip() or price is None:
                 continue
             clean_sym = sym.strip().upper()
 

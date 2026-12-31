@@ -8,6 +8,7 @@ and FMP + SEC EDGAR (5-yr fundamentals).
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import time
@@ -25,6 +26,31 @@ logger = logging.getLogger(__name__)
 
 def _redact_exc(exc: Exception) -> str:
     return redact_exc(exc)
+
+
+def quote_price(value: Any) -> float | None:
+    """Only accept numeric JSON values representable as positive database prices."""
+    if type(value) not in (int, float) or not 0 < value < 10**10:
+        return None
+    price = float(value)
+    return price if math.isfinite(price) and 0 < round(price, 4) < 10**10 else None
+
+
+def regular_observation(value: Any) -> str | None:
+    from alert_dispatcher import classify_market_session
+
+    if not isinstance(value, str):
+        return None
+    try:
+        observed = datetime.fromisoformat(value)
+        if observed.tzinfo is None:
+            return None
+        observed = observed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+    if not 0 <= time.time() - observed.timestamp() <= 5 * 86400:
+        return None
+    return observed.isoformat() if classify_market_session(observed) == "regular" else None
 
 
 class MarketDataClient:
@@ -99,33 +125,19 @@ class MarketDataClient:
         data = await self._finnhub_get("/quote", {"symbol": symbol.upper()})
         if not isinstance(data, dict):
             return {}
-        from alert_dispatcher import classify_market_session
-
         stamp = data.get("t")
         if type(stamp) is not int or not 0 <= time.time() - stamp <= 5 * 86400:
             return {}
-        observation = datetime.fromtimestamp(stamp, timezone.utc)
-        if classify_market_session(observation) != "regular":
-            return {}
-
-        def _valid_px(val: Any) -> float | None:
-            if val is None or isinstance(val, bool):
-                return None
-            try:
-                px = float(val)
-            except (TypeError, ValueError, OverflowError):
-                return None
-            return px if (px == px and px not in (float("inf"), float("-inf")) and px > 0) else None
-
-        last_price = _valid_px(data.get("c"))
-        if last_price is None:
+        observation = regular_observation(datetime.fromtimestamp(stamp, timezone.utc).isoformat())
+        last_price = quote_price(data.get("c"))
+        if observation is None or last_price is None:
             return {}
         return {
-            "regular_price_updated_at": observation.isoformat(),
+            "regular_price_updated_at": observation,
             "last_price": last_price,
-            "prev_close": _valid_px(data.get("pc")),
-            "high": _valid_px(data.get("h")),
-            "low": _valid_px(data.get("l")),
+            "prev_close": quote_price(data.get("pc")),
+            "high": quote_price(data.get("h")),
+            "low": quote_price(data.get("l")),
         }
 
     async def fetch_company_news(self, symbol: str, days_back: int = 3) -> list[dict[str, Any]]:

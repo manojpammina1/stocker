@@ -1,4 +1,4 @@
-import { isFreshRegularObservation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
+import { orderSnapshot, type OrderTicker, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 import { requireOwnerProfile } from "@/lib/supabase/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import { PREVIEW_PORTFOLIO_LOTS, PREVIEW_TICKERS } from "@/lib/sample-data";
@@ -13,6 +13,7 @@ export default async function PortfolioPage() {
 
   let lots: PortfolioLot[] = [];
   let top50: SeasonalTop50Pick[] = [];
+  let inactiveSymbols: string[] = [];
   let recentTransactions: TransactionRecord[] = [];
   let sqlWashSaleLocks: SqlWashSaleLock[] = [];
   let sqlSummary: SqlPortfolioSummaryRow[] = [];
@@ -54,7 +55,7 @@ export default async function PortfolioPage() {
         // H7: Authoritative SQL lot-level wash-sale locks
         supabase.rpc("get_active_wash_sale_locks"),
       ]);
-      if (lotsRes.error || txRes.error || washRes.error) {
+      if (lotsRes.error || txRes.error || washRes.error || !Array.isArray(washRes.data)) {
         washSaleUnavailable = Boolean(washRes.error || txRes.error);
         ledgerLoadError =
           washRes.error?.message ||
@@ -64,52 +65,20 @@ export default async function PortfolioPage() {
       }
       lots = (lotsRes.data as PortfolioLot[] | null) ?? [];
       recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];
-      sqlWashSaleLocks = (washRes.data as SqlWashSaleLock[] | null) ?? [];
-      const watchRows =
-        (tickersRes.data as
-          | {
-              symbol: string;
-              status: string;
-              last_price: number | null;
-              ma_200: number | null;
-              high_52w: number | null;
-              regular_price_updated_at?: string | null;
-            }[]
-          | null) ?? [];
-      const archivedSymbols = new Set(
-        watchRows
-          .filter((r) => String(r.status || "").toLowerCase() === "archived")
-          .map((r) => r.symbol.toUpperCase())
-      );
-
-      top50 = ((top50Res.data as SeasonalTop50Pick[] | null) ?? []).filter(
-        (p) => !archivedSymbols.has((p.symbol || "").toUpperCase())
-      );
-
-      for (const row of top50) {
-        const sym = row.symbol?.toUpperCase();
-        if (sym && isFreshRegularObservation(row.updated_at) && !archivedSymbols.has(sym) && row.last_price != null && Number(row.last_price) > 0) {
-          livePrices[sym] = Number(row.last_price);
-        }
+      sqlWashSaleLocks = Array.isArray(washRes.data) ? washRes.data : [];
+      const watchRows: OrderTicker[] = Array.isArray(tickersRes.data) ? tickersRes.data : [];
+      top50 = (top50Res.data as SeasonalTop50Pick[] | null) ?? [];
+      if (tickersRes.error || !Array.isArray(tickersRes.data)) {
+        ledgerLoadError = "Ticker eligibility could not be verified.";
+        top50 = [];
       }
-      for (const row of watchRows) {
-        const sym = row.symbol?.toUpperCase();
-        if (!sym || String(row.status || "").toLowerCase() !== "active") continue;
-        if (isFreshRegularObservation(row.regular_price_updated_at) && Number(row.last_price) > 0) {
-          livePrices[sym] = Number(row.last_price);
-        } else {
-          delete livePrices[sym];
-        }
-        if (sym === "SPY") {
-          if (row.ma_200 != null) spyMa200 = Number(row.ma_200);
-          if (row.high_52w != null) spyHigh52w = Number(row.high_52w);
-          spyQuoteStale = !isFreshRegularObservation(row.regular_price_updated_at) || !(Number(row.last_price) > 0);
-        }
-      }
-      top50 = top50.map(pick => ({...pick, last_price: livePrices[pick.symbol.toUpperCase()] ?? null}));
-      for (const archSym of archivedSymbols) {
-        delete livePrices[archSym];
-      }
+      const snapshot = orderSnapshot(top50, watchRows);
+      Object.assign(livePrices, snapshot.prices);
+      inactiveSymbols = snapshot.inactive;
+      spyMa200 = snapshot.spy?.ma_200 ?? null;
+      spyHigh52w = snapshot.spy?.high_52w ?? null;
+      spyQuoteStale = !snapshot.spy || !livePrices.SPY;
+      top50 = top50.map(pick => ({ ...pick, last_price: livePrices[pick.symbol.toUpperCase()] ?? null }));
 
       // M9 & R3: Deterministic PostgreSQL lot-level P&L and IRS tax timers
       const { data: sumRows, error: sumErr } = await supabase.rpc("get_owner_portfolio_summary", {
@@ -139,9 +108,11 @@ export default async function PortfolioPage() {
         </p>
       </div>
       <PortfolioClient
+        key={JSON.stringify([inactiveSymbols, sqlWashSaleLocks, ledgerLoadError])}
         profile={profile}
         initialLots={lots}
         top50={top50}
+        inactiveSymbols={inactiveSymbols}
         recentTransactions={recentTransactions}
         sqlWashSaleLocks={sqlWashSaleLocks}
         sqlPortfolioSummary={sqlSummary}

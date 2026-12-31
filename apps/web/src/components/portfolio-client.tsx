@@ -1,5 +1,7 @@
 "use client";
 
+import { BrokerEvidenceNotice, useOrderQuotes } from "@/components/order-safety";
+
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
@@ -38,7 +40,7 @@ import {
 } from "@/components/ui/dialog";
 import { RobinhoodCsvImporter } from "@/components/robinhood-csv-importer";
 
-import { isFreshRegularObservation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
+import type { SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 
 
 interface PortfolioClientProps {
@@ -47,6 +49,7 @@ interface PortfolioClientProps {
   top50?: SeasonalTop50Pick[];
   recentTransactions?: TransactionRecord[];
   sqlWashSaleLocks?: SqlWashSaleLock[];
+  inactiveSymbols?: string[];
   sqlPortfolioSummary?: SqlPortfolioSummaryRow[];
   washSaleUnavailable?: boolean;
   summaryUnavailable?: boolean;
@@ -73,7 +76,8 @@ const BEFORE_YOU_BUY_QUESTIONS = [
 export function PortfolioClient({
   profile,
   initialLots,
-  top50 = [],
+  top50: ranked = [],
+  inactiveSymbols = [],
   recentTransactions: initialTransactions = [],
   sqlWashSaleLocks: initialWashLocks = [],
   sqlPortfolioSummary: initialSqlSummary = [],
@@ -96,18 +100,12 @@ export function PortfolioClient({
   const [summaryUnavailable, setSummaryUnavailable] = useState<boolean>(initialSummaryUnavailable);
   const [ledgerLoadError, setLedgerLoadError] = useState<string | null>(initialLedgerError);
   const [refreshingLedger, setRefreshingLedger] = useState(false);
-  const [liveSpyStale, setLiveSpyStale] = useState(spyQuoteStale);
-  const [livePrices, setLivePrices] = useState<Record<string, number>>(initialLivePrices);
-  const [archivedSymbols, setArchivedSymbols] = useState<Set<string>>(() => new Set());
   const [monthlyCash, setMonthlyCash] = useState<string>("500");
 
   // R3: Monotonic request sequence prevents stale async SQL responses from overwriting newer portfolio data!
   const ledgerVersion = useRef(0);
   const quoteVersion = useRef(0);
   const livePricesRef = useRef<Record<string, number>>(initialLivePrices);
-  useEffect(() => {
-    livePricesRef.current = livePrices;
-  }, [livePrices]);
 
   const refreshAuthoritativeSummary = useCallback(
     async (pricesOverride?: Record<string, number>) => {
@@ -160,7 +158,7 @@ export function PortfolioClient({
           supabase.rpc("get_owner_portfolio_summary", { p_live_prices: pricePayload }),
         ]);
         if (reqId !== ledgerVersion.current) return; // Stale response discarded!
-        if (lotsRes.error || txRes.error || washRes.error || sumRes.error) {
+        if (lotsRes.error || txRes.error || washRes.error || !Array.isArray(washRes.data) || sumRes.error) {
           setWashSaleUnavailable(Boolean(washRes.error || txRes.error));
           setSummaryUnavailable(Boolean(sumRes.error));
           setLedgerLoadError(
@@ -192,47 +190,18 @@ export function PortfolioClient({
     [previewMode]
   );
 
-  useEffect(() => {
-    if (previewMode) return;
-    const supabase = createBrowserSupabaseClient();
-    if (!supabase) return;
-
-    const channel = supabase
-      .channel("portfolio-live-prices")
-      .on(
-        "postgres_changes",
-        { event: "UPDATE", schema: "public", table: "shared_tickers" },
-        (payload) => {
-          const row = payload.new as { symbol?: string; status?: string; last_price?: number | null; regular_price_updated_at?: string };
-          if (row.symbol) {
-            const sym = row.symbol.toUpperCase();
-            const px = Number(row.last_price);
-            const nextPrices = { ...livePricesRef.current };
-            const fresh = isFreshRegularObservation(row.regular_price_updated_at);
-            if (String(row.status || "").toLowerCase() === "archived") {
-              setArchivedSymbols((prev) => {
-                if (prev.has(sym)) return prev;
-                const next = new Set(prev);
-                next.add(sym);
-                return next;
-              });
-            }
-            if (sym === "SPY") setLiveSpyStale(!fresh);
-            if (fresh && row.status === "active" && Number.isFinite(px) && px > 0) nextPrices[sym] = px;
-            else delete nextPrices[sym];
-            livePricesRef.current = nextPrices;
-            setLivePrices(nextPrices);
-            // R3: Re-query authoritative PostgreSQL summary so live P&L preserves prorated acquisition fees!
-            void refreshAuthoritativeSummary(nextPrices);
-          }
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [previewMode, refreshAuthoritativeSummary]);
+  const updateQuote = useCallback((symbol: string, price: number | null) => {
+    const next = { ...livePricesRef.current };
+    if (price === null) delete next[symbol];
+    else next[symbol] = price;
+    livePricesRef.current = next;
+    void refreshAuthoritativeSummary(next);
+  }, [refreshAuthoritativeSummary]);
+  const { prices: livePrices, top50, unavailable, spyChanged } = useOrderQuotes(
+    "portfolio-live-prices", previewMode, ranked, initialLivePrices, inactiveSymbols, updateQuote
+  );
+  const liveSpyStale = spyChanged ? !livePrices.SPY : spyQuoteStale;
+  useEffect(() => { livePricesRef.current = livePrices; }, [livePrices]);
 
   const todayEt = getTodayNewYorkIso();
   // 4-question "Before You Buy" modal + Manual Staged Order Ticket
@@ -355,7 +324,7 @@ export function PortfolioClient({
         addToCore: 0,
         addToSat: 0,
         addToReserve: 0,
-        reserveSymbol: "SGOV",
+        reserveSymbol: "CASH",
         regime: "unknown" as const,
         projectedCorePct: metrics.totalValue > 0 ? metrics.corePct : CORE_IDEAL,
         projectedSatPct: metrics.totalValue > 0 ? metrics.satPct : 100 - CORE_IDEAL,
@@ -372,6 +341,7 @@ export function PortfolioClient({
       sqlSummary: sqlPortfolioSummary,
       recentTransactions,
       sqlWashSaleLocks,
+      unavailableSymbols: unavailable,
       livePrices,
       monthlyBudget: deposit,
       coreTargetPct: CORE_IDEAL,
@@ -384,9 +354,8 @@ export function PortfolioClient({
     ]);
     // R4c: ALWAYS run the shared Satellite allocator (even when top50 is empty!) so Portfolio,
     // Quick View, and Strategy produce 100% identical Core / Satellite / Reserve splits!
-    const activeTop50 = top50.filter((p) => !archivedSymbols.has((p.symbol || "").toUpperCase()));
     const satSelection = selectPersonalizedSatellites({
-      top50: activeTop50,
+      top50,
       count: 2,
       satelliteUsd: plan.recommendedSatUsd,
       blockedSymbols: blocked,
@@ -418,7 +387,7 @@ export function PortfolioClient({
   }, [
     openLots,
     top50,
-    archivedSymbols,
+    unavailable,
     recentTransactions,
     sqlWashSaleLocks,
     livePrices,
@@ -524,8 +493,15 @@ export function PortfolioClient({
     );
   }
 
+  const ticketTicker = ticketSymbol.trim().toUpperCase().replaceAll("/", "-");
+  const ticketBlocked = allocatorPaused || !/^[A-Z0-9]+(?:[.-][A-Z0-9]+)*$/.test(ticketTicker) ||
+    ticketTicker === "CASH" || unavailable.has(ticketTicker) ||
+    sqlWashSaleLocks.some(lock => lock.symbol === ticketTicker &&
+      (lock.latest_loss_date === null || lock.clear_date > todayEt));
+
   return (
     <div className="space-y-6">
+      <BrokerEvidenceNotice locks={sqlWashSaleLocks} />
       {(ledgerLoadError || washSaleUnavailable || summaryUnavailable) && !previewMode && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-500/40 bg-rose-500/10 p-3 text-xs text-rose-200">
           <div className="flex items-start gap-2">
@@ -620,7 +596,7 @@ export function PortfolioClient({
                 2027 Core vs. Satellite Split
               </CardTitle>
               <CardDescription>
-                Balanced Boost target: 70% Core ETFs + 30% Concentrated Satellites (SGOV Reserve tracked separately).
+                Balanced Boost target: 70% Core ETFs + 30% Concentrated Satellites (reserve tracked separately).
               </CardDescription>
             </div>
             <Badge variant={inTargetBand ? "success" : "warning"}>
@@ -765,21 +741,28 @@ export function PortfolioClient({
                       </div>
                     </div>
 
-                    <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs text-emerald-100">
-                      <div className="font-semibold mb-1 flex items-center gap-1.5">
-                        <CheckSquare className="h-3.5 w-3.5" /> Manual Staged Order Ticket Preview
+                    {ticketBlocked ? (
+                      <p role="alert" className="text-sm text-amber-200">
+                        Purchase paused. Check ticker eligibility, broker reconciliation and wash-sale locks.
+                        Only record a fill if it has already been executed.
+                      </p>
+                    ) : (
+                      <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs text-emerald-100">
+                        <div className="font-semibold mb-1 flex items-center gap-1.5">
+                          <CheckSquare className="h-3.5 w-3.5" /> Manual Staged Order Ticket Preview
+                        </div>
+                        BUY {ticketShares || "0"} shares of <strong>{ticketSymbol || "—"}</strong>{" "}
+                        ({classifySleeve(ticketSymbol, ticketSleeve).toUpperCase()}) at{" "}
+                        {formatCurrency(Number(ticketPrice) || 0)} (+ {formatCurrency(Number(ticketFees) || 0)} fees) ={" "}
+                        <strong>
+                          {formatCurrency(
+                            (Number(ticketShares) || 0) * (Number(ticketPrice) || 0) +
+                              (Number(ticketFees) || 0)
+                          )}
+                        </strong>{" "}
+                        total. Place manually in Robinhood, then log your confirmed fill below.
                       </div>
-                      BUY {ticketShares || "0"} shares of <strong>{ticketSymbol || "—"}</strong>{" "}
-                      ({classifySleeve(ticketSymbol, ticketSleeve).toUpperCase()}) at{" "}
-                      {formatCurrency(Number(ticketPrice) || 0)} (+ {formatCurrency(Number(ticketFees) || 0)} fees) ={" "}
-                      <strong>
-                        {formatCurrency(
-                          (Number(ticketShares) || 0) * (Number(ticketPrice) || 0) +
-                            (Number(ticketFees) || 0)
-                        )}
-                      </strong>{" "}
-                      total. Place manually in Robinhood, then log your confirmed fill below.
-                    </div>
+                    )}
 
                     {ticketError && (
                       <p className="text-xs text-rose-300">{ticketError}</p>

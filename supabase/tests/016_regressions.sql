@@ -45,6 +45,14 @@ DO $$
 DECLARE v_amt numeric; v_res jsonb;
 BEGIN
   SELECT total_amount INTO v_amt FROM public.transactions WHERE external_ref = 'r13s:sell';
+  IF (SELECT realized_pnl FROM transactions WHERE external_ref='r13s:sell') IS DISTINCT FROM 0.01
+    OR (SELECT proceeds FROM lot_sale_allocations WHERE symbol='SELLCASH') IS DISTINCT FROM 10.01 THEN
+    RAISE EXCEPTION 'Direct FIFO lost accepted proceeds';
+  END IF;
+  PERFORM private.rebuild_owner_symbol_fifo('SELLCASH');
+  IF (SELECT realized_pnl FROM transactions WHERE external_ref='r13s:sell') IS DISTINCT FROM 0.01
+    OR (SELECT status FROM public.dry_run_historical_fifo_audit() WHERE symbol='SELLCASH') IS DISTINCT FROM 'ok'
+    THEN RAISE EXCEPTION 'Rebuild or audit lost accepted proceeds'; END IF;
   IF v_amt IS DISTINCT FROM 10.01 THEN
     RAISE EXCEPTION 'R13 SELL CASH FAILED: expected stored total_amount=10.01, got %', v_amt;
   END IF;
@@ -54,6 +62,65 @@ BEGIN
   IF (v_res->>'skipped')::int <> 1 THEN
     RAISE EXCEPTION 'R13 SELL CASH REPLAY FAILED: expected skipped=1, got %', v_res;
   END IF;
+END $$;
+
+-- An allocation on someone else's lot must neither lock the wrong symbol
+-- nor let either symbol's rebuild delete the other ledger's records.
+RESET ROLE;
+UPDATE lot_sale_allocations SET lot_id = (SELECT id FROM portfolio_lots WHERE symbol='SELLCASH')
+WHERE symbol='PHANTOM' AND realized_pnl=-5;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN
+  PERFORM repair_owner_historical_fifo();
+  IF (SELECT count(*) FROM dry_run_historical_fifo_audit()
+      WHERE symbol IN ('PHANTOM','SELLCASH') AND status='orphan_history') <> 2
+    OR NOT EXISTS (SELECT FROM lot_sale_allocations WHERE symbol='PHANTOM' AND realized_pnl=-5)
+    THEN RAISE EXCEPTION 'Cross-symbol allocation missed or automatically removed'; END IF;
+END $$;
+RESET ROLE;
+UPDATE lot_sale_allocations SET user_id='22222222-2222-2222-2222-222222222222',
+  transaction_id=(SELECT id FROM transactions WHERE external_ref='r13s:sell'),
+  symbol='SELLCASH', sold_date='2026-12-02'
+WHERE symbol='PHANTOM' AND realized_pnl=-5;
+SET LOCAL ROLE authenticated;
+DO $$ BEGIN
+  IF (SELECT status FROM dry_run_historical_fifo_audit() WHERE symbol='SELLCASH') IS DISTINCT FROM 'orphan_history'
+    OR EXISTS (SELECT FROM get_active_wash_sale_locks('2026-12-31') WHERE symbol='SELLCASH')
+    THEN RAISE EXCEPTION 'Allocation with mismatched owner was trusted'; END IF;
+END $$;
+
+RESET ROLE;
+UPDATE lot_sale_allocations SET user_id='11111111-1111-1111-1111-111111111111'
+WHERE symbol='SELLCASH' AND realized_pnl=-5;
+SET LOCAL ROLE authenticated;
+DO $$ DECLARE bad text;
+BEGIN
+  IF (SELECT status FROM dry_run_historical_fifo_audit() WHERE symbol='SELLCASH') IS DISTINCT FROM 'orphan_history'
+    OR EXISTS (SELECT FROM get_active_wash_sale_locks('2026-12-31') WHERE symbol='SELLCASH')
+    THEN RAISE EXCEPTION 'Extra allocation on valid sale caused phantom lock'; END IF;
+
+  FOREACH bad IN ARRAY ARRAY['A@MD','A..MD','AMD.','-AMD','A MD','A//MD','Aß'] LOOP
+    BEGIN
+      PERFORM import_robinhood_csv(jsonb_build_array(
+        '{"externalRef":"rollback:good","symbol":"BRK-B","action":"buy","activityDate":"2026-12-01","shares":1,"price":10,"amount":10,"rowOrder":1}'::jsonb,
+        jsonb_build_object('externalRef','rollback:bad','symbol',bad,'action','buy','activityDate','2026-12-01',
+                           'shares',1,'price',10,'amount',10,'rowOrder',2)));
+      RAISE EXCEPTION 'Malformed instrument accepted %', bad;
+    EXCEPTION WHEN OTHERS THEN
+      IF SQLERRM NOT LIKE 'Invalid CSV economics or symbol%' THEN RAISE; END IF;
+    END;
+    IF EXISTS (SELECT FROM transactions WHERE external_ref='rollback:good')
+      THEN RAISE EXCEPTION 'Malformed import leaked earlier rows'; END IF;
+  END LOOP;
+  IF has_function_privilege('authenticated','public.reconcile_alert_delivery(text,integer,text,boolean)','EXECUTE')
+     OR has_function_privilege('anon','public.reconcile_alert_delivery(text,integer,text,boolean)','EXECUTE')
+     OR has_function_privilege('authenticated','private.rebuild_symbol_fifo_internal(uuid,text)','EXECUTE')
+     THEN RAISE EXCEPTION 'Unexpected reconciliation or rebuild privileges'; END IF;
+END $$;
+SET LOCAL request.jwt.claims = '{"sub":"22222222-2222-2222-2222-222222222222","role":"authenticated"}';
+DO $$ BEGIN
+  IF EXISTS (SELECT FROM get_active_wash_sale_locks('2026-12-31'))
+    OR EXISTS (SELECT FROM dry_run_historical_fifo_audit()) THEN RAISE EXCEPTION 'Ledger data leaked to friend'; END IF;
 END $$;
 
 ROLLBACK;

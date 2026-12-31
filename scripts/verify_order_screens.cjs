@@ -7,10 +7,19 @@ const web = path.resolve(__dirname, "../apps/web");
 const fromWeb = Module.createRequire(path.join(web, "package.json"));
 const ts = fromWeb("typescript");
 const { JSDOM } = fromWeb("jsdom");
-const dom = new JSDOM("<body><main></main></body>", { url: "http://localhost" });
-Object.assign(global, { window: dom.window, document: dom.window.document,
+const dom = new JSDOM("<body><main></main></body>", { url: "http://localhost", pretendToBeVisual:true });
+Object.assign(global, { self: dom.window, window: dom.window, document: dom.window.document,
+  requestAnimationFrame: dom.window.requestAnimationFrame, cancelAnimationFrame: dom.window.cancelAnimationFrame,
+  ResizeObserver: class { observe() {} disconnect() {} },
+  getComputedStyle: dom.window.getComputedStyle, Node: dom.window.Node,
+  Element: dom.window.Element, ShadowRoot: dom.window.ShadowRoot, Document: dom.window.Document,
+  DocumentFragment: dom.window.DocumentFragment, HTMLSlotElement: dom.window.HTMLSlotElement,
+  NodeFilter: dom.window.NodeFilter, HTMLInputElement: dom.window.HTMLInputElement,
+  EventTarget: dom.window.EventTarget, CustomEvent: dom.window.CustomEvent, Event: dom.window.Event,
   HTMLElement: dom.window.HTMLElement, MutationObserver: dom.window.MutationObserver,
   IS_REACT_ACT_ENVIRONMENT: true });
+// jsdom has no layout engine. Provide a nonzero chart container for Strategy.
+dom.window.HTMLElement.prototype.getBoundingClientRect = () => ({x:0,y:0,width:800,height:400,top:0,left:0,right:800,bottom:400});
 const React = fromWeb("react");
 const { createRoot } = fromWeb("react-dom/client");
 const source = path.join(web, "src");
@@ -75,7 +84,102 @@ function clientProps(node) {
   if (typeof node.type === "function" && node.type.name.endsWith("Client")) return node.props;
   return React.Children.toArray(node.props.children).map(clientProps).find(Boolean);
 }
+async function verifyOrderSafety() {
+  const amd = {symbol:"AMD", status:"active", last_price:100, regular_price_updated_at:stamp,
+    updated_at:stamp, company_name:"AMD", sector:"Tech", quality_momentum_score:90,
+    momentum_12_1_pct:25, rsi_14:50, above_200ma:true, return_1y_pct:30, stress_worst_90d_pct:-15};
+  const locks = ["VOO","SGOV","SHV"].map(symbol => ({
+    symbol, latest_loss_date:symbol === "VOO" ? null : "2026-12-02",
+    clear_date:symbol === "VOO" ? "2026-12-03" : "2099-01-01"
+  }));
+  for (const name of ["portfolio","playbook","strategy"]) {
+    const page = fromWeb(path.join(source, "app", name, "page.tsx")).default;
+    db = fixture();
+    db.tables.shared_tickers[0] = {...spy, regular_price_updated_at:stamp};
+    db.tables.shared_tickers.push({...amd, status:"hydrating"});
+    db.tables.seasonal_top50_picks = [amd];
+    db.tables.news_events = [{symbol:"SPY",severity_score:9,headline:"Test",published_at:stamp}];
+    db.rpc = async method => ok(method === "get_active_wash_sale_locks" ? locks : []);
+    const props = clientProps(await page());
+    assert.equal((props.livePrices ?? props.corePrices).AMD, undefined, name);
+    db.tables.shared_tickers.pop();
+    db.tables.shared_tickers.push(amd);
+    const root = createRoot(container);
+    await React.act(async () => root.render(await page()));
+    assert.match(container.textContent, /Purchases blocked for VOO/);
+    const plan = currentPlans.at(-1).result;
+    assert.equal(plan.coreOrders.find(x => x.symbol === "VOO").recommendedUsd, 0);
+    assert.equal(plan.reserveSymbol, "CASH");
+    if (name === "playbook") {
+      assert.match(container.textContent, /Park 30% in CASH/);
+      assert.doesNotMatch(container.textContent, /park [^.!]{0,35}in (SGOV|SHV)/i);
+    }
+    if (name !== "strategy") {
+      await React.act(async () => findButton(name === "portfolio" ? "Before You Buy" : "Confirm Actual Fills").click());
+      const dialog = document.querySelector('[role="dialog"]');
+      assert.ok(dialog);
+      if (name === "portfolio") {
+        assert.match(dialog.textContent, /Purchase paused/);
+        assert.doesNotMatch(dialog.textContent, /Place manually in Robinhood/);
+      } else {
+        assert.match(dialog.textContent, /QQQM/);
+        assert.doesNotMatch(dialog.textContent, /\b(VOO|SGOV|SHV|CASH)\b/);
+      }
+      await React.act(async () => [...dialog.querySelectorAll("button")].find(b => b.textContent === "Close").click());
+    }
+    function verifyCandidate(eligible) {
+      if (name === "portfolio") {
+        const label = [...container.querySelectorAll("div")].find(el => el.textContent === "Allocate to Satellite");
+        assert.equal(label.nextElementSibling.textContent, eligible ? "$61.00" : "$0.00");
+      } else {
+        const links = container.querySelectorAll('a[href="/ticker/AMD"]');
+        assert.equal(links.length > 0, eligible, name + " AMD order eligibility");
+      }
+    }
+    verifyCandidate(true);
+    for (const patch of [{status:"archived",last_price:null}, {status:"hydrating"},
+                         {last_price:null}, {regular_price_updated_at:spy.regular_price_updated_at}]) {
+      await React.act(async () => realtime({new:{...amd, ...patch}}));
+      verifyCandidate(false);
+      await React.act(async () => realtime({new:amd}));
+      verifyCandidate(true);
+    }
+    await React.act(async () => root.unmount());
+  }
+  console.log("Rendered Portfolio, Playbook and Strategy evidence, reserve and Realtime checks passed.");
+}
+
+async function verifyLeaderboard() {
+  const {SandboxClient} = fromWeb(path.join(source, "components/sandbox-client.tsx"));
+  db = fixture();
+  const root = createRoot(container);
+  const trades = ["owner","friend"].map(id => ({id,user_id:id,symbol:"QQQ",status:"open",
+    entry_price:100,stake_amount:100,spy_entry_price:500,profit_target_pct:20,stop_loss_pct:8,
+    created_at:stamp,opened_at:stamp,profiles:{display_name:id}}));
+  await React.act(async () => root.render(React.createElement(SandboxClient, {
+    profile:{id:"owner"}, initialTrades:trades,initialPrices:{QQQ:110},spyLivePrice:null,
+    qqqLivePrice:110,spyReturn1yPct:null,qqqReturn1yPct:null,previewMode:false
+  })));
+  function check(expected) {
+    const rows = [...container.querySelectorAll("table")].at(-1).querySelectorAll("tbody tr");
+    assert.equal(rows.length, 2);
+    for (const row of rows) {
+      assert.match(row.cells[3].textContent, /\+10\.00%/);
+      assert.deepEqual([row.cells[4].textContent,row.cells[5].textContent],expected);
+    }
+  }
+  check(["N/A","N/A"]);
+  await React.act(async () => realtime({new:{symbol:"SPY",status:"active",last_price:500}}));
+  check(["0.00%","+10.00%"]);
+  await React.act(async () => realtime({new:{symbol:"SPY",status:"archived",last_price:null}}));
+  check(["N/A","N/A"]);
+  await React.act(async () => root.unmount());
+  console.log("Rendered two-investor leaderboard missing, flat and removed SPY passed.");
+}
+
 async function main() {
+  await verifyOrderSafety();
+  await verifyLeaderboard();
   for (const name of ["portfolio","playbook","strategy"]) {
     const page = fromWeb(path.join(source, "app", name, "page.tsx")).default;
     db = fixture();

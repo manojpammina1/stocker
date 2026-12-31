@@ -24,6 +24,42 @@ export function isFreshRegularObservation(stamp: string | null | undefined, now 
   return age >= 0 && age <= 5 * 86400000;
 }
 
+export interface OrderTicker {
+  symbol: string;
+  status: string;
+  last_price: number | null;
+  regular_price_updated_at?: string | null;
+  ma_200?: number | null;
+  high_52w?: number | null;
+}
+
+export function orderPrice(row: Partial<OrderTicker>): number | null {
+  const price = row.last_price;
+  return row.status === "active" && isFreshRegularObservation(row.regular_price_updated_at) &&
+    typeof price === "number" && Number.isFinite(price) && price > 0 ? price : null;
+}
+
+// A tracked ticker always supersedes the seasonal cache, including when
+// archived, hydrating or missing a current regular-session observation.
+export function orderSnapshot(picks: SeasonalTop50Pick[], rows: OrderTicker[]) {
+  const prices: Record<string, number> = {};
+  const inactive: string[] = [];
+  for (const pick of picks) {
+    const price = orderPrice({ status: "active", last_price: pick.last_price, regular_price_updated_at: pick.updated_at });
+    if (price !== null) prices[pick.symbol.toUpperCase()] = price;
+  }
+  for (const row of rows) {
+    const symbol = row.symbol.toUpperCase();
+    const price = orderPrice(row);
+    if (price === null) {
+      delete prices[symbol];
+      inactive.push(symbol);
+    } else prices[symbol] = price;
+  }
+  const spy = rows.find(row => row.symbol.toUpperCase() === "SPY" && row.status === "active");
+  return { prices, inactive, spy };
+}
+
 export function incompleteValuation(lots: PortfolioLot[], prices: Record<string, number>,
   summary: SqlPortfolioSummaryRow[], today: string): boolean {
   const byId = new Map(summary.map(row => [row.lot_id, row]));
@@ -112,7 +148,7 @@ export interface PersonalizedCoreOrder {
 
 export interface SqlWashSaleLock {
   symbol: string;
-  latest_loss_date?: string;
+  latest_loss_date?: string | null; // null means reconciliation is required, with no timed release
   clear_date: string;
 }
 
@@ -134,7 +170,7 @@ export interface PersonalizedPlanSummary {
   reserveSymbol: string; // 'SGOV', 'SHV', or 'CASH' if SGOV/SHV are wash-sale locked!
   coreOrders: PersonalizedCoreOrder[];
   overweightSymbols: { symbol: string; pct: number; marketValue: number }[];
-  washSaleLocked: { symbol: string; clearDate: string }[];
+  washSaleLocked: { symbol: string; clearDate: string | null }[];
   trailingStopAlerts: { symbol: string; pnlPct: number; marketValue: number }[];
   longTermReadyCount: number;
   heldBySymbol: Record<
@@ -388,9 +424,9 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
     }
 
     const rawDate = cols[idx.date] || "";
-    const rawInstrument = (cols[idx.instrument] || "").trim().toUpperCase();
+    const rawInstrument = (cols[idx.instrument] || "").trim();
     // Normalize share-class slash notation (e.g. BRK/B -> BRK-B) and strictly reject malformed symbols (e.g. A@MD)
-    const symbol = rawInstrument.replace(/\//g, "-");
+    const symbol = rawInstrument.replace(/\//g, "-").toUpperCase();
     const transCode = (cols[idx.transCode] || "").trim().toUpperCase();
     const description = (idx.description >= 0 ? cols[idx.description] || "" : "")
       .replace(/\s+/g, " ")
@@ -401,7 +437,7 @@ export function parseRobinhoodCsv(csvText: string, asOfDateStr?: string): Robinh
       continue;
     }
 
-    if (symbol && (symbol === "CASH" || !/^[A-Z0-9][A-Z0-9.-]*$/.test(symbol))) {
+    if (symbol && (symbol === "CASH" || !/^[a-zA-Z0-9]+(?:[./-][a-zA-Z0-9]+)*$/.test(rawInstrument))) {
       errors.push(`Row ${i + 1}: Invalid instrument symbol "${rawInstrument}".`);
       continue;
     }
@@ -751,6 +787,7 @@ export function computePersonalizedNextMonthPlan(params: {
   sqlSummary?: SqlPortfolioSummaryRow[];
   recentTransactions: TransactionRecord[];
   sqlWashSaleLocks?: SqlWashSaleLock[];
+  unavailableSymbols?: ReadonlySet<string>;
   livePrices: Record<string, number>;
   monthlyBudget: number;
   coreTargetPct?: number;
@@ -839,15 +876,19 @@ export function computePersonalizedNextMonthPlan(params: {
   // Inclusive 30-day Wash-Sale check (IRS Pub 550):
   // H7: Merge SQL lot-level loss locks (catches mixed-lot losses inside profitable net sales!)
   // with recent sell transactions, always preserving the LATEST clearDate per symbol!
-  const washClearBySymbol = new Map<string, string>();
+  const washClearBySymbol = new Map<string, string | null>();
   const msPerDay = 1000 * 60 * 60 * 24;
 
   for (const lock of sqlWashSaleLocks) {
     const sym = (lock.symbol || "").trim().toUpperCase();
+    if (sym && lock.latest_loss_date === null) {
+      washClearBySymbol.set(sym, null);
+      continue;
+    }
     const clearDate = normalizeDate(String(lock.clear_date || "").slice(0, 10));
     if (!sym || !clearDate || clearDate <= todayIso) continue;
     const prev = washClearBySymbol.get(sym);
-    if (!prev || clearDate > prev) {
+    if (prev === undefined || (prev !== null && clearDate > prev)) {
       washClearBySymbol.set(sym, clearDate);
     }
   }
@@ -868,7 +909,7 @@ export function computePersonalizedNextMonthPlan(params: {
       const sym = tx.symbol.toUpperCase();
       const clearDate = new Date(saleUtc + 31 * msPerDay).toISOString().slice(0, 10);
       const prev = washClearBySymbol.get(sym);
-      if (!prev || clearDate > prev) {
+      if (prev === undefined || (prev !== null && clearDate > prev)) {
         washClearBySymbol.set(sym, clearDate);
       }
     }
@@ -882,9 +923,10 @@ export function computePersonalizedNextMonthPlan(params: {
     .map(([symbol, clearDate]) => ({ symbol, clearDate }));
 
   // Never propose a wash-sale-locked SGOV as the reserve parking vehicle!
-  const reserveSymbol = !washLockedSet.has("SGOV")
+  const unavailable = (symbol: string) => washLockedSet.has(symbol) || params.unavailableSymbols?.has(symbol);
+  const reserveSymbol = !unavailable("SGOV")
     ? "SGOV"
-    : !washLockedSet.has("SHV")
+    : !unavailable("SHV")
     ? "SHV"
     : "CASH";
 
@@ -902,7 +944,7 @@ export function computePersonalizedNextMonthPlan(params: {
   const recommendedSatUsd = safeBudget - recommendedCoreUsd;
 
   // Core allocation respecting wash-sale locks on Core ETFs too (H7 & N4: never bypass when all locked!)
-  const unlockedSpecs = coreSpecs.filter((s) => !washLockedSet.has(s.symbol.toUpperCase()));
+  const unlockedSpecs = coreSpecs.filter((s) => !unavailable(s.symbol.toUpperCase()));
   const allCoreLocked = unlockedSpecs.length === 0;
   const lockedCoreReserveUsd = allCoreLocked ? recommendedCoreUsd : 0;
   const allocatableCoreUsd = allCoreLocked ? 0 : recommendedCoreUsd;
@@ -937,14 +979,18 @@ export function computePersonalizedNextMonthPlan(params: {
 
   const coreOrders: PersonalizedCoreOrder[] = coreSpecs.map((s) => {
     const sym = s.symbol.toUpperCase();
-    const locked = washLockedSet.has(sym);
+    const locked = Boolean(unavailable(sym));
     const curVal = heldBySymbol[sym]?.marketValue ?? 0;
     const curPctOfCore = trackedCoreSum > 0 ? (curVal / trackedCoreSum) * 100 : s.targetPctOfCore;
     const baselineUsd = Math.round((baselineCoreUsd * s.targetPctOfCore) / 100);
     const recUsd = locked ? 0 : activeAllocBySym.get(sym) ?? 0;
 
     let rebalanceNote: string | null = null;
-    if (locked) {
+    if (params.unavailableSymbols?.has(sym)) {
+      rebalanceNote = "Ticker unavailable. Purchases paused.";
+    } else if (washClearBySymbol.get(sym) === null) {
+      rebalanceNote = "Reimport the original broker CSV before buying.";
+    } else if (locked) {
       rebalanceNote = allCoreLocked
         ? `30-day Wash-Sale Lock — all Core ETFs locked; cash parked in ${reserveSymbol} Reserve`
         : "30-day Wash-Sale Lock — dollars routed to other Core ETFs";
@@ -1068,7 +1114,7 @@ export function selectPersonalizedSatellites(params: {
       ? Math.max(0, Math.round(coreAllocatedUsd))
       : Math.max(0, Math.round(monthlyBudget) - safeSatUsd);
   const reserveLabel =
-    reserveSymbol === "CASH" ? "Brokerage Cash (SGOV/SHV wash-sale locked)" : `${reserveSymbol} Reserve`;
+    reserveSymbol === "CASH" ? "Brokerage CASH (SGOV/SHV unavailable)" : `${reserveSymbol} Reserve`;
 
   // M2 & R4b: Enforce market regime directly on generated orders — fail closed on UNKNOWN regime too!
   if (marketRegime === "correction" || marketRegime === "systemic_crash" || marketRegime === "unknown") {
@@ -1080,7 +1126,7 @@ export function selectPersonalizedSatellites(params: {
         marketRegime === "unknown"
           ? `Regime Data Unavailable (missing/stale SPY quote or 200-MA/52W High): $${safeSatUsd} Satellite budget safely paused in ${reserveLabel} until SPY data refreshes.`
           : marketRegime === "systemic_crash"
-          ? `Crash Regime active: $${safeSatUsd} Satellite budget parked in ${reserveLabel} (deploy into VOO/QQQM in staged tranches).`
+          ? `Crash Regime active: $${safeSatUsd} Satellite budget parked in ${reserveLabel} pending review of eligible Core orders.`
           : `Correction Regime active (SPY below 200-MA / -10%): $${safeSatUsd} Satellite budget auto-paused into ${reserveLabel}.`,
     };
   }
@@ -1344,7 +1390,7 @@ export function computeSystemicMarketRegime(params: {
       drawdownPct: ddPct,
       belowMa200,
       actionSummary:
-        "Contrarian Wealth Zone: SPY is down ≥20% from 52W highs. NEVER panic-sell Core ETFs — keep monthly Core buys running AND deploy saved SGOV T-Bills back into VOO/QQQM in 3 staged tranches (-20%, -30%, -40%).",
+        "Contrarian Wealth Zone: SPY is down ≥20% from 52W highs. NEVER panic-sell Core ETFs — keep monthly Core buys running AND review eligible Core orders for reserve deployment in 3 staged tranches (-20%, -30%, -40%).",
     };
   }
 
@@ -1358,7 +1404,7 @@ export function computeSystemicMarketRegime(params: {
       drawdownPct: ddPct,
       belowMa200,
       actionSummary:
-        "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. Keep auto-buying Core ETFs cheap, PAUSE new Satellite buys into SGOV T-Bills, and hold compounders unless a fundamental URGENT RISK breaks.",
+        "Price Action Caught It First: SPY broke below its 200-day MA or -10% drawdown. Keep auto-buying Core ETFs cheap, park new Satellite cash in the selected reserve, and hold compounders unless a fundamental URGENT RISK breaks.",
     };
   }
 
@@ -1406,11 +1452,15 @@ export function computeLiveMacroHedgeSignal(
 ): MacroRotationSignal {
   const hedgeSet = new Set<string>(CRISIS_HEDGE_SYMBOLS);
   const blocked = options?.blockedSymbols ?? new Set<string>();
-  const reserveSym = (options?.reserveSymbol || "SGOV").toUpperCase();
+  const selected = options?.reserveSymbol?.toUpperCase();
+  const reserveSym = selected
+    ? (["SGOV", "SHV"].includes(selected) && !blocked.has(selected) ? selected : "CASH")
+    : ["SGOV", "SHV"].find(symbol => !blocked.has(symbol)) ?? "CASH";
   const rawHedges = top50.filter(
     (p) =>
       (hedgeSet.has(p.symbol.toUpperCase()) || p.season_bucket === "crisis_hedge") &&
-      !blocked.has(p.symbol.toUpperCase())
+      !blocked.has(p.symbol.toUpperCase()) && Number(p.last_price) > 0 &&
+      (!RESERVE_ETF_SET.has(p.symbol.toUpperCase()) || p.symbol.toUpperCase() === reserveSym)
   );
 
   const hedges: MacroHedgeRow[] = rawHedges
@@ -1445,16 +1495,12 @@ export function computeLiveMacroHedgeSignal(
       return score(b) - score(a);
     });
 
-  const topHedge = hedges[0] ?? null;
-  const fallbackSymbol = topHedge?.symbol || (reserveSym === "CASH" ? "CASH" : reserveSym);
+  const topHedge = hedges.find(h => h.status === "BUY / HEDGE ZONE" || h.status === "CASH BUNKER") ?? null;
+  const fallbackSymbol = reserveSym;
   const latestAlert = recentUrgentAlerts[0] ?? null;
   const hasActiveUrgentAlert = Boolean(latestAlert && latestAlert.severity_score >= 7);
 
-  const topLabel = topHedge
-    ? `${topHedge.symbol} (12–1 Mom ${topHedge.mom121 >= 0 ? "+" : ""}${topHedge.mom121.toFixed(1)}%, RSI ${topHedge.rsi14.toFixed(0)})`
-    : fallbackSymbol === "CASH"
-    ? "CASH (SGOV & SHV wash-sale locked)"
-    : `${fallbackSymbol} (0–3M T-Bills)`;
+  const topLabel = reserveSym === "CASH" ? "CASH" : reserveSym + " (Treasury ETF)";
 
   if (hasActiveUrgentAlert && latestAlert) {
     const isBroad = CORE_ETF_SET.has(latestAlert.symbol.toUpperCase());
@@ -1487,7 +1533,7 @@ export function computeLiveMacroHedgeSignal(
     alertHeadline: null,
     alertSymbol: null,
     alertSeverity: null,
-    actionTitle: `NORMAL REGIME — Stay 70/30 Balanced Boost (Top Hedge Ready: ${topHedge?.symbol || "SGOV"})`,
+    actionTitle: `NORMAL REGIME — Stay 70/30 Balanced Boost (Top Hedge Ready: ${fallbackSymbol})`,
     actionDetail: `No macro emergency active. Keep your 70% Core + 30% Top 2 Satellites running; ${topLabel} stands ready if war, recession, or inflation risk spikes.`,
     topHedge,
     hedges,

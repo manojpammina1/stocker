@@ -67,9 +67,12 @@ class Provider:
         self.calls = []
         self.reject = True
         self.timeout_discord = False
+        self.disconnect = False
 
     async def post(self, url, **kwargs):
         self.calls.append(url)
+        if self.disconnect and "discord" in url:
+            raise httpx.RemoteProtocolError("Accepted, then connection closed")
         if self.timeout_discord and "discord" in url:
             raise httpx.ReadTimeout("uncertain upstream ack")
         if self.reject and "discord" in url:
@@ -139,6 +142,31 @@ async def main():
     assert stale_row == "2:sent", stale_row
     r6b_row = await db.query("SELECT attempts||':'||status FROM alert_outbox WHERE dedupe_key='r6b:ok:21';")
     assert r6b_row == "2:sent", r6b_row
+
+    # A provider can accept a POST and disconnect before the HTTP response.
+    provider.disconnect = True
+    before = len(provider.calls)
+    ev = {**uncertain_ev, "dedupe_key": "rpc:disconnect"}
+    try:
+        await dispatcher().dispatch_alert(**ev)
+    except RuntimeError as exc:
+        assert "Uncertain provider acknowledgment" in str(exc)
+    else:
+        raise AssertionError("Remote disconnect did not quarantine the delivery")
+    review = "SELECT public.reconcile_alert_delivery('rpc:disconnect', 1, 'discord', true);"
+    assert await db.query(review) == "f"  # live claim
+    await db.query("""UPDATE alert_outbox SET updated_at=now()-interval '5 minutes', next_retry_at=now()
+                      WHERE dedupe_key='rpc:disconnect';""")
+    assert (await dispatcher().dispatch_alert(**ev))["reason"] == "uncertain_acknowledgment"
+    await dispatcher().retry_failed_outbox(limit=20)
+    assert len(provider.calls) == before + 1
+    assert await db.query(review.replace("1,", "2,")) == "f"
+    assert await db.query(review.replace("discord", "resend")) == "f"
+    assert sorted(await asyncio.gather(db.query(review), db.query(review))) == ["f", "t"]
+    provider.disconnect = False
+    await dispatcher().retry_failed_outbox(limit=20)
+    assert provider.calls[before:] == ["https://discord.invalid/test", "https://api.resend.com/emails"]
+    assert await db.query("SELECT status FROM alert_outbox WHERE dedupe_key='rpc:disconnect';") == "sent"
 
     print("Real PostgreSQL claims, concurrent dispatchers, partial quota, backoff, exhaustion, uncertain ack and stale-claim recovery passed.")
 

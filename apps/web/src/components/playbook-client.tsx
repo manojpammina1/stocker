@@ -1,4 +1,6 @@
 "use client";
+
+import { BrokerEvidenceNotice, useOrderQuotes } from "@/components/order-safety";
 import { incompleteValuation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 
 import { useEffect, useMemo, useState } from "react";
@@ -60,6 +62,7 @@ interface PlaybookClientProps {
   initialOwnerLots: PortfolioLot[];
   recentTransactions: TransactionRecord[];
   sqlWashSaleLocks?: SqlWashSaleLock[];
+  inactiveSymbols?: string[];
   washSaleUnavailable?: boolean;
   ledgerLoadError?: string | null;
   recentUrgentAlerts: {
@@ -170,11 +173,12 @@ export function PlaybookClient({
   userId,
   isOwner,
   previewMode,
-  top50,
-  livePrices,
+  top50: ranked,
+  inactiveSymbols = [],
+  livePrices: initialPrices,
   spyMa200,
   spyHigh52w,
-  spyQuoteStale = false,
+  spyQuoteStale: initialSpyStale = false,
   initialOwnerLots,
   sqlSummary: initialSummary = [],
   recentTransactions: initialTransactions,
@@ -184,6 +188,10 @@ export function PlaybookClient({
   recentUrgentAlerts,
 }: PlaybookClientProps) {
   const router = useRouter();
+  const { prices: livePrices, top50, unavailable, spyChanged } = useOrderQuotes(
+    "playbook-live-prices", previewMode, ranked, initialPrices, inactiveSymbols
+  );
+  const spyQuoteStale = spyChanged ? !livePrices.SPY : initialSpyStale;
   const todayEt = getTodayNewYorkIso();
   const [viewTab, setViewTab] = useState<"everyday" | "playbook">("everyday");
   const [phase, setPhase] = useState<"jan_apr" | "may_ramp">("jan_apr");
@@ -258,7 +266,7 @@ export function PlaybookClient({
         supabase.rpc("get_active_wash_sale_locks"),
         supabase.rpc("get_owner_portfolio_summary", { p_live_prices: livePrices }),
       ]);
-      if (sumRes.error || lotsRes.error || txRes.error || washRes.error) {
+      if (sumRes.error || lotsRes.error || txRes.error || washRes.error || !Array.isArray(washRes.data)) {
         setWashSaleUnavailable(Boolean(washRes.error || txRes.error));
         setLedgerLoadError(
           washRes.error?.message ||
@@ -306,6 +314,7 @@ export function PlaybookClient({
         openLots: isOwner ? ownerLots : [],
         recentTransactions: isOwner ? recentTransactions : [],
         sqlWashSaleLocks: isOwner ? sqlWashSaleLocks : [],
+        unavailableSymbols: unavailable,
         livePrices,
         monthlyBudget: ordersPausedForSafety ? 0 : monthlyBudget,
         coreTargetPct: 70,
@@ -317,6 +326,7 @@ export function PlaybookClient({
       ownerLots,
       recentTransactions,
       sqlWashSaleLocks,
+      unavailable,
       livePrices,
       monthlyBudget,
       ordersPausedForSafety,
@@ -383,13 +393,13 @@ export function PlaybookClient({
     const totalReserveOverflow = unallocatedReserveUsd + personalPlan.lockedCoreReserveUsd;
     const reserveDest =
       personalPlan.reserveSymbol === "CASH"
-        ? "Robinhood Brokerage Cash (SGOV & SHV wash-sale locked)"
-        : `${personalPlan.reserveSymbol} (0–3M U.S. T-Bills)`;
+        ? "Robinhood Brokerage CASH (SGOV & SHV unavailable)"
+        : `${personalPlan.reserveSymbol} (Treasury ETF)`;
 
     const coreSummary =
       activeCoreOrders.length > 0
         ? activeCoreOrders.map((c) => `${c.symbol} ($${c.recommendedUsd})`).join(" · ")
-        : `All Core ETFs wash-sale locked → parked in ${reserveDest} ($${personalPlan.lockedCoreReserveUsd})`;
+        : `No eligible Core orders → parked in ${reserveDest} ($${personalPlan.lockedCoreReserveUsd})`;
     const satSummary =
       satelliteOrders.length > 0
         ? satelliteOrders.map((s) => `${s.symbol} ($${s.usd})`).join(" · ")
@@ -417,9 +427,9 @@ export function PlaybookClient({
             title:
               totalReserveOverflow > 0
                 ? `4. Hold Remaining Cash + $${totalReserveOverflow} Monthly Overflow in Brokerage Cash`
-                : "4. Hold Remaining Cash in Robinhood Brokerage Cash (SGOV & SHV Wash-Sale Locked)",
+                : "4. Hold Remaining Cash in Robinhood Brokerage CASH (SGOV & SHV unavailable)",
             detail:
-              "Both SGOV and SHV are under 30-day wash-sale locks. Do NOT place a reserve ETF order until locks clear.",
+              "Neither reserve ETF is eligible. Keep the reserve in CASH until eligibility is verified.",
           };
         }
         return {
@@ -427,7 +437,7 @@ export function PlaybookClient({
           title:
             totalReserveOverflow > 0
               ? `4. Park Optional Initial Reserve + $${totalReserveOverflow} Monthly Overflow in ${personalPlan.reserveSymbol}`
-              : `4. Park Optional Initial Idle Cash Reserve in ${personalPlan.reserveSymbol} (0–3M U.S. T-Bills)`,
+              : `4. Park Optional Initial Idle Cash Reserve in ${personalPlan.reserveSymbol} (Treasury ETF)`,
           detail:
             totalReserveOverflow > 0
               ? `Recurring monthly overflow: $${totalReserveOverflow} from this month's $${monthlyBudget} budget. Optional one-time $1,625 cash park is tracked separately.`
@@ -696,6 +706,7 @@ export function PlaybookClient({
 
   return (
     <div className="space-y-5">
+      {isOwner && <BrokerEvidenceNotice locks={sqlWashSaleLocks} />}
       {/* Clean Header + 2-Tab Switch (Everyday Orders vs Long-Term Playbook) */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
@@ -888,7 +899,7 @@ export function PlaybookClient({
                     ))}
                     {personalPlan.washSaleLocked.map((w) => (
                       <div key={w.symbol}>
-                        • <strong>{w.symbol}</strong> — 30-Day Wash-Sale Lock until {w.clearDate}.
+                        • <strong>{w.symbol}</strong> — {w.clearDate === null ? "Broker reconciliation required" : "Wash-sale lock until " + w.clearDate}.
                       </div>
                     ))}
                     {personalPlan.trailingStopAlerts.map((t) => (
@@ -919,7 +930,7 @@ export function PlaybookClient({
                 </div>
                 <CardTitle className="text-base pt-1">3-ETF Growth Global Core</CardTitle>
                 <CardDescription className="text-xs">
-                  50% VOO · 25% QQQM · 25% VXUS. Buy last trading day (3:30–3:50 PM ET). Never panic-sell.
+                  Only stage eligible orders with a positive dollar amount. Review the current locks first.
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-2.5">
@@ -962,7 +973,7 @@ export function PlaybookClient({
 
                 {personalPlan.lockedCoreReserveUsd > 0 && (
                   <div className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                    All Core ETFs are under 30-day Wash-Sale Lock —{" "}
+                    No eligible Core ETFs —{" "}
                     {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in{" "}
                     {personalPlan.reserveSymbol === "CASH"
                       ? "Robinhood Brokerage Cash (SGOV & SHV locked)"
@@ -991,7 +1002,7 @@ export function PlaybookClient({
                     </div>
                     <div className="text-[11px] text-slate-300 truncate">
                       {personalPlan.reserveSymbol === "CASH"
-                        ? "SGOV & SHV are wash-sale locked — keep idle cash uninvested until lock clears"
+                        ? "SGOV and SHV unavailable. Keep the reserve in CASH."
                         : "Optional $1,500 (Jan–Mar) + $125 Dip Sniper · separate from monthly overflow"}
                     </div>
                   </div>
@@ -1155,7 +1166,7 @@ export function PlaybookClient({
                     ? `ALERT ${macroSignal.alertSeverity}/10 (${macroSignal.alertSymbol})`
                     : "HEDGE RADAR"}
                 </Badge>
-                <span className="text-xs font-semibold text-amber-200">{macroSignal.actionTitle}</span>
+                <span className="text-xs font-semibold text-amber-200">{ordersPausedForSafety ? "Orders paused pending verification" : macroSignal.actionTitle}</span>
               </div>
               <button
                 type="button"
@@ -1165,7 +1176,7 @@ export function PlaybookClient({
                 Checklist &amp; Rules ({completedCount}/{ROBINHOOD_CHECKLIST.length}) →
               </button>
             </div>
-            {macroSignal.hedges.length > 0 && (
+            {!ordersPausedForSafety && macroSignal.hedges.length > 0 && (
               <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
                 {macroSignal.hedges.slice(0, 4).map((h) => (
                   <div
@@ -1400,8 +1411,7 @@ export function PlaybookClient({
               <div className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1">
                 <div className="font-bold text-sky-300">2. Park Extra Cash in the Verified Reserve &ldquo;Dip Sniper&rdquo;</div>
                 <p className="text-slate-300 leading-relaxed">
-                  Put any <em>extra</em> spare cash/bonuses in <strong>{ordersPausedForSafety ? "brokerage cash" : personalPlan.reserveSymbol}</strong> (0–3M T-Bills
-                  earning ~4–5% yield) so it earns interest while waiting for a true sale.
+                  Keep extra savings in <strong>{ordersPausedForSafety ? "brokerage cash" : personalPlan.reserveSymbol}</strong>.
                 </p>
               </div>
               <div className="rounded-lg border border-slate-800 bg-slate-950/75 p-3 space-y-1">
@@ -1493,7 +1503,11 @@ export function PlaybookClient({
       )}
 
       {isOwner && (
-        <Dialog open={fillModalOpen} onOpenChange={setFillModalOpen}>
+        <Dialog
+          open={fillModalOpen && !draftFills.some(row => unavailable.has(row.symbol) ||
+            personalPlan.washSaleLocked.some(lock => lock.symbol === row.symbol))}
+          onOpenChange={setFillModalOpen}
+        >
           <DialogContent className="max-w-2xl bg-slate-950 border-slate-800 text-slate-100">
             <DialogHeader>
               <DialogTitle>Confirm Actual Robinhood Executed Fills</DialogTitle>

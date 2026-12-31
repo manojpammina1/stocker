@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
-import math
 import os
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -22,7 +21,7 @@ from config import MAX_ACTIVE_TICKERS, NEWS_POLL_INTERVAL_MINUTES, WorkerSetting
 from db import SupabaseWorkerDB
 from discovery_engine import DiscoveryEngine
 from finnhub_ws import FinnhubWebSocketClient
-from market_data import MarketDataClient
+from market_data import MarketDataClient, quote_price, regular_observation
 from news_watcher import NewsWatcher
 from playbooks_engine import (
     compute_earnings_playbook,
@@ -86,31 +85,27 @@ async def refresh_active_quotes_job() -> dict[str, int]:
         sym = str(row["symbol"]).upper()
         try:
             quote = await market_data.fetch_quote(sym)
-            raw_last = quote.get("last_price")
-            raw_prev = quote.get("prev_close") if quote.get("prev_close") is not None else row.get("prev_close")
-            if raw_last is None or isinstance(raw_last, bool):
+            if not isinstance(quote, dict):
                 continue
-            last_price = float(raw_last)
-            prev_close: float | None = None
-            if raw_prev is not None and not isinstance(raw_prev, bool):
-                pc = float(raw_prev)
-                if math.isfinite(pc) and pc > 0:
-                    prev_close = pc
-            if quote.get("regular_price_updated_at") and math.isfinite(last_price) and last_price > 0:
-                now_iso = datetime.now(timezone.utc).isoformat()
-                # R5: Update regular_price_updated_at ONLY; NEVER refresh extended_price_updated_at!
-                updated = await db.update(
-                    "shared_tickers",
-                    {"symbol": f"eq.{sym}", "status": "eq.active",
-                     "or": f"(regular_price_updated_at.is.null,regular_price_updated_at.lt.{quote['regular_price_updated_at']})"},
-                    {
-                        "last_price": round(last_price, 4),
-                        "prev_close": round(prev_close, 4) if prev_close is not None else None,
-                        "regular_price_updated_at": quote["regular_price_updated_at"],
-                        "updated_at": now_iso,
-                    },
-                )
-                refreshed += bool(updated)
+            last_price = quote_price(quote.get("last_price"))
+            observed = regular_observation(quote.get("regular_price_updated_at"))
+            if last_price is None or observed is None:
+                continue
+            values = {
+                "last_price": round(last_price, 4),
+                "regular_price_updated_at": observed,
+                "updated_at": datetime.now(timezone.utc).isoformat(),
+            }
+            prev_close = quote_price(quote.get("prev_close"))
+            if prev_close is not None:
+                values["prev_close"] = round(prev_close, 4)
+            updated = await db.update(
+                "shared_tickers",
+                {"symbol": f"eq.{sym}", "status": "eq.active",
+                 "or": f"(regular_price_updated_at.is.null,regular_price_updated_at.lt.{observed})"},
+                values,
+            )
+            refreshed += bool(updated)
         except Exception as exc:
             logger.warning("Quote refresh failed for %s: %s", sym, redact_exc(exc))
     return {"refreshed": refreshed}

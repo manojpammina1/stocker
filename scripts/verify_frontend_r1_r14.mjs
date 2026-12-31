@@ -426,6 +426,26 @@ const badSymbol = parseRobinhoodCsv([
 ].join("\n"), "2026-12-29");
 assert.equal(badSymbol.rows.length, 0);
 assert.match(badSymbol.errors.join("\n"), /A@MD/);
+for (const instrument of ["A..MD","AMD.","A MD","A//MD","-AMD","Aß","BRK/-B","brk/b","BRK.B","BRK-B","amd"]) {
+  const parsed = parseRobinhoodCsv([
+    "Activity Date,Instrument,Description,Trans Code,Quantity,Price,Amount",
+    `12/01/2026,${instrument},broker,Buy,1,100,($100.00)`,
+  ].join("\n"), "2026-12-29");
+  if (["brk/b","BRK.B","BRK-B","amd"].includes(instrument)) {
+    assert.deepEqual(parsed.errors, []);
+    assert.equal(parsed.rows[0].symbol, instrument.toUpperCase().replace("/", "-"));
+  } else {
+    assert.equal(parsed.rows.length, 0);
+    assert.ok(parsed.errors.length);
+  }
+}
+const sale = parseRobinhoodCsv(
+  "Activity Date,Instrument,Description,Trans Code,Quantity,Price,Amount\n12/02/2026,CENT,broker,Sell,1,10,$10.01",
+  "2026-12-29"
+);
+assert.deepEqual(sale.errors, []);
+assert.equal(sale.rows[0].amount, 10.01);
+assert.equal(sale.rows[0].fees, 0);
 
 // Finding #4 (777d4bc): Locked SGOV + SHV with severity-9 SPY alert must recommend CASH, never SGOV!
 const lockedMacro = computeLiveMacroHedgeSignal(
@@ -435,6 +455,13 @@ const lockedMacro = computeLiveMacroHedgeSignal(
 );
 assert.doesNotMatch(lockedMacro.actionTitle, /Park 30% in SGOV/i);
 assert.match(lockedMacro.actionTitle, /CASH/);
+for (const reserveSymbol of ["SGOV","SHV","CASH"]) {
+  const blockedSymbols = new Set(reserveSymbol === "SGOV" ? [] : reserveSymbol === "SHV" ? ["SGOV"] : ["SGOV","SHV"]);
+  const normal = computeLiveMacroHedgeSignal([{symbol:"SGOV",last_price:100}], [], {reserveSymbol, blockedSymbols});
+  assert.ok(normal.actionTitle.includes(reserveSymbol));
+  assert.ok(normal.actionDetail.includes(reserveSymbol));
+  for (const blocked of blockedSymbols) assert.ok(!normal.actionTitle.includes(blocked));
+}
 console.log("✅ 777d4bc Audit Regressions PASSED (A@MD rejected, locked SGOV/SHV banner -> CASH)");
 
 const { execFileSync } = await import("node:child_process");

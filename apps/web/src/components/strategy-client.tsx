@@ -1,4 +1,6 @@
 "use client";
+
+import { BrokerEvidenceNotice, useOrderQuotes } from "@/components/order-safety";
 import { incompleteValuation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 
 import { useMemo, useState } from "react";
@@ -47,6 +49,7 @@ interface StrategyClientProps {
   ownerLots?: PortfolioLot[];
   recentTransactions?: TransactionRecord[];
   sqlWashSaleLocks?: SqlWashSaleLock[];
+  inactiveSymbols?: string[];
   washSaleUnavailable?: boolean;
   ledgerLoadError?: string | null;
   top50: SeasonalTop50Pick[];
@@ -270,17 +273,23 @@ export function StrategyClient({
   sqlWashSaleLocks = [],
   washSaleUnavailable = false,
   ledgerLoadError = null,
-  top50,
+  top50: ranked,
+  inactiveSymbols = [],
   holdings,
-  corePrices,
-  spyPrice,
+  corePrices: initialPrices,
+  spyPrice: initialSpy,
   spyMa200 = null,
   spyHigh52w = null,
-  spyQuoteStale = false,
+  spyQuoteStale: initialSpyStale = false,
   watchlistSymbols,
   previewMode,
 }: StrategyClientProps) {
   const router = useRouter();
+  const { prices: corePrices, top50, unavailable, spyChanged } = useOrderQuotes(
+    "strategy-live-prices", previewMode, ranked, initialPrices, inactiveSymbols
+  );
+  const spyQuoteStale = spyChanged ? !corePrices.SPY : initialSpyStale;
+  const spyPrice = spyChanged ? corePrices.SPY || 0 : initialSpy;
   const todayEt = getTodayNewYorkIso();
   const [monthlyBudget, setMonthlyBudget] = useState<number>(500);
   const [corePct, setCorePct] = useState<number>(70);
@@ -318,6 +327,7 @@ export function StrategyClient({
         openLots: isOwner ? ownerLots : [],
         recentTransactions: isOwner ? recentTransactions : [],
         sqlWashSaleLocks: isOwner ? sqlWashSaleLocks : [],
+        unavailableSymbols: unavailable,
         livePrices: corePrices,
         monthlyBudget: safeBudget,
         coreTargetPct: corePct,
@@ -336,6 +346,7 @@ export function StrategyClient({
       ownerLots,
       recentTransactions,
       sqlWashSaleLocks,
+      unavailable,
       corePrices,
       safeBudget,
       corePct,
@@ -429,6 +440,8 @@ export function StrategyClient({
     isOwner,
     personalPlan.heldBySymbol,
     personalPlan.totalValue,
+    personalPlan.reserveSymbol,
+    allocatableCoreUsd,
     marketRegime.regime,
   ]);
 
@@ -594,6 +607,7 @@ export function StrategyClient({
 
   return (
     <div className="space-y-6">
+      {isOwner && <BrokerEvidenceNotice locks={sqlWashSaleLocks} />}
       {banner && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2.5 text-xs text-emerald-200">
           <span>{banner}</span>
@@ -735,7 +749,7 @@ export function StrategyClient({
                           {etf.symbol}
                         </Link>
                         <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-300">
-                          {etf.totalPortfolioPct}% of total · fee {etf.fee}
+                          {etf.washSaleLocked ? "Purchase paused" : etf.totalPortfolioPct + "% of total"} · fee {etf.fee}
                         </span>
                       </div>
                       <span className="text-sm font-bold text-emerald-400">
@@ -768,7 +782,7 @@ export function StrategyClient({
 
               {personalPlan.lockedCoreReserveUsd > 0 && (
                 <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-200">
-                  All Core ETFs are under 30-day Wash-Sale Lock —{" "}
+                  No eligible Core ETFs —{" "}
                   {formatCurrency(personalPlan.lockedCoreReserveUsd, 0)} parked safely in{" "}
                   {personalPlan.reserveSymbol === "CASH"
                     ? "Robinhood Brokerage Cash (SGOV & SHV locked)"
@@ -777,7 +791,7 @@ export function StrategyClient({
               )}
 
               <p className="text-[11px] text-emerald-200/80">
-                Buy on the last trading day of each month (3:30–3:50 PM ET). Never panic-sell Core ETFs.
+                Only stage eligible orders with a positive dollar amount. Review the current locks first.
               </p>
             </div>
 
@@ -800,7 +814,7 @@ export function StrategyClient({
                   {reserveRoutingNote ||
                     `${formatCurrency(unallocatedReserveUsd, 0)} routed to ${
                       personalPlan.reserveSymbol === "CASH"
-                        ? "Brokerage Cash (SGOV & SHV wash-sale locked)"
+                        ? "Brokerage CASH (SGOV & SHV unavailable)"
                         : `${personalPlan.reserveSymbol} Reserve`
                     } to enforce the 15% single-stock limit.`}
                 </div>

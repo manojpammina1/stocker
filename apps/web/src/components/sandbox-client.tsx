@@ -131,7 +131,8 @@ export function SandboxClient({
           ? snap.spy_exit_price
           : null;
       const spyReturnPct: number | null =
-        t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null && spyRefPrice > 0
+        t.spy_entry_price && Number.isFinite(t.spy_entry_price) && t.spy_entry_price > 0 &&
+        spyRefPrice !== null && Number.isFinite(spyRefPrice) && spyRefPrice > 0
           ? ((spyRefPrice - t.spy_entry_price) / t.spy_entry_price) * 100
           : null;
       const alphaVsSpy = spyReturnPct !== null && Number.isFinite(returnPct) ? returnPct - spyReturnPct : NaN;
@@ -157,17 +158,7 @@ export function SandboxClient({
   const myTotalStake = myTrades.reduce((acc, t) => acc + t.stake_amount, 0);
   const myTotalPnl = myTrades.reduce((acc, t) => acc + t.pnlUsd, 0);
   const myReturnPct = myTotalStake > 0 ? (myTotalPnl / myTotalStake) * 100 : 0;
-  const spyTradesWithRef = myTrades.filter((t) => {
-    const snap = (t.factor_snapshot || {}) as { spy_exit_price?: number };
-    const spyRefPrice =
-      t.status === "open"
-        ? spyLivePrice
-        : typeof snap.spy_exit_price === "number" && snap.spy_exit_price > 0
-        ? snap.spy_exit_price
-        : null;
-    return Boolean(t.spy_entry_price && t.spy_entry_price > 0 && spyRefPrice !== null && spyRefPrice > 0);
-  });
-  const hasSpyBenchmark = spyTradesWithRef.length === myTrades.length && myTotalStake > 0;
+  const hasSpyBenchmark = myTotalStake > 0 && myTrades.every(t => t.spyReturnPct !== null);
   const mySpyWeightedPnl = myTrades.reduce(
     (acc, t) => acc + (t.spyReturnPct !== null ? (t.stake_amount * t.spyReturnPct) / 100 : 0),
     0
@@ -472,7 +463,7 @@ export function SandboxClient({
                         {row.count > 0 ? `${row.winRate.toFixed(0)}%` : "—"}
                       </td>
                       <td className="py-2.5 pl-3">
-                        {row.count > 0 ? (
+                        {row.count > 0 && !Number.isFinite(row.avgAlpha) ? "N/A" : row.count > 0 ? (
                           <Badge variant={row.avgAlpha >= 0 ? "success" : "warning"}>
                             {formatPercent(row.avgAlpha)}
                           </Badge>
@@ -589,7 +580,7 @@ export function SandboxClient({
                   <div className="flex justify-between text-[11px] text-slate-400">
                     <span className="text-rose-300">Stop -{t.stop_loss_pct}%</span>
                     <span>
-                      vs SPY: {formatPercent(t.alphaVsSpy)} alpha
+                      vs SPY: {Number.isFinite(t.alphaVsSpy) ? formatPercent(t.alphaVsSpy) : "N/A"} alpha
                     </span>
                     <span className="text-emerald-300">Target +{t.profit_target_pct}%</span>
                   </div>

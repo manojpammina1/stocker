@@ -211,15 +211,13 @@ class AlertDispatcher:
                 resp = await client.post(url, json=payload, headers=headers)
                 resp.raise_for_status()
                 return True
-        except (
-            httpx.ReadTimeout,
-            httpx.ReadError,
-            httpx.WriteError,
-            httpx.WriteTimeout,
-            httpx.RemoteProtocolError,
-            httpx.ProtocolError,
-            httpx.CloseError,
-        ) as exc:
+        except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            # No request reached the provider. SQL can retry after backoff.
+            logger.warning("Alert connection failed: %s", redact_exc(exc))
+            return False
+        except (httpx.TransportError, httpx.DecodingError) as exc:
+            # The remote end may have accepted the request. Leave the durable
+            # channel checkpoint intact until an operator verifies delivery.
             raise RuntimeError("Uncertain provider acknowledgment. Review pending channel before retry.") from exc
         except Exception as exc:
             logger.warning("Alert HTTP delivery failed (%s): %s", redact_text(url), redact_exc(exc))

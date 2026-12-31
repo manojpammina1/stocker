@@ -1,4 +1,4 @@
-import { isFreshRegularObservation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
+import { orderSnapshot, type OrderTicker, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 import { requireAuthenticatedProfile } from "@/lib/supabase/auth";
 import { createServerSupabaseClient } from "@/lib/supabase/server";
 import type { PortfolioLot, SeasonalTop50Pick, SuperInvestorHolding } from "@/lib/types";
@@ -12,6 +12,7 @@ export default async function StrategyPage() {
   const isOwner = profile.role === "owner";
 
   let top50: SeasonalTop50Pick[] = [];
+  let inactiveSymbols: string[] = [];
   let holdings: SuperInvestorHolding[] = [];
   let summary: SqlPortfolioSummaryRow[] = [];
   let ownerLots: PortfolioLot[] = [];
@@ -49,54 +50,20 @@ export default async function StrategyPage() {
 
       top50 = (top50Res.data as SeasonalTop50Pick[] | null) ?? [];
       holdings = (holdingsRes.data as SuperInvestorHolding[] | null) ?? [];
-      const watchRows =
-        (watchRes.data as
-          | {
-              symbol: string;
-              status: string;
-              last_price: number | null;
-              ma_200: number | null;
-              high_52w: number | null;
-              regular_price_updated_at?: string | null;
-            }[]
-          | null) ?? [];
-      const archivedSymbols = new Set(
-        watchRows
-          .filter((r) => String(r.status || "").toLowerCase() === "archived")
-          .map((r) => r.symbol.toUpperCase())
-      );
-      // E4: Exclude archived symbols from Top 50 candidate universe BEFORE ranking/order generation!
-      top50 = top50.filter((p) => !archivedSymbols.has((p.symbol || "").toUpperCase()));
-      const activeWatchRows = watchRows.filter((r) =>
-        ["active", "hydrating"].includes(String(r.status || "").toLowerCase())
-      );
-      watchlistSymbols = activeWatchRows.map((r) => r.symbol);
-
-      for (const p of top50) {
-        const sym = p.symbol?.toUpperCase();
-        if (sym && isFreshRegularObservation(p.updated_at) && !archivedSymbols.has(sym) && p.last_price != null && Number(p.last_price) > 0) {
-          corePrices[sym] = Number(p.last_price);
-        }
+      const watchRows: OrderTicker[] = Array.isArray(watchRes.data) ? watchRes.data : [];
+      if (watchRes.error || !Array.isArray(watchRes.data)) {
+        ledgerLoadError = "Ticker eligibility could not be verified.";
+        top50 = [];
       }
-      for (const r of activeWatchRows) {
-        const sym = r.symbol?.toUpperCase();
-        if (!sym) continue;
-        if (isFreshRegularObservation(r.regular_price_updated_at) && Number(r.last_price) > 0) {
-          corePrices[sym] = Number(r.last_price);
-        } else {
-          delete corePrices[sym];
-        }
-        if (sym === "SPY") {
-          if (r.last_price != null && Number(r.last_price) > 0) spyPrice = Number(r.last_price);
-          if (r.ma_200 != null) spyMa200 = Number(r.ma_200);
-          if (r.high_52w != null) spyHigh52w = Number(r.high_52w);
-          spyQuoteStale = !isFreshRegularObservation(r.regular_price_updated_at) || !(Number(r.last_price) > 0);
-        }
-      }
-      top50 = top50.map(pick => ({...pick, last_price: corePrices[pick.symbol.toUpperCase()] ?? null}));
-      for (const archSym of archivedSymbols) {
-        delete corePrices[archSym];
-      }
+      const snapshot = orderSnapshot(top50, watchRows);
+      Object.assign(corePrices, snapshot.prices);
+      inactiveSymbols = snapshot.inactive;
+      spyMa200 = snapshot.spy?.ma_200 ?? null;
+      spyHigh52w = snapshot.spy?.high_52w ?? null;
+      spyQuoteStale = !snapshot.spy || !corePrices.SPY;
+      spyPrice = corePrices.SPY ?? 0;
+      watchlistSymbols = watchRows.filter(r => ["active", "hydrating"].includes(r.status)).map(r => r.symbol);
+      top50 = top50.map(pick => ({ ...pick, last_price: corePrices[pick.symbol.toUpperCase()] ?? null }));
 
       // H4, H5, H7, R4d: Fetch owner-only holdings, sell transactions, and SQL lot-level wash-sale locks;
       // distinguish empty success from failed RPC!
@@ -118,7 +85,7 @@ export default async function StrategyPage() {
           supabase.rpc("get_owner_portfolio_summary", { p_live_prices: corePrices }),
         ]);
         summary = sumRes.data ?? [];
-        if (sumRes.error || lotsRes.error || txRes.error || washRes.error) {
+        if (sumRes.error || lotsRes.error || txRes.error || washRes.error || !Array.isArray(washRes.data)) {
           washSaleUnavailable = Boolean(washRes.error || txRes.error);
           ledgerLoadError =
             sumRes.error?.message || washRes.error?.message ||
@@ -128,7 +95,7 @@ export default async function StrategyPage() {
         }
         ownerLots = (lotsRes.data as PortfolioLot[] | null) ?? [];
         recentTransactions = (txRes.data as TransactionRecord[] | null) ?? [];
-        sqlWashSaleLocks = (washRes.data as SqlWashSaleLock[] | null) ?? [];
+        sqlWashSaleLocks = Array.isArray(washRes.data) ? washRes.data : [];
       }
     } else if (isOwner) {
       washSaleUnavailable = true;
@@ -148,6 +115,7 @@ export default async function StrategyPage() {
       </div>
 
       <StrategyClient
+        key={JSON.stringify([inactiveSymbols, sqlWashSaleLocks, ledgerLoadError])}
         profile={profile}
         isOwner={isOwner}
         ownerLots={ownerLots}
@@ -157,6 +125,7 @@ export default async function StrategyPage() {
         sqlSummary={summary}
       ledgerLoadError={ledgerLoadError}
         top50={top50}
+        inactiveSymbols={inactiveSymbols}
         holdings={holdings}
         corePrices={corePrices}
         spyPrice={spyPrice}

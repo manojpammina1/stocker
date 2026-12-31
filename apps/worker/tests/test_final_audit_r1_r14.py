@@ -548,6 +548,37 @@ async def test_r5_boolean_quote_price_rejected_before_db_write_and_stop(monkeypa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field,bad", [
+    ("c", x) for x in [True, False, 0, -1, 0.00001, "1", [], {}, None, float("nan"), float("inf"), 10**400]
+] + [("t", x) for x in [True, 0, -1, "1", 1.5, None, 10**30]])
+async def test_malformed_quote_cannot_stop_position(monkeypatch, field, bad):
+    import main
+    from market_data import MarketDataClient
+
+    async def fetch(*args):
+        return {"t": int(time.time()) - 5, "c": 1, field: bad}
+
+    db = _AuditFakeDB()
+    ticker = {"symbol": "AMD", "status": "active", "last_price": 99.0,
+              "regular_price_updated_at": datetime.now(timezone.utc).isoformat()}
+    db.tables["shared_tickers"] = [dict(ticker)]
+    db.tables["virtual_trades"] = [{"symbol": "AMD", "id": "test", "entry_price": 100,
+                                    "stop_loss_pct": 8, "profit_target_pct": 15, "status": "open"}]
+    settings = WorkerSettings(finnhub_api_key="test")
+    md = MarketDataClient(settings, rate_limiter=SlidingWindowRateLimiter())
+    monkeypatch.setattr("alert_dispatcher.classify_market_session", lambda now=None: "regular")
+    monkeypatch.setattr(md, "_finnhub_get", fetch)
+    monkeypatch.setattr(main, "db", db)
+    monkeypatch.setattr(main, "settings", settings)
+    monkeypatch.setattr(main, "market_data", md)
+    assert await main.refresh_active_quotes_job() == {"refreshed": 0}
+    assert db.tables["shared_tickers"] == [ticker]
+    monitor = PositionMonitor(db, AlertDispatcher(WorkerSettings(), db))
+    await monitor.check_positions(market_session="regular")
+    assert db.tables["virtual_trades"][0]["status"] == "open"
+
+
+@pytest.mark.asyncio
 async def test_r6_remote_protocol_disconnect_preserves_pending_channel() -> None:
     """Finding #9 (777d4bc): Disconnect before HTTP response raises uncertain acknowledgment."""
     import httpx

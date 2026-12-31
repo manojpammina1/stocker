@@ -49,7 +49,7 @@ export default async function SandboxPage() {
         [];
       const archivedSymbols = new Set(
         watchRows
-          .filter((r) => String(r.status || "").toLowerCase() === "archived")
+          .filter(r => r.status !== "active" || !Number.isFinite(r.last_price) || !(Number(r.last_price) > 0))
           .map((r) => r.symbol.toUpperCase())
       );
 

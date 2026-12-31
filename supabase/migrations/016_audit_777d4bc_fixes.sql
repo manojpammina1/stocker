@@ -14,6 +14,148 @@
 -- 1. R2: Audit phantom lot_sale_allocations (attached to buy/missing txs)
 -- ---------------------------------------------------------------------------
 
+-- Distribute actual net cash by differencing rounded balances. The last lot
+-- absorbs any rounding residual, so proceeds always sum to the transaction.
+CREATE OR REPLACE FUNCTION private.rebuild_symbol_fifo_internal(
+    p_user_id uuid,
+    p_symbol text
+)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public, private, pg_temp
+AS $$
+DECLARE
+    v_sale record;
+    v_lot record;
+    v_avail numeric(18, 8);
+    v_remaining numeric(18, 8);
+    v_take numeric(18, 8);
+    v_new_rem numeric(18, 8);
+    v_lot_orig numeric(18, 8);
+    v_alloc_acq_fee numeric(18, 6);
+    v_lot_cost numeric(18, 6);
+    v_lot_proceeds numeric(18, 6);
+    v_lot_pnl numeric(18, 6);
+    v_total_realized numeric(18, 6);
+    v_allocated_sum numeric(18, 8);
+    v_sale_date date;
+BEGIN
+    -- Lock all lots for this owner + symbol before resetting
+    PERFORM 1
+    FROM public.portfolio_lots
+    WHERE user_id = p_user_id AND symbol = p_symbol
+    FOR UPDATE;
+
+    -- Remove prior FIFO sale allocations for this symbol
+    DELETE FROM public.lot_sale_allocations a
+    USING public.portfolio_lots l
+    WHERE a.lot_id = l.id
+      AND l.user_id = p_user_id
+      AND l.symbol = p_symbol
+      AND a.user_id = p_user_id AND a.symbol = p_symbol;
+
+    -- Reset all lots back to their immutable original_shares
+    UPDATE public.portfolio_lots
+    SET shares = COALESCE(original_shares, shares),
+        status = 'open',
+        updated_at = NOW()
+    WHERE user_id = p_user_id AND symbol = p_symbol;
+
+    -- Replay every sell transaction strictly chronologically with deterministic tie-breakers
+    FOR v_sale IN
+        SELECT id, shares, price, total_amount, COALESCE(fees, 0) AS fees, executed_at, external_ref
+        FROM public.transactions
+        WHERE user_id = p_user_id
+          AND symbol = p_symbol
+          AND action = 'sell'
+        ORDER BY (executed_at AT TIME ZONE 'UTC')::date ASC,
+                 execution_seq ASC,
+                 executed_at ASC,
+                 COALESCE(external_ref, '') ASC
+    LOOP
+        v_sale_date := (v_sale.executed_at AT TIME ZONE 'UTC')::date;
+
+        SELECT COALESCE(SUM(shares), 0) INTO v_avail
+        FROM public.portfolio_lots
+        WHERE user_id = p_user_id
+          AND symbol = p_symbol
+          AND status IN ('open', 'partial')
+          AND shares > 0
+          AND purchase_date <= v_sale_date;
+
+        IF v_avail < v_sale.shares THEN
+            RAISE EXCEPTION 'Historical FIFO rebuild failed for % on %: sell of % shares exceeds available % shares acquired on or before %.',
+                p_symbol, v_sale_date, v_sale.shares, v_avail, v_sale_date;
+        END IF;
+
+        v_remaining := v_sale.shares;
+        v_total_realized := 0;
+
+        FOR v_lot IN
+            SELECT id, shares, COALESCE(original_shares, shares) AS orig_shares,
+                   entry_price, COALESCE(acquisition_fees, 0) AS acq_fees, purchase_date
+            FROM public.portfolio_lots
+            WHERE user_id = p_user_id
+              AND symbol = p_symbol
+              AND status IN ('open', 'partial')
+              AND shares > 0
+              AND purchase_date <= v_sale_date
+            ORDER BY purchase_date ASC,
+                     execution_seq ASC,
+                     entry_price ASC,
+                     COALESCE(manual_ref, csv_ref, external_ref, '') ASC
+            FOR UPDATE
+        LOOP
+            EXIT WHEN v_remaining = 0;
+
+            v_take := LEAST(v_lot.shares, v_remaining);
+            v_new_rem := v_lot.shares - v_take;
+            v_lot_orig := GREATEST(v_lot.orig_shares, v_lot.shares);
+            v_alloc_acq_fee := CASE
+                WHEN v_lot_orig > 0 THEN v_lot.acq_fees * (v_take / v_lot_orig)
+                ELSE 0
+            END;
+            v_lot_cost := (v_take * v_lot.entry_price) + v_alloc_acq_fee;
+            v_lot_proceeds := round(v_sale.total_amount * (v_remaining / v_sale.shares), 4)
+                    - round(v_sale.total_amount * ((v_remaining - v_take) / v_sale.shares), 4);
+            v_lot_pnl := v_lot_proceeds - v_lot_cost;
+            v_total_realized := v_total_realized + v_lot_pnl;
+
+            UPDATE public.portfolio_lots
+            SET shares = v_new_rem,
+                status = CASE WHEN v_new_rem = 0 THEN 'closed' ELSE 'partial' END,
+                updated_at = NOW()
+            WHERE id = v_lot.id;
+
+            INSERT INTO public.lot_sale_allocations (
+                user_id, lot_id, transaction_id, symbol,
+                shares_sold, cost_basis, proceeds, realized_pnl, sold_date, is_long_term
+            ) VALUES (
+                p_user_id, v_lot.id, v_sale.id, p_symbol,
+                v_take, ROUND(v_lot_cost, 4), ROUND(v_lot_proceeds, 4), ROUND(v_lot_pnl, 4),
+                v_sale_date, public.is_long_term_eligible(v_lot.purchase_date, v_sale_date)
+            );
+
+            v_remaining := v_remaining - v_take;
+        END LOOP;
+
+        SELECT COALESCE(SUM(shares_sold), 0) INTO v_allocated_sum
+        FROM public.lot_sale_allocations
+        WHERE transaction_id = v_sale.id;
+
+        IF v_remaining <> 0 OR v_allocated_sum <> v_sale.shares THEN
+            RAISE EXCEPTION 'Historical FIFO rebuild invariant failed for % on %: sold %, allocated %, residual %.',
+                p_symbol, v_sale_date, v_sale.shares, v_allocated_sum, v_remaining;
+        END IF;
+
+        UPDATE public.transactions
+        SET realized_pnl = ROUND(v_total_realized, 2)
+        WHERE id = v_sale.id;
+    END LOOP;
+END;
+$$;
+
 CREATE OR REPLACE FUNCTION private.audit_symbol_fifo_readonly(
     p_user_id uuid,
     p_symbol text
@@ -64,18 +206,23 @@ DECLARE
     v_expected_count integer;
     v_wrong_allocation boolean;
     v_mismatches jsonb := '[]'::jsonb;
+    v_loss_dates date[] := '{}';
 BEGIN
-    -- R2: Detect phantom/orphan allocations attached to non-sell or nonexistent transactions
-    SELECT COUNT(*) INTO v_phantom_allocs
+    -- Inspect all three endpoints. A foreign allocation can otherwise be
+    -- invisible to the owner while still being deleted by a definer rebuild.
+    SELECT count(*) INTO v_phantom_allocs
     FROM public.lot_sale_allocations a
-    LEFT JOIN public.transactions t
-      ON t.id = a.transaction_id
-     AND t.user_id = p_user_id
-     AND t.symbol = p_symbol
-     AND t.action = 'sell'
-    WHERE a.user_id = p_user_id
-      AND a.symbol = p_symbol
-      AND t.id IS NULL;
+    LEFT JOIN public.transactions t ON t.id = a.transaction_id
+    LEFT JOIN public.portfolio_lots l ON l.id = a.lot_id
+    WHERE ((a.user_id = p_user_id AND a.symbol = p_symbol)
+        OR (t.user_id = p_user_id AND t.symbol = p_symbol)
+        OR (l.user_id = p_user_id AND l.symbol = p_symbol))
+      AND (t.action IS DISTINCT FROM 'sell'
+        OR (t.user_id, t.symbol) IS DISTINCT FROM (a.user_id, a.symbol)
+        OR (l.user_id, l.symbol) IS DISTINCT FROM (a.user_id, a.symbol)
+        OR a.sold_date IS DISTINCT FROM (t.executed_at AT TIME ZONE 'UTC')::date
+        OR a.sold_date < l.purchase_date
+        OR a.shares_sold > t.shares OR a.shares_sold > l.original_shares);
 
     -- Flag corporate-action notes or same-day ambiguous ordering
     SELECT EXISTS (
@@ -129,7 +276,7 @@ BEGIN
     END LOOP;
 
     FOR v_sale IN
-        SELECT t.id, t.shares, t.price, COALESCE(t.fees, 0) AS fees, t.realized_pnl, t.executed_at, t.external_ref
+        SELECT t.id, t.shares, t.price, t.total_amount, COALESCE(t.fees, 0) AS fees, t.realized_pnl, t.executed_at, t.external_ref
         FROM public.transactions t
         WHERE t.user_id = p_user_id
           AND t.symbol = p_symbol
@@ -172,7 +319,8 @@ BEGIN
                     WHEN v_lot_orig[v_i] > 0 THEN v_lot_fees[v_i] * (v_take / v_lot_orig[v_i])
                     ELSE 0
                 END;
-                v_lot_proceeds := (v_take * v_sale.price) - (v_sale.fees * (v_take / v_sale.shares));
+                v_lot_proceeds := round(v_sale.total_amount * (v_remaining / v_sale.shares), 4)
+                    - round(v_sale.total_amount * ((v_remaining - v_take) / v_sale.shares), 4);
                 v_lot_pnl := v_lot_proceeds - v_lot_cost;
                 v_total_realized := v_total_realized + v_lot_pnl;
                 v_expected_count := v_expected_count + 1;
@@ -186,6 +334,8 @@ BEGIN
                       AND a.is_long_term = public.is_long_term_eligible(v_lot_pdate[v_i], v_sale_date)
                 ) THEN
                     v_wrong_allocation := true;
+                ELSIF round(v_lot_pnl, 4) < 0 THEN
+                    v_loss_dates := array_append(v_loss_dates, v_sale_date);
                 END IF;
                 v_remaining := v_remaining - v_take;
             END IF;
@@ -196,6 +346,9 @@ BEGIN
         FROM public.lot_sale_allocations
         WHERE transaction_id = v_sale.id;
 
+        IF v_alloc_count > v_expected_count THEN
+            v_phantom_allocs := v_phantom_allocs + v_alloc_count - v_expected_count;
+        END IF;
         IF v_sale.realized_pnl IS DISTINCT FROM ROUND(v_total_realized, 2)
            OR v_wrong_allocation OR v_alloc_count <> v_expected_count
            OR ABS(v_alloc_pnl_sum - ROUND(v_total_realized, 4)) > 0.01
@@ -253,6 +406,7 @@ BEGIN
         jsonb_build_object(
             'incomplete_reason', v_incomplete_msg,
             'phantom_allocations', v_phantom_allocs,
+            'verified_loss_dates', v_loss_dates,
             'corporate_action_flagged', v_corp_action,
             'ambiguous_ordering', v_ambiguous,
             'sale_mismatches', v_mismatches
@@ -287,18 +441,9 @@ BEGIN
             SELECT UPPER(t.symbol) AS sym
             FROM public.transactions t
             WHERE t.user_id = v_uid
-              AND t.symbol IS NOT NULL
-              AND (
-                  t.action = 'sell'
-                  OR (
-                      t.action = 'buy'
-                      AND split_part(COALESCE(t.external_ref, ''), '#', 1) ~ '^rh:[0-9-]+:buy:[A-Z0-9.-]+:[0-9.]+:[0-9.]+:[0-9.]+$'
-                      AND (
-                          split_part(t.external_ref, ':', 6)::numeric <> t.price
-                          OR split_part(split_part(t.external_ref, '#', 1), ':', 7)::numeric <> t.total_amount
-                      )
-                  )
-              )
+              AND t.action IN ('buy', 'sell')
+            UNION
+            SELECT UPPER(l.symbol) FROM public.portfolio_lots l WHERE l.user_id = v_uid
             UNION
             SELECT UPPER(a.symbol) AS sym
             FROM public.lot_sale_allocations a
@@ -330,20 +475,19 @@ STABLE
 SECURITY INVOKER
 SET search_path = public, private, pg_temp
 AS $$
-    WITH lot_losses AS (
-        -- R2: Require matching sell transaction so phantom allocations on buy rows never lock!
-        SELECT UPPER(a.symbol) AS symbol, a.sold_date AS loss_date
+    -- Only matching FIFO legs can establish a loss, even when the same
+    -- transaction also has spurious allocations. Limit audits to candidates.
+    WITH candidates AS (
+        SELECT DISTINCT a.symbol
         FROM public.lot_sale_allocations a
-        INNER JOIN public.transactions t
-          ON t.id = a.transaction_id
-         AND t.user_id = a.user_id
-         AND UPPER(t.symbol) = UPPER(a.symbol)
-         AND t.action = 'sell'
-        WHERE private.is_owner()
-          AND a.user_id = auth.uid()
-          AND a.realized_pnl < 0
-          AND a.sold_date <= p_as_of
-          AND (p_as_of - a.sold_date) <= 30
+        WHERE private.is_owner() AND a.user_id = auth.uid()
+          AND a.realized_pnl < 0 AND a.sold_date BETWEEN p_as_of - 30 AND p_as_of
+    ), lot_losses AS (
+        SELECT c.symbol, d.loss_date::date
+        FROM candidates c
+        CROSS JOIN LATERAL private.audit_owner_symbol_fifo_readonly(c.symbol) f
+        CROSS JOIN LATERAL jsonb_array_elements_text(f.details->'verified_loss_dates') d(loss_date)
+        WHERE d.loss_date::date BETWEEN p_as_of - 30 AND p_as_of
     ),
     legacy_tx_losses AS (
         SELECT UPPER(t.symbol) AS symbol, (t.executed_at AT TIME ZONE 'UTC')::date AS loss_date
@@ -355,22 +499,16 @@ AS $$
           AND (t.realized_pnl IS NULL OR t.realized_pnl < 0)
           AND (t.executed_at AT TIME ZONE 'UTC')::date <= p_as_of
           AND (p_as_of - (t.executed_at AT TIME ZONE 'UTC')::date) <= 30
-          AND NOT EXISTS (
+          AND (t.realized_pnl < 0 OR NOT EXISTS (
               SELECT 1 FROM public.lot_sale_allocations a WHERE a.transaction_id = t.id
-          )
+                AND a.user_id = t.user_id AND a.symbol = t.symbol
+          ))
     ),
     unresolved_broker_evidence AS (
         -- R1/R4: Unresolved pre-014 broker reconciliation may conceal a realized loss.
         -- Fail closed and block purchases of this symbol until authoritative CSV evidence is replayed.
-        SELECT UPPER(b.symbol) AS symbol,
-               COALESCE(MAX((s.executed_at AT TIME ZONE 'UTC')::date), p_as_of) AS loss_date
+        SELECT UPPER(b.symbol) AS symbol, NULL::date AS loss_date
         FROM public.transactions b
-        LEFT JOIN public.transactions s
-          ON s.user_id = b.user_id
-         AND UPPER(s.symbol) = UPPER(b.symbol)
-         AND s.action = 'sell'
-         AND (s.executed_at AT TIME ZONE 'UTC')::date <= p_as_of
-         AND (p_as_of - (s.executed_at AT TIME ZONE 'UTC')::date) <= 30
         WHERE private.is_owner()
           AND b.user_id = auth.uid()
           AND b.action = 'buy'
@@ -391,8 +529,10 @@ AS $$
     )
     SELECT
         symbol,
-        MAX(loss_date) AS latest_loss_date,
-        (MAX(loss_date) + 31)::date AS clear_date
+        -- NULL identifies unresolved evidence without inventing a sale.
+        -- Older clients still receive a rolling future eligibility boundary.
+        CASE WHEN bool_or(loss_date IS NULL) THEN NULL ELSE max(loss_date) END,
+        CASE WHEN bool_or(loss_date IS NULL) THEN p_as_of + 31 ELSE max(loss_date) + 31 END
     FROM combined
     GROUP BY symbol
     ORDER BY symbol ASC;
@@ -507,7 +647,8 @@ BEGIN
                (jsonb_typeof(v_row->'price') IS DISTINCT FROM 'number'
                 OR jsonb_typeof(v_row->'shares') IS DISTINCT FROM 'number'))
            OR (v_action = 'dividend' AND v_amount = 0)
-           OR v_symbol = 'CASH' OR v_symbol !~ '^[A-Z0-9][A-Z0-9.-]*$' THEN
+           OR jsonb_typeof(v_row->'symbol') IS DISTINCT FROM 'string'
+           OR v_symbol = 'CASH' OR trim(v_row->>'symbol') COLLATE "C" !~ '^[A-Za-z0-9]+([.-][A-Za-z0-9]+)*$' THEN
             RAISE EXCEPTION 'Invalid CSV economics or symbol for % on %', v_symbol, v_date;
         END IF;
         IF v_action IN ('buy','sell') AND v_fees > greatest(5, v_shares*v_price*0.05) THEN
@@ -565,6 +706,23 @@ BEGIN
                 ELSE v_existing_tx.shares = v_shares
             END;
             v_price_match := v_existing_tx.price = v_price;
+
+            -- 014/015 rounded proceeds to the trade equation. Only an exact
+            -- stored parser reference can prove the previously accepted cash.
+            IF v_action = 'sell' AND v_existing_tx.action = 'sell'
+               AND v_existing_tx.external_ref = v_ext_ref
+               AND v_existing_tx.symbol = v_symbol AND v_existing_tx.shares = v_shares
+               AND (v_existing_tx.executed_at AT TIME ZONE 'UTC')::date = v_date
+               AND v_existing_tx.price = v_price AND v_existing_tx.fees = v_fees
+               AND v_existing_tx.total_amount = round(v_expected_cash, 2)
+               AND v_existing_tx.total_amount <> abs(v_amount)
+               AND split_part(v_ext_ref, '#', 1) = concat_ws(':', 'rh', v_date, 'sell', v_symbol,
+                   v_shares::text, v_price::text, abs(v_amount)::text) THEN
+                UPDATE public.transactions SET total_amount = abs(v_amount) WHERE id = v_existing_tx.id;
+                v_symbols_to_rebuild := array_append(v_symbols_to_rebuild, v_symbol);
+                v_reconciled := v_reconciled + 1;
+                CONTINUE;
+            END IF;
 
             -- A pre-014 reconciliation can retain manual economics (price or total_amount) under a broker reference.
             -- Require the stored parser-generated reference to attest the entire incoming trade.
@@ -861,7 +1019,8 @@ BEGIN
                     ELSE 0
                 END;
                 v_lot_cost := (v_take * v_lot.entry_price) + v_alloc_acq_fee;
-                v_lot_proceeds := (v_take * v_price) - (v_fees * (v_take / v_shares));
+                v_lot_proceeds := round(abs(v_amount) * (v_remaining / v_shares), 4)
+                    - round(abs(v_amount) * ((v_remaining - v_take) / v_shares), 4);
                 v_lot_pnl := v_lot_proceeds - v_lot_cost;
                 v_total_realized := v_total_realized + v_lot_pnl;
 
@@ -932,3 +1091,29 @@ BEGIN
     );
 END;
 $$;
+
+-- Operator-only reconciliation after checking provider records. Never infer
+-- failure from elapsed time. Existing SQL attempt limits and backoff remain.
+CREATE OR REPLACE FUNCTION public.reconcile_alert_delivery(
+    p_key text, p_attempt integer, p_channel text, p_delivered boolean
+) RETURNS boolean
+LANGUAGE plpgsql SECURITY INVOKER
+SET search_path = public, pg_temp
+AS $$
+BEGIN
+    UPDATE public.alert_outbox
+    SET channels_delivered = CASE WHEN p_delivered THEN
+            coalesce(channels_delivered, '{}'::jsonb) || jsonb_build_object(p_channel, true)
+            ELSE channels_delivered END,
+        pending_channel = NULL, status = 'failed', updated_at = now(),
+        last_error = 'Provider review completed. Resume outstanding channels only.'
+    WHERE dedupe_key = p_key AND attempts = p_attempt AND status = 'claimed'
+      AND pending_channel = p_channel AND p_channel IN ('discord', 'resend')
+      AND p_delivered IS NOT NULL AND updated_at <= now() - interval '2 minutes';
+    RETURN FOUND;
+END;
+$$;
+REVOKE ALL ON FUNCTION public.reconcile_alert_delivery(text, integer, text, boolean)
+    FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.reconcile_alert_delivery(text, integer, text, boolean)
+    TO service_role;

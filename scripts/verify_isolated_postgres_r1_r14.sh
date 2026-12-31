@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Isolated Disposable Local PostgreSQL Verification Harness for Migrations 001–014 (R1–R14)
+# Disposable local PostgreSQL verification for migrations 001–016 (R1–R14)
 # NEVER touches production Supabase! Spins up a temporary local PostgreSQL cluster in /tmp,
-# runs fresh 001->014, populated upgrades (010->014, 012->014, 013->014), RLS verification,
+# runs fresh installs, populated upgrades from 010, 012–015, RLS verification,
 # concurrent multi-session locking tests, and cleans up automatically on exit.
 
 set -euo pipefail
@@ -392,12 +392,14 @@ echo "✅ Fresh Install Functional SQL Tests PASSED!"
 
 psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/tests/015_regressions.sql"
 psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/tests/016_regressions.sql"
+apply_migrations_range stocker_fresh 16 16
+psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/tests/016_regressions.sql"
 # Verify Migration 015 & 016 repeat-safety (re-applying succeeds and preserves post-015 certified timestamps!)
 psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/migrations/015_ledger_and_runtime_safety.sql" >/dev/null
 psql_test -d stocker_fresh -f "${REPO_DIR}/supabase/migrations/016_audit_777d4bc_fixes.sql" >/dev/null
 psql_test -d stocker_fresh -c "DO \$\$ BEGIN IF (SELECT regular_price_updated_at FROM public.shared_tickers WHERE symbol='CAP01') IS NULL THEN RAISE EXCEPTION 'Repeat 015/016 wiped certified regular_price_updated_at!'; END IF; END \$\$;" >/dev/null
 
-echo "=== [3/5] Populated Upgrade Path Test: 012 -> 013 -> 015 (R2 Zero-Fee Historical FIFO Repair + Dry-Run + Incomplete Flag) ==="
+echo "=== [3/5] Populated Upgrade Path Test: 012 -> 013 -> 016 (R2 Zero-Fee Historical FIFO Repair + Dry-Run + Incomplete Flag) ==="
 psql_test -d postgres -c "CREATE DATABASE stocker_upg_012;" >/dev/null
 bootstrap_supabase_shims stocker_upg_012
 apply_migrations_range stocker_upg_012 1 12
@@ -445,7 +447,7 @@ fi
 grep -q "Review ledger history for symbol ORPHAN" "${PG_BASE}/preflight"
 # Historical simulation of an already-upgraded 014 database.
 # Upgrade to 014 -> verify R2ZERO repaired to Dec 10 = -$10, Dec 15 = +$30, ORPHAN flagged as incomplete_history with 0 invented buys, AND repeat repair is idempotent!
-apply_migrations_range stocker_upg_012 14 15
+apply_migrations_range stocker_upg_012 14 16
 psql_test -d stocker_upg_012 <<'SQL'
 DO $$
 DECLARE
@@ -480,7 +482,7 @@ BEGIN
   END IF;
 END $$;
 SQL
-echo "✅ Populated Upgrade 012 -> 013 -> 015 (R2 Zero-Fee Repair + Dry-Run + Incomplete Flag) PASSED!"
+echo "✅ Populated Upgrade 012 -> 013 -> 016 (R2 Zero-Fee Repair + Dry-Run + Incomplete Flag) PASSED!"
 psql_test -d stocker_upg_012 <<'SQL'
 BEGIN;
 SET LOCAL ROLE authenticated;
@@ -489,8 +491,8 @@ SELECT symbol, status, sales_count, mismatched_sales, inventory_mismatches FROM 
 COMMIT;
 SQL
 
-echo "=== [4/5] Populated Upgrade Paths: 010 -> 015, 013 -> 015, and 014 -> 015 ==="
-for version in 10 13 14; do
+echo "=== [4/5] Populated upgrades from 010, 013, 014 and 015 through 016 ==="
+for version in 10 13 14 15; do
   db="stocker_upgrade_${version}"
   psql_test -d postgres -c "CREATE DATABASE ${db}" >/dev/null
   bootstrap_supabase_shims "${db}"
@@ -512,6 +514,22 @@ SELECT public.record_confirmed_fills('[{"externalRef":"manual:price","symbol":"P
 SELECT public.import_robinhood_csv(:'rows'::jsonb);
 COMMIT;
 SQL
+  if (( version == 15 )); then
+    psql_test -d "${db}" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.import_robinhood_csv('[
+  {"externalRef":"upgrade:buy","symbol":"CENT","action":"buy","activityDate":"2026-12-01","shares":1,"price":10,"amount":10},
+  {"externalRef":"rh:2026-12-02:sell:CENT:1.00000000:10.0000:10.01","symbol":"CENT","action":"sell","activityDate":"2026-12-02","shares":1,"price":10,"amount":10.01}
+]');
+DO $$ BEGIN
+  IF (SELECT total_amount FROM transactions WHERE symbol='CENT' AND action='sell') IS DISTINCT FROM 10
+    THEN RAISE EXCEPTION 'Missing 015 proceeds defect precondition'; END IF;
+END $$;
+COMMIT;
+SQL
+  fi
   if (( version < 14 )); then
     apply_migrations_range "${db}" "$((version+1))" 13
     psql_test -d "${db}" -f "${REPO_DIR}/supabase/tests/preflight_before_014.sql" >/dev/null
@@ -526,14 +544,15 @@ DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM public.dry_run_historical_fifo_audit() WHERE symbol='PRICE' AND status='broker_evidence_required') THEN
     RAISE EXCEPTION 'Expected pre-014 reconciliation to flag broker_evidence_required before CSV replay';
   END IF;
-  IF NOT EXISTS (SELECT 1 FROM public.get_active_wash_sale_locks('2026-12-31'::date) WHERE symbol='PRICE') THEN
+  IF NOT EXISTS (SELECT 1 FROM public.get_active_wash_sale_locks('2026-12-31'::date) WHERE symbol='PRICE' AND latest_loss_date IS NULL)
+     OR NOT EXISTS (SELECT FROM public.get_active_wash_sale_locks('2027-03-01') WHERE symbol='PRICE' AND latest_loss_date IS NULL) THEN
     RAISE EXCEPTION 'Expected unresolved broker_evidence_required to fail-closed wash-sale lock PRICE on Dec 31!';
   END IF;
 END $$;
 COMMIT;
 SQL
   else
-    apply_migrations_range "${db}" 15 16
+    apply_migrations_range "${db}" "$((version+1))" 16
   fi
   psql_test -d "${db}" -v rows="${rows}" >/dev/null <<'SQL'
 BEGIN;
@@ -555,7 +574,22 @@ DO $$ BEGIN
 END $$;
 COMMIT;
 SQL
-  echo "✅ Populated Upgrade ${version} -> 015 PASSED!"
+  if (( version == 15 )); then
+    psql_test -d "${db}" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+DO $$ DECLARE sale jsonb := '[{"externalRef":"rh:2026-12-02:sell:CENT:1.00000000:10.0000:10.01","symbol":"CENT","action":"sell","activityDate":"2026-12-02","shares":1,"price":10,"amount":10.01}]';
+BEGIN
+  PERFORM public.import_robinhood_csv(sale);
+  IF (public.import_robinhood_csv(sale)->>'skipped')::int IS DISTINCT FROM 1
+    OR (SELECT realized_pnl FROM transactions WHERE symbol='CENT' AND action='sell') IS DISTINCT FROM 0.01
+    THEN RAISE EXCEPTION 'Reconciliation of 015 proceeds failed'; END IF;
+END $$;
+COMMIT;
+SQL
+  fi
+  echo "✅ Populated Upgrade ${version} -> 016 PASSED!"
 done
 
 # Finding #5 (777d4bc): Pre-014 manual 2@$10 ($0 fee) -> CSV $21 ($1 fee) -> upgrade 014..016 -> CSV replay -> manual replay = no-op!
@@ -563,6 +597,29 @@ psql_test -d postgres -c "CREATE DATABASE stocker_upg_fee_replay;" >/dev/null
 bootstrap_supabase_shims stocker_upg_fee_replay
 apply_migrations_range stocker_upg_fee_replay 1 13
 seed_users stocker_upg_fee_replay
+# Exercise the actual VOO Core allocator with lock rows from PostgreSQL.
+voo_rows='[{"externalRef":"rh:2026-12-01:buy:VOO:100.00000000:10.0090:1000.90","symbol":"VOO","action":"buy","activityDate":"2026-12-01","shares":100,"price":10.009,"amount":1000.90,"fees":0},
+           {"externalRef":"rh:2026-12-02:sell:VOO:100.00000000:10.0050:1000.50","symbol":"VOO","action":"sell","activityDate":"2026-12-02","shares":100,"price":10.005,"amount":1000.50,"fees":0}]'
+check_voo() {
+  local locks
+  locks="$(psql_test -d stocker_upg_fee_replay -Atq -v day="$1" <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT coalesce(json_agg(l), '[]') FROM get_active_wash_sale_locks(:'day'::date) l WHERE symbol='VOO';
+COMMIT;
+SQL
+)"
+  "${NODE_CMD}" --import "${REPO_DIR}/scripts/register_test_modules.mjs" --input-type=module - "${REPO_DIR}" "$locks" "$1" "$2" "$3" <<'JS'
+import assert from "node:assert/strict";
+const { computePersonalizedNextMonthPlan } = await import(process.argv[2] + "/apps/web/src/lib/robinhood-sync.ts");
+const locks = JSON.parse(process.argv[3]);
+const plan = computePersonalizedNextMonthPlan({openLots:[], recentTransactions:[], livePrices:{VOO:10},
+  monthlyBudget:500, sqlWashSaleLocks:locks, asOfDateStr:process.argv[4]});
+assert.equal(plan.coreOrders.find(row => row.symbol === "VOO").recommendedUsd, Number(process.argv[5]));
+assert.equal(locks[0]?.latest_loss_date === null, process.argv[6] === "unresolved");
+JS
+}
 fee_rows="$("${NODE_CMD}" --import "${REPO_DIR}/scripts/register_test_modules.mjs" --input-type=module - "${REPO_DIR}" <<'JS'
 const { parseRobinhoodCsv } = await import(process.argv[2] + "/apps/web/src/lib/robinhood-sync.ts");
 const { rows, errors } = parseRobinhoodCsv("Activity Date,Instrument,Description,Trans Code,Quantity,Price,Amount\n12/01/2026,FEE013,broker,Buy,2,10.00,($21.00)", "2026-12-29");
@@ -570,29 +627,53 @@ if (errors.length || rows.length !== 1) throw Error(JSON.stringify(errors));
 console.log(JSON.stringify(rows));
 JS
 )"
-psql_test -d stocker_upg_fee_replay -v rows="${fee_rows}" >/dev/null <<'SQL'
+psql_test -d stocker_upg_fee_replay -v rows="${fee_rows}" -v voo="$voo_rows" >/dev/null <<'SQL'
 BEGIN;
 SET LOCAL ROLE authenticated;
 SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.record_confirmed_fills('[
+ {"externalRef":"manual:voo013","symbol":"VOO","purchaseDate":"2026-12-01","shares":100,"price":10,"fees":0},
+ {"externalRef":"manual:late013","symbol":"LATE","purchaseDate":"2026-12-01","shares":2,"price":10,"fees":0}]');
+SELECT public.import_robinhood_csv(:'voo'::jsonb);
 SELECT public.record_confirmed_fills('[{"externalRef":"manual:fee013","symbol":"FEE013","purchaseDate":"2026-12-01","shares":2,"price":10,"fees":0}]');
 SELECT public.import_robinhood_csv(:'rows'::jsonb);
 COMMIT;
 SQL
 apply_migrations_range stocker_upg_fee_replay 14 16
-psql_test -d stocker_upg_fee_replay -v rows="${fee_rows}" >/dev/null <<'SQL'
+check_voo 2026-12-31 0 unresolved
+psql_test -d stocker_upg_fee_replay -v rows="${fee_rows}" -v voo="$voo_rows" >/dev/null <<'SQL'
 BEGIN;
 SET LOCAL ROLE authenticated;
 SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.import_robinhood_csv(:'voo'::jsonb);
+SELECT public.import_robinhood_csv('[{"externalRef":"csv:late013","symbol":"LATE","action":"buy","activityDate":"2026-12-01","shares":2,"price":10,"amount":21,"fees":1}]');
+DO $$ BEGIN
+  IF (record_confirmed_fills('[{"externalRef":"manual:late013","symbol":"LATE","purchaseDate":"2026-12-01","shares":2,"price":10,"fees":0}]')->>'skipped')::int IS DISTINCT FROM 1
+     OR (SELECT total_amount FROM transactions WHERE symbol='LATE') IS DISTINCT FROM 21
+     OR (SELECT realized_pnl FROM transactions WHERE symbol='VOO' AND action='sell') IS DISTINCT FROM -0.40
+    THEN RAISE EXCEPTION '013 original fill identity or loss calculation failed'; END IF;
+END $$;
 SELECT public.import_robinhood_csv(:'rows'::jsonb);
 SELECT public.record_confirmed_fills('[{"externalRef":"manual:fee013","symbol":"FEE013","purchaseDate":"2026-12-01","shares":2,"price":10,"fees":0}]');
 DO $$ BEGIN
-  IF (SELECT total_amount FROM public.transactions WHERE symbol='FEE013' AND action='buy') IS DISTINCT FROM 21.00 OR
+  BEGIN
+    PERFORM public.record_confirmed_fills('[{"externalRef":"manual:fee013","symbol":"FEE013","purchaseDate":"2026-12-01","shares":2,"price":10,"fees":1}]');
+    RAISE EXCEPTION 'Changed original manual fee was accepted';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT ILIKE '%conflict%' THEN RAISE; END IF;
+  END;
+  IF (SELECT count(*) FROM transactions WHERE symbol='FEE013') <> 1
+     OR (SELECT reconciled_manual_fees FROM portfolio_lots WHERE symbol='FEE013') IS DISTINCT FROM 0
+     OR (SELECT total_amount FROM public.transactions WHERE symbol='FEE013' AND action='buy') IS DISTINCT FROM 21.00 OR
      (SELECT acquisition_fees FROM public.portfolio_lots WHERE symbol='FEE013') IS DISTINCT FROM 1.00 THEN
     RAISE EXCEPTION 'Finding #5 FAILED: did not preserve reconciled $21 cost / $1 fee after manual replay';
   END IF;
 END $$;
 COMMIT;
 SQL
+check_voo 2027-01-01 0 reconciled
+check_voo 2027-01-02 175 reconciled
+echo "✅ VOO PostgreSQL locks -> Core allocation before and after broker replay PASSED!"
 echo "✅ Finding #5 (013 -> 016 Fee Reconciliation + Manual Replay) PASSED!"
 
 echo "=== [5/5] True Concurrent Multi-Session PostgreSQL Locking Test (2 Parallel psql Sessions at Slot 50) ==="
