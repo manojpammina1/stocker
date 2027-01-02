@@ -30,6 +30,7 @@ from playbooks_engine import (
 )
 from position_monitor import PositionMonitor
 from redaction import install_global_log_redaction, redact_exc
+from satellite_opportunity_monitor import SatelliteOpportunityMonitor
 from sec_13f import SEC13FTracker
 from scoring_engine import (
     calculate_conviction_score,
@@ -52,6 +53,7 @@ news_watcher = NewsWatcher(db, market_data, ai_cache, alert_dispatcher)
 position_monitor = PositionMonitor(db, alert_dispatcher, market_data=market_data)
 sec_13f_tracker = SEC13FTracker(db)
 discovery_engine = DiscoveryEngine(db, market_data, ai_cache, sec_13f_tracker, alert_dispatcher)
+satellite_monitor = SatelliteOpportunityMonitor(db, alert_dispatcher)
 scheduler = AsyncIOScheduler(timezone="America/New_York")
 _ticker_admission_lock = asyncio.Lock()
 
@@ -62,6 +64,17 @@ def _verify_worker_secret(provided: str | None) -> None:
         raise HTTPException(status_code=503, detail="Worker internal secret not configured.")
     if not provided or not hmac.compare_digest(provided, expected):
         raise HTTPException(status_code=401, detail="Unauthorized worker request.")
+
+
+async def refresh_top50_and_scan_satellites() -> dict[str, Any]:
+    try:
+        result = await discovery_engine.refresh_top50_screener()
+    except Exception:
+        await satellite_monitor.record_screen_result(succeeded=False)
+        raise
+    await satellite_monitor.record_screen_result(succeeded=result.get("saved_top50", 0) > 0)
+    await satellite_monitor.scan(after_daily_refresh=True)
+    return result
 
 
 async def run_daily_health_check_job() -> None:
@@ -186,7 +199,7 @@ async def lifespan(_app: FastAPI):
         replace_existing=True,
     )
     scheduler.add_job(
-        discovery_engine.refresh_top50_screener,
+        refresh_top50_and_scan_satellites,
         CronTrigger(hour=17, minute=0, timezone="America/New_York"),
         id="seasonal_top50_daily_1700_et",
         replace_existing=True,
@@ -222,6 +235,22 @@ async def lifespan(_app: FastAPI):
         minutes=5,
         id="alert_outbox_retry_5m",
         replace_existing=True,
+    )
+    scheduler.add_job(
+        satellite_monitor.scan,
+        CronTrigger(minute="*/15", timezone="America/New_York"),
+        id="satellite_review_every_quarter_hour",
+        replace_existing=True,
+        coalesce=True,
+        max_instances=1,
+        misfire_grace_time=240,
+    )
+    scheduler.add_job(
+        satellite_monitor.scan,
+        "date",
+        id="satellite_review_startup",
+        replace_existing=True,
+        misfire_grace_time=120,
     )
     scheduler.start()
     try:
@@ -522,7 +551,7 @@ async def trigger_discovery_refresh(
     _verify_worker_secret(x_worker_secret)
     background_tasks.add_task(discovery_engine.refresh_market_radar)
     if include_top50:
-        background_tasks.add_task(discovery_engine.refresh_top50_screener)
+        background_tasks.add_task(refresh_top50_and_scan_satellites)
     return {
         "status": "discovery_refresh_queued",
         "include_top50": include_top50,

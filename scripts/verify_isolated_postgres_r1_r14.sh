@@ -700,3 +700,92 @@ fi
 echo "✅ Concurrent Multi-Session Cap Test PASSED (exactly ${ACTIVE_CNT}/50 admitted; 2nd racer rejected cleanly)!"
 TEST_SOCKET="$PG_SOCK" TEST_DATA="$PG_DATA" TEST_PORT="$PG_PORT" TEST_PSQL="$PG_BIN/psql" \
   "$REPO_DIR/apps/worker/.venv/bin/python" "$REPO_DIR/scripts/verify_outbox_postgres.py"
+
+echo "=== Pending Satellite Budget: fresh install, populated upgrade, and concurrent confirmation ==="
+psql_test -d postgres -c 'CREATE DATABASE stocker_satellite_fresh;' -c 'CREATE DATABASE stocker_satellite_upgrade;' >/dev/null
+bootstrap_supabase_shims stocker_satellite_fresh
+apply_migrations_range stocker_satellite_fresh 1 17
+seed_users stocker_satellite_fresh
+psql_test -d stocker_satellite_fresh -f "$REPO_DIR/supabase/tests/rls_verification.sql" >/dev/null
+psql_test -d stocker_satellite_fresh -f "$REPO_DIR/supabase/tests/017_pending_satellite_budget.sql" >/dev/null
+psql_test -d stocker_satellite_fresh -f "$REPO_DIR/supabase/tests/017_satellite_monitor.sql" >/dev/null
+psql_test -d stocker_satellite_fresh -f "$REPO_DIR/supabase/tests/017_satellite_reserve_custody.sql" >/dev/null
+parity_fixture="$(cat "$REPO_DIR/supabase/tests/017_balanced_boost_fixtures.json")"
+parity_mismatches="$(psql_test -d stocker_satellite_fresh -At -v "fixture=$parity_fixture" <<'SQL'
+WITH fixtures AS (SELECT :'fixture'::jsonb AS body)
+SELECT (
+    SELECT count(*) FROM fixtures, jsonb_to_recordset(body->'allocations')
+        AS a(contribution numeric, core numeric, satellite numeric, expected numeric)
+    WHERE private.satellite_personalized_allocation(a.contribution,a.core,a.satellite) IS DISTINCT FROM a.expected
+) + (
+    SELECT count(*) FROM fixtures, jsonb_to_recordset(body->'sectors')
+        AS s(description text, symbol text, expected text)
+    WHERE private.satellite_sector(s.description,s.symbol) IS DISTINCT FROM s.expected
+);
+SQL
+)"
+[[ "$parity_mismatches" = 0 ]]
+echo "Shared SQL and TypeScript Balanced Boost allocation and sector fixtures passed."
+
+
+bootstrap_supabase_shims stocker_satellite_upgrade
+apply_migrations_range stocker_satellite_upgrade 1 16
+seed_users stocker_satellite_upgrade
+psql_test -d stocker_satellite_upgrade >/dev/null <<'SQL'
+SET ROLE authenticated;
+SET request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.record_confirmed_fills('[{"symbol":"VOO","shares":1,"price":175,"purchaseDate":"2025-01-02","externalRef":"upgrade-satellite-core"}]');
+SQL
+before_upgrade="$(psql_test -d stocker_satellite_upgrade -Atc "SELECT to_jsonb(t) FROM public.transactions AS t WHERE external_ref = 'upgrade-satellite-core'")"
+apply_migrations_range stocker_satellite_upgrade 17 17
+after_upgrade="$(psql_test -d stocker_satellite_upgrade -Atc "SELECT to_jsonb(t) FROM public.transactions AS t WHERE external_ref = 'upgrade-satellite-core'")"
+[[ -n "$before_upgrade" && "$before_upgrade" = "$after_upgrade" ]]
+
+psql_test -d stocker_satellite_fresh >/dev/null <<'SQL'
+INSERT INTO public.shared_tickers(symbol,status)
+VALUES ('SATRA', 'active'), ('SATRB','active');
+SET ROLE authenticated;
+SET request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.confirm_satellite_cycle(
+    date_trunc('month', now() AT TIME ZONE 'America/New_York')::date,
+    public.confirm_satellite_cash_source('concurrent-500', (now() AT TIME ZONE 'America/New_York')::date, 500),
+    500
+);
+SQL
+
+satellite_confirm_race() {
+    psql_test -d stocker_satellite_fresh -v "sym=$1" -v "ref=$2" >/dev/null <<'SQL'
+BEGIN;
+SET LOCAL ROLE authenticated;
+SET LOCAL request.jwt.claims = '{"role":"authenticated","sub":"11111111-1111-1111-1111-111111111111"}';
+SELECT public.record_confirmed_satellite_fills(jsonb_build_array(jsonb_build_object(
+    'symbol', :'sym', 'shares', 1, 'price', 100, 'externalRef', :'ref', 'usePendingSatellite', true,
+    'purchaseDate', (now() AT TIME ZONE 'America/New_York')::date
+)));
+SELECT pg_sleep(0.2);
+COMMIT;
+SQL
+}
+satellite_confirm_race SATRA 'concurrent-fill-a' &
+sat_a=$!
+satellite_confirm_race SATRB 'concurrent-fill-b' &
+sat_b=$!
+satellite_confirm_race SATRA 'concurrent-fill-a' &
+sat_replay=$!
+wait "$sat_a"
+wait "$sat_b"
+wait "$sat_replay"
+
+psql_test -d stocker_satellite_fresh >/dev/null <<'SQL'
+DO $$
+BEGIN
+    IF (SELECT count(*) FROM public.satellite_budget_purchases) <> 2
+        OR (SELECT count(*) FROM public.transactions WHERE external_ref LIKE 'concurrent-fill-%') <> 2
+        OR (SELECT coalesce(sum(amount), 0) FROM public.satellite_budget_debits) <> 150
+        OR (SELECT count(*) FROM public.satellite_budget_purchases WHERE discrepancy IS NOT NULL) <> 1 THEN
+        RAISE EXCEPTION 'Concurrent satellite accounting did not cap debits and retain actual executions.';
+    END IF;
+END;
+$$;
+SQL
+echo "Pending satellite fresh install, populated 016 upgrade, RLS, and concurrent confirmation passed."

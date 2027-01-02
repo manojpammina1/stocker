@@ -59,18 +59,26 @@ const spy = {symbol:"SPY", status:"active", last_price:98, high_52w:100, ma_200:
 function fixture() {
   const tables = { shared_tickers: [spy, ...["VOO","QQQM","VXUS"].map(symbol => ({
     symbol, status:"active", last_price:100, regular_price_updated_at:stamp}))]};
-  return {
-    tables,
-    from(name) {
-      const result = ok(tables[name] || []);
-      const query = new Proxy({}, {get: (_, k) => k === "then" ?
-        (resolve => resolve(result)) : () => query});
-      return query;
-    },
-    rpc: async () => ok([]),
-    channel() { return { on(_, __, callback) { realtime = callback; return this; }, subscribe() { return this; } }; },
-    removeChannel() {},
-  };
+    return {
+      tables,
+      from(name) {
+        const result = ok(tables[name] || []);
+        const query = new Proxy({}, {get: (_, k) => k === "then" ?
+          (resolve => resolve(result)) : () => query});
+        return query;
+      },
+      rpc: async () => ok([]),
+      channel(name) {
+        return {
+          on(_, __, callback) {
+            if (!String(name || "").startsWith("pending-satellite-")) realtime = callback;
+            return this;
+          },
+          subscribe() { return this; },
+        };
+      },
+      removeChannel() {},
+    };
 }
 const container = document.querySelector("main");
 const findButton = text => [...container.querySelectorAll("button")].find(b => b.textContent.includes(text));
@@ -177,8 +185,83 @@ async function verifyLeaderboard() {
   console.log("Rendered two-investor leaderboard missing, flat and removed SPY passed.");
 }
 
+async function verifyPendingSatellitePanel() {
+  db = fixture();
+  db.tables.shared_tickers[0] = {...spy, regular_price_updated_at:stamp};
+  let updateMonitor;
+  const writes = [];
+  const opportunity = {
+    symbol:"SATUI", generation:1, last_price:125, regular_price_updated_at:stamp,
+    expires_at:new Date(Date.now()+60_000).toISOString(), maximum_amount:50,
+    estimated_shares:0.4, remaining_pending:50, projected_exposure:12.5,
+  };
+  let review = {
+    cycle_id:"january", original_allocation:150, previous_unused:0, confirmed_purchases:50, applied_purchases:50,
+    pending:100, scheduled_reserve:1500, dip_reserve:125, optional_reserve_recorded:true, cash_available:100, cash_verified_at:stamp,
+    parked:0, locations:{}, reserve_fallback:"SGOV", core_commitment:0, flagged_purchases:0, status:"eligible",
+    last_success_at:stamp, opportunities:[opportunity],
+    cycles:[{id:"january", cycle_month:"2027-01-01", confirmed_contribution:500, original_allocation:150, spent:50, adjusted:0}],
+  };
+  db.rpc = async (method, params) => {
+    if (method === "get_pending_satellite_review") return ok(review);
+    if (method === "review_satellite_order") {
+      writes.push([method, params]);
+      return ok({...opportunity, ticket_id:"ticket"});
+    }
+    return ok([]);
+  };
+  db.channel = () => ({
+    on(_, config, cb) { if (config.table === "satellite_monitor_runs") updateMonitor = cb; return this; },
+    subscribe() { return this; },
+  });
+  const page = fromWeb(path.join(source, "app", "playbook", "page.tsx")).default;
+  const root = createRoot(container);
+  await React.act(async () => root.render(await page()));
+  assert.match(container.textContent, /Pending Satellite Budget/);
+  assert.match(container.textContent, /Remaining pending budget\$100\.00/);
+  assert.match(container.textContent, /Stock exposure after purchase 12\.5%/);
+  // F6 regressions: when optional reserve & active cycle are recorded and core_commitment === 0,
+  // Quick View hides the duplicate $1,625 Optional One-Time Cash Park box, avoids "Top 0 Concentrated Picks",
+  // and does not pre-fill duplicate Core ETF orders in "Confirm Actual Fills".
+  assert.doesNotMatch(container.textContent, /Optional One-Time Cash Park/);
+  assert.match(container.textContent, /Managed in Pending Budget/);
+  assert.doesNotMatch(container.textContent, /Top 0 Concentrated Picks/);
+  await React.act(async () => findButton("Confirm Actual Fills").click());
+  const fillDialog = document.querySelector('[role="dialog"]');
+  assert.ok(fillDialog);
+  assert.doesNotMatch(fillDialog.textContent, /\b(VOO|QQQM|VXUS)\b/);
+  await React.act(async () => [...fillDialog.querySelectorAll("button")].find(b => b.textContent === "Close").click());
+  review = {...review, core_commitment:50};
+  await React.act(async () => updateMonitor());
+  await React.act(async () => findButton("Confirm Actual Fills").click());
+  const partialCoreDialog = document.querySelector('[role="dialog"]');
+  assert.match(partialCoreDialog.textContent, /VOO/);
+  const shareInputs = partialCoreDialog.querySelectorAll('input[step="0.00000001"]');
+  assert.ok(shareInputs.length > 0);
+  assert.ok([...shareInputs].every(input => input.value === ""));
+  await React.act(async () => [...partialCoreDialog.querySelectorAll("button")]
+    .find(button => button.textContent === "Close").click());
+  assert.equal(writes.length, 0);
+  await React.act(async () => findButton("View history").click());
+  assert.match(container.textContent, /2027-01 · \$500\.00 contribution/);
+  await React.act(async () => findButton("Review order").click());
+  assert.equal(writes[0][0], "review_satellite_order");
+  assert.match(container.textContent, /Manual order ticket for SATUI/);
+  review = {...review, scheduled_reserve:0, dip_reserve:0, optional_reserve_recorded:true, scheduled_shortfall:15, reserve_loss:315, status:"funding_reconciliation", opportunities:[]};
+  await React.act(async () => updateMonitor());
+  assert.doesNotMatch(container.textContent, /Optional One-Time Cash Park/);
+  assert.match(container.textContent, /Scheduled funding shortfall \$15\.00/);
+  review = {...review, status:"market_restricted", opportunities:[]};
+  await React.act(async () => updateMonitor());
+  assert.doesNotMatch(container.textContent, /Manual order ticket for SATUI/);
+  assert.match(container.textContent, /Market conditions or an urgent risk/);
+  await React.act(async () => root.unmount());
+  console.log("Rendered pending budget, history, staged order revalidation, and expired opportunity passed.");
+}
+
 async function main() {
   await verifyOrderSafety();
+  await verifyPendingSatellitePanel();
   await verifyLeaderboard();
   for (const name of ["portfolio","playbook","strategy"]) {
     const page = fromWeb(path.join(source, "app", name, "page.tsx")).default;

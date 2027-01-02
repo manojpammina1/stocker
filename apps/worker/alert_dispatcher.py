@@ -304,6 +304,17 @@ class AlertDispatcher:
         daily_limit: int | None = None,
     ) -> dict[str, Any]:
         """Deliver alert via atomic claim-before-send outbox with per-channel partial retry safety."""
+        is_satellite = event_type in {"satellite_opportunity", "satellite_window"}
+        if is_satellite:
+            from satellite_opportunity_monitor import satellite_delivery_allowed, satellite_notification_copy
+
+            copy = satellite_notification_copy(event_type)
+            if copy is None or not await satellite_delivery_allowed(self.db, dedupe_key, event_type, trading_date_et):
+                return {"dispatched": False, "reason": "satellite_not_actionable", "dedupe_key": dedupe_key}
+            title, body = copy
+            symbol = None
+            owner_only = True
+            details = {}
         lock = self._inflight_locks.setdefault(dedupe_key, asyncio.Lock())
         async with lock:
             if dedupe_key in self._sent_keys:
@@ -430,6 +441,9 @@ class AlertDispatcher:
                 }, {**changes, "updated_at": datetime.now(timezone.utc).isoformat()})
                 if not result:
                     raise RuntimeError("Lost alert outbox claim")
+
+            if is_satellite and not await satellite_delivery_allowed(self.db, dedupe_key, event_type, trading_date_et):
+                return {"dispatched": False, "reason": "satellite_not_actionable", "dedupe_key": dedupe_key}
 
             # Only invoke channels that have not yet succeeded for this dedupe_key (prevents duplicate email on Discord retry!)
             discord_ok = bool(prior_channels.get("discord"))

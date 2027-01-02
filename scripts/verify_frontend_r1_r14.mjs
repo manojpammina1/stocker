@@ -1,16 +1,41 @@
 import "./register_test_modules.mjs";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 const {
   computeLiveMacroHedgeSignal,
   computePersonalizedNextMonthPlan,
   computeSystemicMarketRegime,
   getTodayNewYorkIso,
+  normalizeMacroSector,
   parseRobinhoodCsv,
   selectPersonalizedSatellites,
 } = await import("../apps/web/src/lib/robinhood-sync.ts");
 import { computeTaxTimerDays } from "../apps/web/src/lib/utils.ts";
 
 console.log("=== Stocker Final Pre-Launch Frontend & Allocator Audit (R3, R4, R7, R12, R13, R14 + 525k/1.8k Grids) ===");
+
+const balancedBoostFixtures = JSON.parse(readFileSync(
+  new URL("../supabase/tests/017_balanced_boost_fixtures.json", import.meta.url), "utf8",
+));
+for (const {contribution, core, satellite, expected} of balancedBoostFixtures.allocations) {
+  const holdings = [["VOO", "core", core], ["SATFIX", "satellite", satellite]]
+    .filter(([, , value]) => value > 0);
+  const plan = computePersonalizedNextMonthPlan({
+    openLots: holdings.map(([symbol, sleeve, value]) => ({
+      id: symbol, symbol, sleeve, shares: 1, entry_price: value, purchase_date: "2026-12-01", status: "open",
+    })),
+    sqlSummary: holdings.map(([symbol, , value]) => ({
+      lot_id: symbol, shares: 1, live_price: value, market_value: value, cost_basis: value,
+    })),
+    livePrices: Object.fromEntries(holdings.map(([symbol, , value]) => [symbol, value])),
+    recentTransactions: [], monthlyBudget: contribution, asOfDateStr: "2026-12-29",
+  });
+  assert.equal(plan.recommendedSatUsd, expected);
+}
+for (const {description, symbol, expected} of balancedBoostFixtures.sectors) {
+  assert.equal(normalizeMacroSector(description, symbol), expected);
+}
+console.log("Shared SQL and TypeScript Balanced Boost allocation and sector fixtures passed.");
 
 // 1. R3: Prorated acquisition fees match authoritative SQL (2 @ $10 + $1 fee -> -$0.50; 1 remaining -> basis $10.50, P&L -$0.25)
 const planTwoShares = computePersonalizedNextMonthPlan({

@@ -1,0 +1,77 @@
+{
+  "allocations": [
+    {
+      "contribution": 500,
+      "core": 0,
+      "satellite": 0,
+      "expected": 150
+    },
+    {
+      "contribution": 500,
+      "core": 350,
+      "satellite": 150,
+      "expected": 150
+    },
+    {
+      "contribution": 500,
+      "core": 350,
+      "satellite": 0,
+      "expected": 250
+    },
+    {
+      "contribution": 500,
+      "core": 200,
+      "satellite": 300,
+      "expected": 50
+    },
+    {
+      "contribution": 800,
+      "core": 200,
+      "satellite": 100,
+      "expected": 230
+    },
+    {
+      "contribution": 20,
+      "core": 0,
+      "satellite": 0,
+      "expected": 6
+    }
+  ],
+  "sectors": [
+    {
+      "description": "AI cloud",
+      "symbol": "TEST",
+      "expected": "tech_semis"
+    },
+    {
+      "description": "Consumer dining",
+      "symbol": "TEST",
+      "expected": "consumer"
+    },
+    {
+      "description": "Holiday & cloud",
+      "symbol": "TEST",
+      "expected": "consumer"
+    },
+    {
+      "description": "Healthcare & Biotech",
+      "symbol": "TEST",
+      "expected": "healthcare"
+    },
+    {
+      "description": "Defense & geopolitical hedge",
+      "symbol": "TEST",
+      "expected": "industrials_defense"
+    },
+    {
+      "description": "Retail & Holiday",
+      "symbol": "TEST",
+      "expected": "consumer"
+    },
+    {
+      "description": "Market Breakout",
+      "symbol": "TEST",
+      "expected": "market_breakout"
+    }
+  ]
+}

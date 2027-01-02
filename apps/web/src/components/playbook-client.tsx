@@ -1,9 +1,10 @@
 "use client";
 
+import { PendingSatelliteBudget, type SatelliteFundingSyncState } from "@/components/pending-satellite-budget";
 import { BrokerEvidenceNotice, useOrderQuotes } from "@/components/order-safety";
 import { incompleteValuation, type SqlPortfolioSummaryRow } from "@/lib/robinhood-sync";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -194,6 +195,23 @@ export function PlaybookClient({
   const spyQuoteStale = spyChanged ? !livePrices.SPY : initialSpyStale;
   const todayEt = getTodayNewYorkIso();
   const [viewTab, setViewTab] = useState<"everyday" | "playbook">("everyday");
+  const [hasFundedSatelliteCycle, setHasFundedSatelliteCycle] = useState(false);
+  const [fundingSync, setFundingSync] = useState<SatelliteFundingSyncState | null>(null);
+  const handleFundedCycle = useCallback((funded: boolean, sync?: SatelliteFundingSyncState) => {
+    setHasFundedSatelliteCycle(funded);
+    setFundingSync((prev) => {
+      if (!sync) return prev;
+      if (
+        prev &&
+        prev.fundedCycle === sync.fundedCycle &&
+        prev.optionalReserveRecorded === sync.optionalReserveRecorded &&
+        prev.coreCommitmentRemaining === sync.coreCommitmentRemaining
+      ) {
+        return prev;
+      }
+      return sync;
+    });
+  }, []);
   const [phase, setPhase] = useState<"jan_apr" | "may_ramp">("jan_apr");
   const [checked, setChecked] = useState<Record<string, boolean>>({});
   const [sqlSummary, setSummary] = useState(initialSummary);
@@ -351,7 +369,7 @@ export function PlaybookClient({
       selectPersonalizedSatellites({
         top50,
         count: satCount,
-        satelliteUsd: personalPlan.recommendedSatUsd,
+        satelliteUsd: hasFundedSatelliteCycle ? 0 : personalPlan.recommendedSatUsd,
         blockedSymbols: blockedSatelliteSymbols,
         heldBySymbol: isOwner ? personalPlan.heldBySymbol : undefined,
         currentInvestedTotal: isOwner ? personalPlan.totalValue : 0,
@@ -365,6 +383,7 @@ export function PlaybookClient({
       top50,
       satCount,
       personalPlan.recommendedSatUsd,
+      hasFundedSatelliteCycle,
       personalPlan.heldBySymbol,
       personalPlan.totalValue,
       personalPlan.reserveSymbol,
@@ -503,6 +522,15 @@ export function PlaybookClient({
     const resSym = personalPlan.reserveSymbol === "CASH" ? null : personalPlan.reserveSymbol;
     const resLivePx = resSym ? Number(livePrices[resSym] || 0) : 0;
 
+    const coreAlreadyFulfilled =
+      hasFundedSatelliteCycle &&
+      fundingSync?.coreCommitmentRemaining !== null &&
+      fundingSync?.coreCommitmentRemaining !== undefined &&
+      fundingSync.coreCommitmentRemaining <= 0;
+    const estimatedCoreTotal = personalPlan.coreOrders.reduce((total, order) => total + order.recommendedUsd, 0);
+    const needsActualCoreShares = hasFundedSatelliteCycle &&
+      (fundingSync?.coreCommitmentRemaining == null || fundingSync.coreCommitmentRemaining < estimatedCoreTotal);
+
     // C3, E20, R12: NEVER populate fake fallback prices ($100 / $100.37) or create a ticker row for CASH!
     // Keep recurring monthly overflow separate from optional one-time initial cash park.
     const rows: {
@@ -514,14 +542,14 @@ export function PlaybookClient({
       included: boolean;
       missingQuote?: boolean;
     }[] = [
-      ...personalPlan.coreOrders
+      ...(coreAlreadyFulfilled ? [] : personalPlan.coreOrders)
         .filter((c) => c.recommendedUsd > 0)
         .map((c) => {
           const hasPx = Number.isFinite(c.price) && c.price > 0;
           return {
             symbol: c.symbol,
             sleeve: "core" as const,
-            shares: hasPx ? (c.recommendedUsd / c.price).toFixed(8) : "",
+            shares: hasPx && !needsActualCoreShares ? (c.recommendedUsd / c.price).toFixed(8) : "",
             price: hasPx ? c.price.toFixed(4) : "",
             fees: "0.00",
             included: true,
@@ -707,6 +735,10 @@ export function PlaybookClient({
   return (
     <div className="space-y-5">
       {isOwner && <BrokerEvidenceNotice locks={sqlWashSaleLocks} />}
+      {isOwner && !previewMode && viewTab === "everyday" && (
+        <PendingSatelliteBudget userId={userId} ordersPaused={ordersPausedForSafety} onFundedCycle={handleFundedCycle} />
+      )}
+
       {/* Clean Header + 2-Tab Switch (Everyday Orders vs Long-Term Playbook) */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
@@ -982,8 +1014,8 @@ export function PlaybookClient({
                   </div>
                 )}
 
-                {/* R12: Optional one-time $1,625 initial cash reserve (separate from recurring monthly overflow; honors SGOV -> SHV -> CASH!) */}
-                {!ordersPausedForSafety && <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3">
+                {/* R12: Optional one-time $1,625 initial cash reserve (hidden once recorded in PendingSatelliteBudget; honors SGOV -> SHV -> CASH!) */}
+                {!ordersPausedForSafety && (isOwner && !previewMode ? fundingSync !== null && !fundingSync.optionalReserveRecorded : true) && <div className="flex items-center justify-between gap-3 rounded-lg border border-amber-500/30 bg-amber-500/[0.06] p-3">
                   <div className="min-w-0">
                     <div className="flex items-center gap-2">
                       {personalPlan.reserveSymbol === "CASH" ? (
@@ -1026,14 +1058,20 @@ export function PlaybookClient({
                 <div className="flex items-center justify-between">
                   <Badge variant="default">ROBINHOOD SATELLITES (30%)</Badge>
                   <span className="text-lg font-bold text-sky-300">
-                    {formatCurrency(personalPlan.recommendedSatUsd, 0)}/mo
+                    {hasFundedSatelliteCycle
+                      ? "Managed in Pending Budget"
+                      : `${formatCurrency(personalPlan.recommendedSatUsd, 0)}/mo`}
                   </span>
                 </div>
                 <CardTitle className="text-base pt-1">
-                  Top {satelliteOrders.length} Concentrated Picks (3:30–3:50 PM ET or &le; VWAP)
+                  {hasFundedSatelliteCycle
+                    ? "Active Cycle Tracked Above in Pending Satellite Budget"
+                    : `Top ${satelliteOrders.length} Concentrated Picks (3:30–3:50 PM ET or \u2264 VWAP)`}
                 </CardTitle>
                 <CardDescription className="text-xs">
-                  Balanced Boost: Top {satelliteOrders.length} sector-diverse leaders + auto winner pyramiding (RSI &le; 68). Hold winners through normal dips.
+                  {hasFundedSatelliteCycle
+                    ? "Confirmed satellite budget, cash verification, and live 15-minute opportunity alerts are active in the Pending Satellite Budget card above."
+                    : `Balanced Boost: Top ${satelliteOrders.length} sector-diverse leaders + auto winner pyramiding (RSI \u2264 68). Hold winners through normal dips.`}
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3">
